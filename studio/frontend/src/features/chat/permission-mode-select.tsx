@@ -408,7 +408,7 @@ export function useActivePermissionMode() {
 
 export function usePermissionModeChoice() {
   const { permissionMode, fullAccessAllowed } = useAccountPermissionMode();
-  const setPermissionMode = useChatRuntimeStore((s) => s.setPermissionMode);
+  const setPermissionMode = useChatRuntimeStore((s) => s.setDefaultPermissionMode);
   const [confirmOpen, setConfirmOpen] = useState(false);
   return {
     permissionMode,
