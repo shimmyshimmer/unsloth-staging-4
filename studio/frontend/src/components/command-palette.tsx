@@ -29,6 +29,11 @@ import {
   useShortcutLabel,
 } from "@/features/settings/hooks/use-shortcut";
 import { useT, type TranslationKey } from "@/i18n";
+import {
+  haystackHasTerms,
+  searchHaystack,
+  searchTerms,
+} from "@/lib/search-match";
 import { cn } from "@/lib/utils";
 import { useCommandPaletteStore } from "@/stores/command-palette";
 import {
@@ -53,7 +58,7 @@ import { AiSpeechIcon, Settings01Icon } from "@/lib/hugeicons-derived";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { ProjectIcon } from "@/lib/project-icon";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
-import { Command as CommandPrimitive } from "cmdk";
+import { Command as CommandPrimitive, defaultFilter } from "cmdk";
 import { type ComponentProps, useEffect, useState } from "react";
 
 // Surface, header and rows follow chat search (chat-search-dialog.tsx).
@@ -222,6 +227,32 @@ function WorkspaceItem({
   );
 }
 
+// Letters-in-order typos match only the row's name: over a tab's keyword list they hit nearly every tab.
+const paletteHaystacks = new Map<string, string>();
+function paletteHaystack(value: string, keywords: readonly string[]): string {
+  const key = `${value}\n${keywords.join("\n")}`;
+  let haystack = paletteHaystacks.get(key);
+  if (haystack === undefined) {
+    if (paletteHaystacks.size > 500) {
+      paletteHaystacks.clear();
+    }
+    haystack = searchHaystack(value, ...keywords);
+    paletteHaystacks.set(key, haystack);
+  }
+  return haystack;
+}
+
+function paletteFilter(value: string, search: string, keywords?: string[]) {
+  const terms = searchTerms(search);
+  if (terms.length === 0) {
+    return 1;
+  }
+  if (haystackHasTerms(paletteHaystack(value, keywords ?? []), terms)) {
+    return defaultFilter(value, search, keywords) || 0.001;
+  }
+  return defaultFilter(value, search);
+}
+
 function PaletteContent() {
   const t = useT();
   const navigate = useNavigate();
@@ -255,7 +286,7 @@ function PaletteContent() {
     });
 
   return (
-    <Command className="rounded-3xl p-0">
+    <Command className="rounded-3xl p-0" filter={paletteFilter}>
       <div className="flex items-center gap-3 border-b border-border/40 px-4 py-3">
         <HugeiconsIcon
           icon={Search01Icon}
