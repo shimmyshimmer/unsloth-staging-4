@@ -3070,6 +3070,11 @@ class _ReplyText:
         self.text = whole
         return whole
 
+    @property
+    def stable_text(self):
+        # Native controls can be suppressed until an envelope closes.
+        return self._text.stable_text if self._decoder is None else ""
+
     def __call__(self, ids) -> str:
         if len(ids) == self._count + 1:
             return self.feed(ids[-1])
@@ -3081,7 +3086,7 @@ class _ReplyText:
 
 
 def _mlx_stop_cut(text: str, stops) -> tuple[int, bool]:
-    """Holds back text that could grow into a stop; a rewriting caller must withhold until turn ends"""
+    """Holds back text that could grow into a stop."""
     resolved = text.rstrip("\ufffd")
     cut = len(resolved)
     for sequence in stops:
@@ -5395,11 +5400,13 @@ class _RowStream:
             # Re-decoded snapshots hold back an unfinished character, as in _generate_text.
             held = self.sampled.rstrip("\ufffd") if self._decode is not None else self.sampled
             return [self._prefix + held]
+        release = self._cut
         if self._decode is not None:
-            return []
-        if self._cut > self._released:
-            self._released = self._cut
-            return [self._prefix + self.sampled[: self._cut]]
+            stable = getattr(self._decode, "stable_text", "")
+            release = min(release, _mlx_stop_cut(stable, self._sequences)[0])
+        if release > self._released:
+            self._released = release
+            return [self._prefix + self.sampled[:release]]
         return []
 
     def flush(self, text):
@@ -5421,8 +5428,7 @@ class _RowStream:
         if self._normalizer is not None:
             return self._normalize(self.sampled[self._released : self._cut])
         if self._decode is not None:
-            settled = self._prefix + self.sampled[: self._cut]
-            return [settled] if settled != self._prefix else []
+            return [self._prefix + self.sampled[: self._cut]] if self._cut > self._released else []
         if not self.stopped and self._released < len(self.sampled):
             return [self._prefix + self.sampled]
         return []
@@ -8958,8 +8964,11 @@ class MLXInferenceBackend:
                             # consumers diff snapshots by length, so yielding that would replace it for good (#8594).
                             yield think_prefix + sampled.rstrip("\ufffd")
                         else:
-                            # Matched every step, delivered once at the end: revised snapshots diffed by length would splice text, and a stream cannot unsend
                             cut, stopped = _mlx_stop_cut(sampled, sequences)
+                            release = min(cut, _mlx_stop_cut(reply_text.stable_text, sequences)[0])
+                            if release > released:
+                                released = release
+                                yield think_prefix + sampled[:released]
                     if stopped:
                         break
 
@@ -8997,9 +9006,7 @@ class MLXInferenceBackend:
                     )
                     if token_logprobs is not None:
                         self.last_generation_stats["token_logprobs"] = token_logprobs
-        # The turn's settled text: delivered once for the plain path, as the tail for the native-channel one. Every
-        # snapshot was matched as it arrived, so a turn no sequence ended owes all of its text, held-back partial
-        # included.
+        # A turn no sequence ended owes all of its text, held-back partial included.
         if streamed_text is not None and not stopped:
             # The flush can carry a whole sequence: it was held back unmatched, not cleared.
             sampled += streamed_text.finish(sampled)
@@ -9011,10 +9018,8 @@ class MLXInferenceBackend:
             if not stopped:
                 cut = len(sampled)
             if normalizer is None:
-                settled = think_prefix + sampled[:cut]
-                # Settled text equal to the prefill needs no second snapshot; the prefill already went out.
-                if settled != think_prefix:
-                    yield settled
+                if cut > released:
+                    yield think_prefix + sampled[:cut]
             else:
                 delta = normalizer.feed(sampled[released:cut])
                 if delta:
