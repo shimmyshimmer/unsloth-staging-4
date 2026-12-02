@@ -216,6 +216,8 @@ class DiffusionFamily:
     # (major, minor) archs / ROCm gfx names (``filter_reduction_configs_archs``); both unset = inductor's pick. Same two
     # fields on VideoFamily.
     filter_reduction_configs: bool = False
+    # Eligible for the opt-in fp32 encode (diffusion_te_fp32, UNSLOTH_DIFFUSION_TE_FP32=1).
+    te_fp32_compute: bool = False
     filter_reduction_configs_archs: tuple[Union[tuple[int, int], str], ...] = field(
         default_factory = tuple
     )
@@ -643,6 +645,8 @@ _FAMILIES: tuple[DiffusionFamily, ...] = (
         pipeline_class = "Flux2KleinPipeline",
         # Every arch: a per-process XBLOCK pick for the q/k RMSNorm reduction changed the latent (B200 bf16; W8A8 on T4).
         filter_reduction_configs = True,
+        # Qwen3 hidden states 9 / 18 / 27 carry ~16k outlier channels: a bf16 encode moves the render off the reference.
+        te_fp32_compute = True,
         # FLUX.2-dev VAE; cudnn.benchmark's per-process conv pick split decodes, so it is off.
         cudnn_benchmark = False,
         uses_negative_prompt = False,

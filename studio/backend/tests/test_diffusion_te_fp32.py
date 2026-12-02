@@ -1,0 +1,175 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+"""Opt-in fp32 prompt encoding for FLUX.2 klein, on tiny random Qwen3 encoders (CPU)."""
+
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+
+import pytest
+
+torch = pytest.importorskip("torch")
+transformers = pytest.importorskip("transformers")
+
+from core.inference import diffusion_families as families  # noqa: E402
+from core.inference import diffusion_te_fp32 as te32  # noqa: E402
+
+BACKEND = Path(__file__).resolve().parents[1]
+
+
+def _family(name):
+    for fam in families._FAMILIES:
+        if fam.name == name:
+            return fam
+    raise AssertionError(f"no family {name}")
+
+
+def _tiny_qwen3(seed = 0):
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    torch.manual_seed(seed)
+    cfg = Qwen3Config(
+        vocab_size = 256,
+        hidden_size = 64,
+        intermediate_size = 160,
+        num_hidden_layers = 4,
+        num_attention_heads = 4,
+        num_key_value_heads = 2,
+        head_dim = 16,
+        max_position_embeddings = 128,
+    )
+    model = Qwen3ForCausalLM(cfg).eval()
+    with torch.no_grad():
+        # the outlier channel klein's encoder carries
+        model.model.embed_tokens.weight[:, 3] = 4096.0
+    return model
+
+
+def _hidden(model, ids):
+    with torch.no_grad():
+        out = model(input_ids = ids, attention_mask = torch.ones_like(ids), output_hidden_states = True)
+    return torch.stack([h.float() for h in out.hidden_states[1:]])
+
+
+def _rel(a, b):
+    return float((a - b).norm() / b.norm())
+
+
+def test_klein_family_is_eligible_for_fp32_encode():
+    assert _family("flux.2-klein").te_fp32_compute is True
+    assert _family("flux.1").te_fp32_compute is False
+
+
+def test_installed_encoder_matches_fp32_reference():
+    ids = torch.randint(0, 256, (1, 24))
+    ref = _tiny_qwen3()
+    fp32 = copy.deepcopy(ref).float()
+    stock = copy.deepcopy(ref).to(torch.bfloat16)
+    patched = copy.deepcopy(ref).to(torch.bfloat16)
+    n = te32.install_te_fp32(patched)
+    assert n == sum(1 for m in patched.modules() if type(m) is torch.nn.Linear)
+    assert all(p.dtype == torch.bfloat16 for p in patched.parameters())
+    want = _hidden(fp32, ids)
+    err_patched = _rel(_hidden(patched, ids), want)
+    err_stock = _rel(_hidden(stock, ids), want)
+    assert err_patched < 2e-3, err_patched
+    assert err_stock > 4 * err_patched, (err_stock, err_patched)
+
+
+def test_install_is_idempotent_and_skips_quantised_linears():
+    model = _tiny_qwen3().to(torch.bfloat16)
+
+    class _QuantLinear(torch.nn.Linear):
+        pass
+
+    model.model.layers[0].mlp.down_proj.__class__ = _QuantLinear
+    first = te32.install_te_fp32(model)
+    assert te32.install_te_fp32(model) == first
+    assert "forward" not in model.model.layers[0].mlp.down_proj.__dict__
+    assert "forward" in model.model.layers[0].mlp.up_proj.__dict__
+
+
+def test_split_bf16_gemm_tracks_fp32():
+    torch.manual_seed(0)
+    x = torch.randn(32, 64) * 40.0
+    x[:, 5] = 16391.75
+    w = (torch.randn(48, 64) * 0.05).to(torch.bfloat16)
+    want = x @ w.float().t()
+
+    def emulated_mm(a, b):  # bf16 inputs, fp32 accumulate and output (CPU has no mm.dtype kernel)
+        return a.float() @ b.float()
+
+    got = te32.split_bf16_linear(x, w, mm = emulated_mm)
+    bf16 = x.to(torch.bfloat16).float() @ w.float().t()
+    assert got.dtype == torch.float32
+    assert _rel(got, want) < 1e-5
+    assert _rel(bf16, want) > 100 * _rel(got, want)
+
+
+class _Pipe:
+    def __init__(self, enc):
+        self.text_encoder = enc
+
+
+def test_apply_is_opt_in_and_respects_family_and_quant(monkeypatch):
+    klein, other = _family("flux.2-klein"), _family("flux.1")
+    enc = _tiny_qwen3().to(torch.bfloat16)
+    monkeypatch.delenv(te32.TE_FP32_ENV, raising = False)
+    assert "skipped" in te32.apply_te_fp32(_Pipe(enc), family = klein)
+    assert not getattr(enc, "_unsloth_te_fp32", None)
+    monkeypatch.setenv(te32.TE_FP32_ENV, "1")
+    assert "skipped" in te32.apply_te_fp32(_Pipe(enc), family = other)
+    assert "skipped" in te32.apply_te_fp32(_Pipe(enc), family = klein, te_quant = "int8")
+    assert not getattr(enc, "_unsloth_te_fp32", None)
+    out = te32.apply_te_fp32(_Pipe(enc), family = klein)
+    assert out["applied"]["text_encoder"] > 0
+
+
+def test_load_path_installs_before_placement():
+    src = (BACKEND / "core" / "inference" / "diffusion.py").read_text()
+    call = src.index("apply_te_fp32(pipe, family = fam, te_quant = te_quant")
+    assert src.index("te_outcome = quantize_text_encoders(") < call
+    assert call < src.index("refined_plan = refine_memory_plan_for_components(")
+
+
+def test_default_leaves_encoder_untouched(monkeypatch):
+    monkeypatch.delenv(te32.TE_FP32_ENV, raising = False)
+    ids = torch.randint(0, 256, (2, 24))
+    ref = _tiny_qwen3().to(torch.bfloat16)
+    enc = copy.deepcopy(ref)
+    te32.apply_te_fp32(_Pipe(enc), family = _family("flux.2-klein"), te_quant = None)
+    assert not any("forward" in m.__dict__ for m in enc.modules())
+    assert not enc.model.embed_tokens._forward_hooks
+    assert torch.equal(_hidden(enc, ids), _hidden(ref, ids))
+
+
+def test_fp32_encode_keys_the_persistent_cache_apart(monkeypatch, tmp_path):
+    from core.inference import diffusion_cond_cache as cond_cache
+
+    monkeypatch.setenv("UNSLOTH_DIFFUSION_COND_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv(te32.TE_FP32_ENV, "1")
+    calls = []
+
+    class _CachePipe(_Pipe):
+        def encode_prompt(
+            self,
+            prompt,
+            device = None,
+        ):
+            calls.append(prompt)
+            return (torch.zeros(1, 4), None)
+
+    def _load(fp32):
+        pipe = _CachePipe(_tiny_qwen3().to(torch.bfloat16))
+        if fp32:
+            te32.apply_te_fp32(pipe, family = _family("flux.2-klein"))
+        cond_cache.install(pipe, family = "flux.2-klein", repo_id = "r", dtype = "torch.bfloat16")
+        pipe.encode_prompt("a sloth")
+
+    _load(False)
+    _load(True)
+    _load(False)
+    _load(True)
+    assert len(calls) == 2
