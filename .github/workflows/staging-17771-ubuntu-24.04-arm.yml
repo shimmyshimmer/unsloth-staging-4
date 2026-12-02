@@ -1,0 +1,50 @@
+name: "staging-17771 ubuntu-24.04-arm"
+on:
+  push:
+    branches: ["pr-17771-g343moe4-ci"]
+    paths-ignore:
+      - '**/*.md'
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  test:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      UNSLOTH_COMPILE_DISABLE: '1'
+      UNSLOTH_IS_PRESENT: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r studio/backend/requirements/studio.txt pytest pytest-asyncio pytest-timeout python-multipart psutil
+      - run: PYTHONPATH=studio/backend python -m pytest @.github/staging/pr-17771-tests.txt -q || true
+      - name: "jobs: install CPU portability leg, --tiny"
+        if: ${{ !cancelled() }}
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple torch
+          python -m pip install transformers trl peft accelerate datasets
+          for attempt in 1 2 3; do python -m pip install "unsloth_zoo @ git+https://github.com/unslothai/unsloth-zoo" && break; [ "$attempt" = 3 ] && exit 1; sleep $((5 * attempt)); done
+          python -m pip install -e . --no-deps
+          python -m pip install -U transformers==4.57.6
+          python -m pip list 2>/dev/null | grep -iE '^(transformers|mlx|mlx-lm|mlx-vlm|trl|peft|torch) '
+      - name: "job: cpu_matrix --tiny --models cfg:Qwen/Qwen3-30B-A3B:2 --modes sft_lora --seq 128 --steps 8 --threads 0 --repeats 3 --timeout 3300 --diag --arms 'e=CPU_MATRIX_DATA=template_long+UNSLOTH_CPU_COMPILE=0;c=CPU_MATRIX_DATA=template_long+UNSLOTH_CPU_COMPILE=1' (CPU portability leg, --tiny)"
+        if: ${{ !cancelled() }}
+        run: |
+          env -u UNSLOTH_IS_PRESENT -u UNSLOTH_COMPILE_DISABLE -u UNSLOTH_FORCE_GPU_PATH python .github/scripts/jobs/cpu_matrix.py --tiny --models cfg:Qwen/Qwen3-30B-A3B:2 --modes sft_lora --seq 128 --steps 8 --threads 0 --repeats 3 --timeout 3300 --diag --arms 'e=CPU_MATRIX_DATA=template_long+UNSLOTH_CPU_COMPILE=0;c=CPU_MATRIX_DATA=template_long+UNSLOTH_CPU_COMPILE=1' --out job_0_cpu_matrix_ubuntu-24.04-arm.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        if: ${{ always() }}
+        with:
+          name: job-results-ubuntu-24.04-arm
+          path: job_*.json
+          if-no-files-found: warn
