@@ -1,0 +1,90 @@
+name: "staging-20585 macos-26"
+on:
+  push:
+    branches: ["pr-20585-apple-ci"]
+    paths-ignore:
+      - '**/*.md'
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      UNSLOTH_COMPILE_DISABLE: '1'
+      UNSLOTH_IS_PRESENT: '1'
+      UNSLOTH_FORCE_GPU_PATH: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r studio/backend/requirements/studio.txt pytest pytest-asyncio pytest-timeout python-multipart psutil
+      - run: |
+          for attempt in 1 2 3; do python -m pip install --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple "unsloth_zoo @ git+https://github.com/unslothai/unsloth-zoo" trl peft && break; [ "$attempt" = 3 ] && exit 1; sleep $((5 * attempt)); done
+      - run: python -c "import torch, importlib.util as u; assert u.find_spec('unsloth_zoo'); print('torch', torch.__version__); assert '+cu' not in torch.__version__"
+      - run: python -m pip install git+https://github.com/unslothai/unsloth-zoo mlx mlx-lm mlx-vlm gguf
+      - run: python -c "import importlib.util as u, mlx.core as mx, mlx_lm; assert u.find_spec('unsloth_zoo'), 'unsloth_zoo missing'; print('mlx', mx.__version__, mx.default_device())"
+      - run: python -m pip install transformers
+
+      - name: Compare the PR head and merge base
+        run: |
+          set -euo pipefail
+          base=089ec0e34f72069566081a84476f4e5c243eca2e
+          head=b783f1b7122f87ff0c1e5414c1de8af157c10553
+          target=studio/backend/tests/test_mlx_inference_backend.py
+          upstream=https://github.com/unslothai/unsloth.git
+          git fetch --no-tags --depth=1 "$upstream" "$base" refs/pull/20585/head
+          git worktree add --detach "$RUNNER_TEMP/pr-base" "$base"
+          git worktree add --detach "$RUNNER_TEMP/pr-head" "$head"
+          cp "$RUNNER_TEMP/pr-head/$target" "$RUNNER_TEMP/pr-base/$target"
+          export PYTHONDONTWRITEBYTECODE=1
+          for arm in base head; do
+            (
+              cd "$RUNNER_TEMP/pr-$arm"
+              export PYTHONPATH="$PWD/studio/backend"
+              python -m pytest "$target" -q --tb=short --junitxml="$RUNNER_TEMP/$arm.xml"
+            ) || { rc=$?; [ "$rc" -eq 1 ] || exit "$rc"; }
+          done
+          python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          from collections import Counter
+          from pathlib import Path
+
+          root = Path(os.environ["RUNNER_TEMP"])
+          arms = {}
+          for arm in ("base", "head"):
+              arms[arm] = {
+                  test.attrib["name"]: "fail" if any(test.find(k) is not None for k in ("failure", "error"))
+                  else "skip" if test.find("skipped") is not None else "pass"
+                  for test in ET.parse(root / f"{arm}.xml").iter("testcase")
+              }
+              print(arm, dict(Counter(arms[arm].values())))
+          base, head = arms["base"], arms["head"]
+          shared_failures = sorted(n for n in base if base[n] == head.get(n) == "fail")
+          regressions = sorted(n for n in base if base[n] == "pass" and head.get(n) != "pass")
+          regressions += sorted(n for n in head if head[n] == "fail" and base.get(n) != "fail" and n not in regressions)
+          required = [
+              "test_a_cleanup_rewrite_never_streams_the_start_of_a_stop_sequence",
+              "test_an_unmatched_stop_streams_stable_text_and_flushes_the_rest",
+          ]
+          print(f"::notice title=Shared failures::{', '.join(shared_failures) or 'none'}")
+          for name in required:
+              print(f"::notice title=Streaming differential::{name}: {base.get(name)} -> {head.get(name)}")
+          if regressions:
+              print(f"::error title=Regressions::{', '.join(regressions)}")
+          if not all(base.get(n) == "fail" and head.get(n) == "pass" for n in required):
+              raise SystemExit("The APPLE base/head streaming differential did not engage.")
+          if regressions:
+              raise SystemExit(1)
+          PY
