@@ -13,7 +13,11 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 from core.inference.cloud_compaction import fit_steps as _fit_steps, stream_with_overflow_retry
-from core.inference.external_provider import ExternalProviderClient, _is_kimi_k3
+from core.inference.external_provider import (
+    CONTINUATION_FLAG_PROVIDERS,
+    ExternalProviderClient,
+    _is_kimi_k3,
+)
 
 
 # The cancel paths only set a threading.Event, so poll it (same interval as the Codex client).
@@ -55,6 +59,8 @@ class OAICompatTransport:
         first_turn_overrides: dict[str, Any] | None = None,
         reply_limit: Callable[[list[dict[str, Any]], list[dict[str, Any]] | None], int]
         | None = None,
+        native_tool_format: Any = None,
+        prefilled_thought_closers: tuple[str, ...] = (),
         **request_kwargs: Any,
     ) -> None:
         """message_fitter: coroutine or async generator yielding progress lines, then (messages,
@@ -69,6 +75,8 @@ class OAICompatTransport:
         self._first_turn_overrides = dict(first_turn_overrides or {})
         self._reply_limit = reply_limit
         self._request_kwargs = request_kwargs
+        self.native_tool_format = native_tool_format
+        self._template_thought_closers = prefilled_thought_closers
         # Anthropic can leave a hosted call pending beside a client call; its continuation accepts only tool results.
         self.tool_result_only_continuation = client.provider_type == "anthropic"
         self._initial_message_count: int | None = None
@@ -153,6 +161,12 @@ class OAICompatTransport:
                 messages
                 and isinstance(messages[-1], dict)
                 and messages[-1].get("role") == "assistant"
+            )
+            self.prefilled_thought_closers = (
+                ()
+                if continue_final_message
+                and self._client.provider_type in CONTINUATION_FLAG_PROVIDERS
+                else self._template_thought_closers
             )
             return self._client.stream_chat_completion(
                 messages = messages,
