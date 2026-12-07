@@ -10,6 +10,7 @@ import {
   matchesFormat,
   matchesRecommended,
   matchesRecommendedDiffusion,
+  runsRecommendedFormat,
 } from "../src/features/hub/lib/format-filters.ts";
 import { readSrcAsync } from "./helpers/kit.ts";
 
@@ -65,11 +66,11 @@ test("Recommended lists every GGUF and only the checkpoints this GPU runs native
   assert.equal(matchesRecommended(nvfp4, ["fp8", "nvfp4"]), true);
 });
 
-test("Recommended browsing lists checkpoints only past 30 likes", async () => {
+test("Recommended browsing lists checkpoints only from 10 likes", async () => {
   assert.equal(hasRecommendedCheckpointLikes({ ...gguf, likes: 0 }), true);
   assert.equal(hasRecommendedCheckpointLikes(fp8), false);
-  assert.equal(hasRecommendedCheckpointLikes({ ...fp8, likes: 30 }), false);
-  assert.equal(hasRecommendedCheckpointLikes({ ...fp8, likes: 31 }), true);
+  assert.equal(hasRecommendedCheckpointLikes({ ...fp8, likes: 9 }), false);
+  assert.equal(hasRecommendedCheckpointLikes({ ...fp8, likes: 10 }), true);
   // Safetensors repo cross-tagged "gguf" for a stray .gguf file (Nemotron-3.5-Bolt-74B-A9B).
   const crossTagged = {
     id: "unsloth/NVIDIA-Nemotron-3.5-Bolt-74B-A9B",
@@ -81,7 +82,7 @@ test("Recommended browsing lists checkpoints only past 30 likes", async () => {
     false,
   );
   assert.equal(
-    hasRecommendedCheckpointLikes({ ...crossTagged, likes: 31 }),
+    hasRecommendedCheckpointLikes({ ...crossTagged, likes: 10 }),
     true,
   );
   assert.equal(
@@ -91,13 +92,17 @@ test("Recommended browsing lists checkpoints only past 30 likes", async () => {
   const rule = await readSrcAsync("features/hub/lib/recommended-browse.ts");
   assert.match(
     rule,
-    /\(!browsing \|\|[\s\S]{0,240}hasRecommendedCheckpointLikes\(result\)\)\) &&\s*matchesRecommended\(result, quantFormats\)/,
+    /\(!browsing \|\|[\s\S]{0,240}\(\(runnable && ownerOf\(result\.id\)\.toLowerCase\(\) === "unsloth"\) \|\|\s*hasRecommendedCheckpointLikes\(result\)\)\)\) &&\s*runnable/,
   );
   const page = await readSrcAsync("features/hub/hub-page.tsx");
   assert.match(
     page,
-    /matchesFormat\(row\.result\.isGguf, "gguf"\)\)[\s\S]{0,200}\.filter\(\s*\(row\) => isDiffusionRow\(row\) \|\| hasRecommendedCheckpointLikes\(row\.result\),?\s*\)/,
+    /matchesFormat\(row\.result\.isGguf, "gguf"\)\s*\?[\s\S]{0,140}isDiffusionRow\(row\) \|\| hasRecommendedCheckpointLikes\(row\.result\)\s*:\s*runsRecommendedFormat\(/,
   );
+  assert.match(page, /\.slice\(0, FEED_TRENDING_CARDS\)/);
+  const feed = await readSrcAsync("features/hub/hooks/use-hub-feed.ts");
+  assert.match(feed, /tags: withoutGgufTag\(preset\.tags\)/);
+  assert.match(feed, /const FEED_PAGE_SIZE = 24;/);
 });
 
 test("image and video models skip the likes rules and list full-precision checkpoints", async () => {
@@ -137,7 +142,7 @@ test("the likes threshold only curates Recommended, and Recommended is the defau
   const page = await readSrcAsync("features/hub/hub-page.tsx");
   assert.match(
     page,
-    /if \(format !== "recommended"\) \{\s*return matchesFormat\(detectResultFormat\(result\), format\);\s*\}\s*if \(diffusion\) return matchesRecommendedDiffusion\(result, quantFormats\);\s*return matchesRecommendedBrowse\(result, quantFormats, browsing\);/,
+    /if \(format !== "recommended"\) \{\s*return matchesFormat\(detectResultFormat\(result\), format\);\s*\}\s*if \(diffusion\) return matchesRecommendedDiffusion\(result, quantFormats\);\s*return matchesRecommendedBrowse\(result, quantFormats, browsing, runsMlx\);/,
   );
   assert.match(
     await readSrcAsync("features/hub/lib/recommended-browse.ts"),
@@ -146,7 +151,7 @@ test("the likes threshold only curates Recommended, and Recommended is the defau
   // The search's skip test follows the formats' contents: a system poll's new array must not restart it.
   assert.match(
     page,
-    /const quantFormatsKey = checkpointQuantFormats\.join\(","\);[\s\S]{0,600}\[effectiveDiscoverFormat, searchBrowsing, quantFormatsKey\]/,
+    /const quantFormatsKey = checkpointQuantFormats\.join\(","\);[\s\S]{0,600}\[effectiveDiscoverFormat, searchBrowsing, quantFormatsKey, servesMlx\]/,
   );
   assert.match(
     page,
@@ -215,7 +220,7 @@ test("a capable Recommended channel query drops the GGUF-only tag", async () => 
   const page = await readSrcAsync("features/hub/hub-page.tsx");
   assert.match(
     page,
-    /effectiveDiscoverFormat === "recommended" &&\s*checkpointQuantFormats\.length > 0/,
+    /effectiveDiscoverFormat === "recommended" &&\s*\(checkpointQuantFormats\.length > 0 \|\| servesMlx\)/,
   );
   assert.match(
     page,
@@ -266,4 +271,66 @@ test("an EXL3 checkpoint is recommended only where the host reports an engine fo
   assert.equal(matchesRecommended(named, ["exl3"]), true);
   assert.equal(matchesRecommended(named, ["fp8"]), false);
   assert.equal(matchesRecommended(named, []), false);
+});
+
+test("Recommended keeps a format only where the host runs it, MLX included", () => {
+  const mlx = { id: "unsloth/Qwen3.6-27B-UD-MLX-4bit", isGguf: false };
+  const cardTaggedMlx = {
+    id: "unsloth/gemma-4-E4B-it-8bit",
+    isGguf: false,
+    libraryName: "mlx",
+  };
+  assert.equal(runsRecommendedFormat(mlx, [], true), true);
+  assert.equal(runsRecommendedFormat(cardTaggedMlx, [], true), true);
+  assert.equal(runsRecommendedFormat(mlx, ["fp8", "nvfp4"], false), false);
+  const mlxNvfp4 = { id: "unsloth/Qwen3.6-27B-UD-MLX-NVFP4", isGguf: false };
+  assert.equal(runsRecommendedFormat(mlxNvfp4, ["nvfp4"], false), false);
+  assert.equal(runsRecommendedFormat(mlxNvfp4, [], true), true);
+  assert.equal(
+    runsRecommendedFormat({ ...gguf, tags: ["gguf", "mlx"] }, [], false),
+    true,
+  );
+  assert.equal(runsRecommendedFormat(fp8, ["fp8"], false), true);
+  assert.equal(runsRecommendedFormat(fp8, [], true), false);
+  const nvfp4 = { id: "unsloth/Qwen3.6-27B-NVFP4", isGguf: false };
+  assert.equal(runsRecommendedFormat(nvfp4, ["fp8"], false), false);
+  assert.equal(runsRecommendedFormat(nvfp4, ["fp8", "nvfp4"], false), true);
+});
+
+test("the Hub widens Recommended on an MLX host and passes it to the rule", async () => {
+  const page = await readSrcAsync("features/hub/hub-page.tsx");
+  assert.match(
+    page,
+    /const servesMlx = usePlatformStore\(\(s\) =>\s*isServedByMlx\(false, s\.deviceType, s\.chatOnlyReason, s\.mlxInference\),?\s*\);/,
+  );
+  assert.match(
+    page,
+    /isDiffusionRow\(row\) \? diffusionQuantFormats : checkpointQuantFormats,\s*servesMlx,/,
+  );
+  const picker = await readSrcAsync(
+    "components/assistant-ui/composer-model-picker/composer-model-picker.tsx",
+  );
+  assert.match(
+    picker,
+    /matchesRecommendedBrowse\(r, quantFormats, !hubQuery, servesMlx\)/,
+  );
+});
+
+test("the chat picker's Discover All lists GGUF and MLX, and FP8 / NVFP4 with vLLM or SGLang", async () => {
+  const picker = await readSrcAsync(
+    "components/assistant-ui/composer-model-picker/composer-model-picker.tsx",
+  );
+  assert.match(
+    picker,
+    /\(formatFilter !== "all" \|\|\s*Boolean\(hubQuery\) \|\|\s*r\.isGguf \|\|\s*isMlxId\(r\.id, hasMlxCardTag\(r\)\) \|\|\s*\(checkpointEngine &&\s*FP8_NVFP4\.has\(checkpointQuantFormat\(r\) \?\? ""\)\)\)/,
+  );
+  assert.match(picker, /const checkpointEngine = useCheckpointEngineInstalled\(open\);/);
+  const engines = await readSrcAsync(
+    "features/model-picker/hooks/use-vllm-available.ts",
+  );
+  assert.match(
+    engines,
+    /\(engine\.engine === "vllm" \|\| engine\.engine === "sglang"\) &&\s*engine\.installed &&\s*engine\.unsupported_reason === null/,
+  );
+  assert.match(engines, /enabled \? subscribe : noSubscription/);
 });

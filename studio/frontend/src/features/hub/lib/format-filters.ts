@@ -175,6 +175,23 @@ export function matchesRecommended(
   return format !== null && checkpointQuantFormats.includes(format);
 }
 
+/** MLX weights named for their quant (UD-MLX-NVFP4) run only on an MLX host, never as an NVFP4 checkpoint. */
+export function runsRecommendedFormat(
+  result: {
+    id: string;
+    isGguf: boolean;
+    quantMethod?: string;
+    tags?: readonly string[];
+    libraryName?: string | null;
+  },
+  checkpointQuantFormats: readonly string[],
+  runsMlx: boolean,
+): boolean {
+  return !result.isGguf && isMlxId(result.id, hasMlxCardTag(result))
+    ? runsMlx
+    : matchesRecommended(result, checkpointQuantFormats);
+}
+
 /** Recommended for an image / video model: also full-precision checkpoints, since diffusers repos are the main way to run them. */
 export function matchesRecommendedDiffusion(
   result: { id: string; isGguf: boolean; quantMethod?: string },
@@ -186,8 +203,8 @@ export function matchesRecommendedDiffusion(
   );
 }
 
-// Recommended browsing lists every GGUF but only checkpoints with more than this many likes.
-export const MIN_RECOMMENDED_CHECKPOINT_LIKES = 30;
+// Recommended browsing lists every GGUF but only checkpoints with at least this many likes.
+export const MIN_RECOMMENDED_CHECKPOINT_LIKES = 10;
 
 export function hasRecommendedCheckpointLikes(result: {
   id: string;
@@ -200,7 +217,7 @@ export function hasRecommendedCheckpointLikes(result: {
     isGgufLike(result.id) ||
     (result.isGguf &&
       !result.tags?.some((tag) => tag.toLowerCase() === "safetensors"));
-  return isGgufRepo || (result.likes ?? 0) > MIN_RECOMMENDED_CHECKPOINT_LIKES;
+  return isGgufRepo || (result.likes ?? 0) >= MIN_RECOMMENDED_CHECKPOINT_LIKES;
 }
 
 // Inference-only quant formats Unsloth cannot fine-tune. Matched on the repo
