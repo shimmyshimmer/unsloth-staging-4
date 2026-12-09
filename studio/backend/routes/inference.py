@@ -11773,7 +11773,7 @@ def _loaded_satisfies(requested: str) -> bool:
         return (getattr(llama_backend, "hf_variant", None) or "").lower() == variant.lower()
     backend = get_inference_backend()
     active = getattr(backend, "active_model_name", None)
-    if not active:
+    if not active or not _managed_engine_alive(backend):
         return False
     matches = _matches_any(
         base, [active, public_model_id(active), getattr(backend, "_openai_advertised_id", None)]
@@ -11784,9 +11784,10 @@ def _loaded_satisfies(requested: str) -> bool:
         matches = trained is not None and _norm_path(trained) == _norm_path(active)
     if not matches:
         return False
-    # Only llama.cpp carries a quant identity, so this backend can only match on the repo.
     if looks_like_quant(variant):
-        return False
+        # Besides llama.cpp, only a server engine serving a GGUF carries a quant identity.
+        served = _managed_engine_gguf_variant(backend)
+        return bool(served) and served.lower() == variant.lower()
     if variant:
         from core.inference.local_model_resolver import (
             local_gguf_pinned_variant,
@@ -13094,6 +13095,37 @@ async def _maybe_auto_switch_model(
             else True
         )
 
+        def _managed_engine_serves_target() -> bool:
+            if ollama_target or _alias_reload_due(fastapi_request):
+                return False
+            orchestrator = _peek_inference_backend()
+            entry = _managed_engine_gguf_entry(orchestrator)
+            if entry is None:
+                return False
+            loaded_keys = [
+                orchestrator.active_model_name,
+                getattr(orchestrator, "_openai_advertised_id", None),
+                entry.get("gguf_hf_repo"),
+            ]
+            if not _matches_any(target_id, loaded_keys):
+                # A shared alias cannot vouch for a different path.
+                if _looks_like_local_path(target_id) and _looks_like_local_path(
+                    orchestrator.active_model_name
+                ):
+                    return False
+                if not _matches_any(override_id, loaded_keys):
+                    return False
+            if bare or not variant:
+                return True
+            return (entry.get("gguf_variant") or "").lower() == variant.lower()
+
+        def _serving_backend():
+            if target_is_gguf and not getattr(target_backend, "is_loaded", False):
+                orchestrator = _peek_inference_backend()
+                if _managed_engine_gguf_entry(orchestrator) is not None:
+                    return orchestrator
+            return target_backend
+
         def _already_serving() -> bool:
             # Match the load path and advertised repo id, so either load style counts as already serving.
             if not target_is_gguf:
@@ -13109,7 +13141,7 @@ async def _maybe_auto_switch_model(
                     return False
                 return _matches_any(override_id, loaded_keys)
             if not backend.is_loaded or not backend.model_identifier:
-                return False
+                return _managed_engine_serves_target()
             if _alias_reload_due(fastapi_request):
                 return False
             loaded_keys = {backend.model_identifier.lower()}
@@ -13143,8 +13175,9 @@ async def _maybe_auto_switch_model(
             # Record the alias as public id, resolver branch only (a stash override_id can be a bare path). Lock-free: the busy guard blocks concurrent swaps.
             if resolved is None or not override_id:
                 return
-            if getattr(target_backend, "_openai_advertised_id", None) != override_id:
-                target_backend._openai_advertised_id = override_id
+            serving = _serving_backend()
+            if getattr(serving, "_openai_advertised_id", None) != override_id:
+                serving._openai_advertised_id = override_id
 
         if _already_serving():
             # Claiming it stops a later preview swapping it out from under an active OpenAI caller.
@@ -13584,8 +13617,9 @@ async def _maybe_auto_switch_model(
                                 await _switch_load(load_request)
                             _switch_loaded_ok = True
                             # publish the completed load before a late cancellation is observed.
-                            target_backend._openai_advertised_id = override_id
-                            target_backend._loaded_by_user_action = False
+                            serving_backend = _serving_backend()
+                            serving_backend._openai_advertised_id = override_id
+                            serving_backend._loaded_by_user_action = False
                             _raise_if_generation_cancelled()
                         finally:
                             if not claim_resident:
@@ -42506,6 +42540,39 @@ def _active_mlx_backend():
     if name and isinstance(models, dict) and models.get(name, {}).get("is_mlx"):
         return backend
     return None
+
+
+def _managed_engine_alive(backend) -> bool:
+    """False only for a server engine whose process has exited; nothing else is judged."""
+    engine = getattr(backend, "_managed_engine", None)
+    if engine is None:
+        return True
+    try:
+        return bool(engine.alive())
+    except Exception:
+        return False
+
+
+def _managed_engine_gguf_entry(backend) -> Optional[dict]:
+    name = getattr(backend, "active_model_name", None)
+    models = getattr(backend, "models", None)
+    if (
+        not name
+        or not isinstance(models, dict)
+        or getattr(backend, "_managed_engine", None) is None
+    ):
+        return None
+    entry = models.get(name) or {}
+    if not is_managed_engine(entry.get("engine")):
+        return None
+    if not (entry.get("gguf_variant") or entry.get("gguf_hf_repo")):
+        return None
+    return entry if _managed_engine_alive(backend) else None
+
+
+def _managed_engine_gguf_variant(backend) -> Optional[str]:
+    entry = _managed_engine_gguf_entry(backend)
+    return (entry or {}).get("gguf_variant") or None
 
 
 def _active_managed_engine_backend():
