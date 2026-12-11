@@ -2,7 +2,7 @@
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
 import { cn } from "@/lib/utils";
-import { ArrowDown01Icon } from "@hugeicons/core-free-icons";
+import { ChevronDownStandardIcon } from "@/lib/chevron-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { useState, type ReactNode } from "react";
 
@@ -15,17 +15,20 @@ export function EditorField({
   hint,
   htmlFor,
   error,
+  hideLabel = false,
   children,
 }: {
   label: string;
   hint?: string;
   htmlFor?: string;
   error?: string;
+  /** For a field that is its section's only one, so the section title already names it. */
+  hideLabel?: boolean;
   children: ReactNode;
 }) {
   return (
     <div className="flex flex-col gap-1.5">
-      <label htmlFor={htmlFor} className="text-ui-14 font-semibold text-foreground">
+      <label htmlFor={htmlFor} className={cn("text-ui-14 font-semibold text-foreground", hideLabel && "sr-only")}>
         {label}
       </label>
       {hint ? <p className="-mt-0.5 text-ui-13 text-muted-foreground">{hint}</p> : null}
@@ -58,7 +61,7 @@ export function EditorSection({
         <span className="min-w-0 flex-1 text-ui-15 font-semibold text-foreground">{title}</span>
         {badge ? <span className="text-ui-12 text-muted-foreground">{badge}</span> : null}
         <HugeiconsIcon
-          icon={ArrowDown01Icon}
+          icon={ChevronDownStandardIcon}
           strokeWidth={1.75}
           className={cn("size-4 text-muted-foreground transition-transform", open && "rotate-180")}
         />
