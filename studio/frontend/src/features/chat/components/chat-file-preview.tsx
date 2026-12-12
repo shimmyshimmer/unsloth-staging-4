@@ -1,25 +1,51 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
+import { CodeToggleIcon } from "@/components/assistant-ui/code-toggle-icon";
+import { loadSandboxFile } from "@/components/assistant-ui/link-context-menu";
 import { useSandboxImage } from "@/components/assistant-ui/use-sandbox-image";
+import { CodeSourceView } from "@/components/code-source-view";
 import { Button } from "@/components/ui/button";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import { type TranslationKey, useLocale, useT } from "@/i18n";
+import { PlayIcon } from "@/lib/play-icon";
+import { cn } from "@/lib/utils";
 import {
   ArrowDown01Icon,
   ArrowUp01Icon,
   Cancel01Icon,
 } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { ArtifactHtmlFrame } from "../artifacts/html-frame";
+import { attachmentTextLanguage } from "../attachment-content";
 import { MAX_CHAT_IMAGE_BYTES } from "../image-normalize";
 import {
+  type ChatFilePreviewKind,
+  MAX_TEXT_PREVIEW_BYTES,
   chatFilePreviewSource,
   inlineImageExceedsLimit,
 } from "../lib/chat-file-preview-source";
 import type { ChatFile } from "../lib/chat-files";
+import { CHAT_FILE_ICON_BUTTON, ChatFileIcon } from "./chat-file-icon";
+
+const SURFACE = "min-h-0 overflow-hidden rounded-lg border bg-background";
+const BODY_HEIGHT =
+  "h-[min(45dvh,calc(18rem*var(--ui-space-scale,1)))] sm:h-auto sm:flex-1";
+function Notice({ message }: { message: TranslationKey }) {
+  const t = useT();
+  return (
+    <output className="m-auto max-w-64 px-4 text-center text-ui-12 text-muted-foreground">
+      {t(message)}
+    </output>
+  );
+}
 
 function PreviewImage({ file, source }: { file: ChatFile; source: string }) {
-  const t = useT();
   const inlineSource = file.sandbox ? null : source;
   const inlineTooLarge = useMemo(
     () =>
@@ -46,27 +72,150 @@ function PreviewImage({ file, source }: { file: ChatFile; source: string }) {
   return (
     <div
       ref={ref}
-      className="grid h-[min(35dvh,calc(16rem*var(--ui-space-scale,1)))] grid-cols-[minmax(0,1fr)] grid-rows-[minmax(0,1fr)] place-items-center overflow-hidden rounded-md bg-muted/50 sm:h-auto sm:flex-1"
+      className={cn(
+        SURFACE,
+        BODY_HEIGHT,
+        "bg-muted/50 grid grid-cols-[minmax(0,1fr)] grid-rows-[minmax(0,1fr)] place-items-center p-3",
+      )}
     >
       {src && !message ? (
         <img
           src={src}
           alt={file.name}
           draggable={false}
-          className="size-full object-contain"
+          className="size-full rounded-md object-contain"
           onError={() => setFailedSrc(src)}
         />
       ) : (
-        <output className="px-3 text-center text-ui-13 text-muted-foreground">
-          {t(message ?? "common.loading")}
-        </output>
+        <Notice message={message ?? "common.loading"} />
       )}
     </div>
   );
 }
 
+type TextState =
+  | { status: "loading" }
+  | { status: "loaded"; text: string }
+  | { status: "failed"; tooLarge: boolean };
+
+function useFileText(file: ChatFile): TextState {
+  const inline = file.text;
+  const sessionId = inline == null ? file.sandbox?.sessionId : undefined;
+  const name = file.sandbox?.name;
+  const [loaded, setLoaded] = useState<TextState>({ status: "loading" });
+  useEffect(() => {
+    if (!sessionId || !name) return;
+    let live = true;
+    loadSandboxFile(sessionId, name)
+      .then(async (blob): Promise<TextState> => {
+        if (blob.size > MAX_TEXT_PREVIEW_BYTES) {
+          return { status: "failed", tooLarge: true };
+        }
+        const text = await blob.text();
+        // A NUL in the head means a binary file with a text-looking name.
+        return text.slice(0, 4096).includes("\u0000")
+          ? { status: "failed", tooLarge: false }
+          : { status: "loaded", text };
+      })
+      .catch((): TextState => ({ status: "failed", tooLarge: false }))
+      .then((next) => {
+        if (live) setLoaded(next);
+      });
+    return () => {
+      live = false;
+    };
+  }, [sessionId, name]);
+  if (inline != null) return { status: "loaded", text: inline };
+  return loaded;
+}
+
+function PreviewText({
+  file,
+  kind,
+  htmlView,
+}: {
+  file: ChatFile;
+  kind: "html" | "text";
+  htmlView: "preview" | "code";
+}) {
+  const state = useFileText(file);
+  const language =
+    kind === "html"
+      ? "html"
+      : (attachmentTextLanguage(file.sandbox?.name ?? file.name, null) ??
+        "text");
+  let body: ReactNode;
+  if (state.status === "loading") {
+    body = <Notice message="common.loading" />;
+  } else if (state.status === "failed") {
+    body = (
+      <Notice
+        message={
+          state.tooLarge
+            ? "library.preview.tooLargeToPreview"
+            : "library.preview.cannotPreview"
+        }
+      />
+    );
+  } else if (kind === "html" && htmlView === "preview") {
+    body = (
+      <ArtifactHtmlFrame code={state.text} title={file.name} fill={true} />
+    );
+  } else {
+    body = (
+      <CodeSourceView
+        code={state.text}
+        language={language}
+        className="px-3 py-2.5 [&_[data-streamdown=code-block-header]]:hidden"
+      />
+    );
+  }
+  return (
+    <div className={cn(SURFACE, BODY_HEIGHT, "flex flex-col [&>*]:flex-1")}>
+      {body}
+    </div>
+  );
+}
+
+function ViewButton({
+  label,
+  active,
+  onClick,
+  children,
+}: {
+  label: string;
+  active: boolean;
+  onClick: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild={true}>
+        <button
+          type="button"
+          aria-label={label}
+          aria-pressed={active}
+          onClick={onClick}
+          className={cn(
+            CHAT_FILE_ICON_BUTTON,
+            active && "bg-accent text-foreground",
+          )}
+        >
+          {children}
+        </button>
+      </TooltipTrigger>
+      <TooltipContent side="bottom" sideOffset={6} className="tooltip-compact">
+        {label}
+      </TooltipContent>
+    </Tooltip>
+  );
+}
+
 export function ChatFilePreview({
   file,
+  kind,
+  meta,
+  actions,
   index,
   count,
   onPrevious,
@@ -74,6 +223,9 @@ export function ChatFilePreview({
   onClose,
 }: {
   file: ChatFile;
+  kind: ChatFilePreviewKind | null;
+  meta?: string;
+  actions?: ReactNode;
   index: number;
   count: number;
   onPrevious: () => void;
@@ -82,67 +234,113 @@ export function ChatFilePreview({
 }) {
   const t = useT();
   const locale = useLocale();
-  const source = chatFilePreviewSource(file);
-  if (source === null) return null;
+  const [htmlView, setHtmlView] = useState<"preview" | "code">("preview");
+  if (kind === null) return null;
+  const source = kind === "image" ? chatFilePreviewSource(file) : null;
+  if (kind === "image" && source === null) return null;
+  // A rewrite keeps the id and URL; the new messageId remounts it to fetch again.
+  const bodyKey = JSON.stringify([file.id, file.messageId]);
 
   return (
     <section
       aria-label={file.name}
-      className="flex min-w-0 flex-col gap-1 p-1 sm:absolute sm:inset-0 sm:overflow-y-auto"
+      className="flex min-w-0 flex-col gap-2.5 p-3 sm:absolute sm:inset-0"
     >
-      <div className="flex items-center gap-2 ps-2">
-        <p
-          title={file.name}
-          dir="auto"
-          className="min-w-0 flex-1 truncate text-ui-13 font-medium"
-          aria-live="polite"
-        >
-          {file.name}
-        </p>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-sm"
-          aria-label={t("imageViewer.close")}
-          onClick={onClose}
-        >
-          <HugeiconsIcon icon={Cancel01Icon} className="size-4" />
-        </Button>
-      </div>
-      <PreviewImage
-        // A rewrite keeps the id and URL; the new messageId remounts it to fetch again.
-        key={JSON.stringify([file.id, file.messageId])}
-        file={file}
-        source={source}
-      />
-      <div className="flex items-center justify-center gap-2">
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-sm"
-          aria-label={t("imageViewer.previous")}
-          // Not disabled: a button disabled under focus drops focus to the page.
-          aria-disabled={index === 0}
-          className="aria-disabled:pointer-events-none aria-disabled:opacity-50"
-          onClick={onPrevious}
-        >
-          <HugeiconsIcon icon={ArrowUp01Icon} className="size-4" />
-        </Button>
-        <span dir="ltr" className="text-xs tabular-nums text-muted-foreground">
-          {(index + 1).toLocaleString(locale)} / {count.toLocaleString(locale)}
-        </span>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-sm"
-          aria-label={t("imageViewer.next")}
-          aria-disabled={index === count - 1}
-          className="aria-disabled:pointer-events-none aria-disabled:opacity-50"
-          onClick={onNext}
-        >
-          <HugeiconsIcon icon={ArrowDown01Icon} className="size-4" />
-        </Button>
-      </div>
+      <header className="flex min-h-9 items-center gap-2.5 ps-3">
+        <ChatFileIcon file={file} />
+        <div className="min-w-0 flex-1">
+          <p
+            title={file.name}
+            dir="auto"
+            className="truncate text-sm font-medium leading-tight"
+            aria-live="polite"
+          >
+            {file.name}
+          </p>
+          {meta && (
+            <p className="truncate text-xs tabular-nums text-muted-foreground">
+              {meta}
+            </p>
+          )}
+        </div>
+        <div className="flex shrink-0 items-center">
+          {kind === "html" && (
+            <>
+              <ViewButton
+                label={t("library.preview.code")}
+                active={htmlView === "code"}
+                onClick={() => setHtmlView("code")}
+              >
+                <CodeToggleIcon className="size-4" />
+              </ViewButton>
+              <ViewButton
+                label={t("library.preview.preview")}
+                active={htmlView === "preview"}
+                onClick={() => setHtmlView("preview")}
+              >
+                <PlayIcon strokeWidth={1.75} className="size-4" />
+              </ViewButton>
+            </>
+          )}
+          {actions}
+          <button
+            type="button"
+            className={CHAT_FILE_ICON_BUTTON}
+            aria-label={t("imageViewer.close")}
+            onClick={onClose}
+          >
+            <HugeiconsIcon
+              icon={Cancel01Icon}
+              strokeWidth={1.75}
+              className="size-4"
+            />
+          </button>
+        </div>
+      </header>
+      {kind === "image" && source !== null ? (
+        <PreviewImage key={bodyKey} file={file} source={source} />
+      ) : (
+        <PreviewText
+          key={bodyKey}
+          file={file}
+          kind={kind === "html" ? "html" : "text"}
+          htmlView={htmlView}
+        />
+      )}
+      {count > 1 && (
+        <div className="flex items-center justify-center gap-2">
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            aria-label={t("imageViewer.previous")}
+            // Not disabled: a button disabled under focus drops focus to the page.
+            aria-disabled={index === 0}
+            className="aria-disabled:pointer-events-none aria-disabled:opacity-50"
+            onClick={onPrevious}
+          >
+            <HugeiconsIcon icon={ArrowUp01Icon} className="size-4" />
+          </Button>
+          <span
+            dir="ltr"
+            className="text-xs tabular-nums text-muted-foreground"
+          >
+            {(index + 1).toLocaleString(locale)} /{" "}
+            {count.toLocaleString(locale)}
+          </span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            aria-label={t("imageViewer.next")}
+            aria-disabled={index === count - 1}
+            className="aria-disabled:pointer-events-none aria-disabled:opacity-50"
+            onClick={onNext}
+          >
+            <HugeiconsIcon icon={ArrowDown01Icon} className="size-4" />
+          </Button>
+        </div>
+      )}
     </section>
   );
 }
