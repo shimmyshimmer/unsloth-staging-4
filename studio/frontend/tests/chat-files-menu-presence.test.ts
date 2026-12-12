@@ -43,7 +43,7 @@ test("new inventories only build file groups and rows while the popover content 
   let present = false;
   const children = (props: { children: React.ReactNode }) => props.children;
   const group = t.mock.fn(groupChatFiles);
-  const inspect = t.mock.fn(previewSource.chatFilePreviewSource);
+  const inspect = t.mock.fn(previewSource.chatFilePreviewKind);
   const { ChatFilesMenu } = loadWithStubs<{ ChatFilesMenu: React.FC }>(
     new URL("chat-files-menu.tsx", components),
     {
@@ -63,8 +63,14 @@ test("new inventories only build file groups and rows while the popover content 
         TooltipContent: children,
       },
       "radix-ui": { Tooltip: { Trigger: children } },
-      "../lib/chat-files": { groupChatFiles: group },
-      "../lib/chat-file-preview-source": { chatFilePreviewSource: inspect },
+      "../lib/chat-files": {
+        arrangeChatFiles: (files: ChatFile[], query: string) =>
+          group(files, query, true),
+      },
+      "../lib/chat-file-preview-source": {
+        chatFilePreviewKind: inspect,
+        chatFilePreviewSource: () => null,
+      },
       "@/components/assistant-ui/sandbox-download": {},
       "@/components/assistant-ui/sandbox-files": {},
       "@/components/assistant-ui/sandbox-upload": {},
@@ -72,13 +78,44 @@ test("new inventories only build file groups and rows while the popover content 
       "@/components/assistant-ui/chat-snippet-target": {},
       "@/components/assistant-ui/chat-output-target": {},
       "@/components/ui/touch-click": {},
-      "@/features/settings": {},
+      "@/features/library": {
+        formatSize: (bytes: number | null) =>
+          bytes === null ? null : `${bytes} B`,
+        formatCardTime: () => "",
+        fileKind: () => "document",
+        SortRadio: () => null,
+      },
+      "@/components/ui/dropdown-menu": {
+        DropdownMenu: children,
+        DropdownMenuCheckboxItem: children,
+        DropdownMenuContent: children,
+        DropdownMenuItem: children,
+        DropdownMenuLabel: children,
+        DropdownMenuSeparator: () => null,
+        DropdownMenuTrigger: children,
+      },
+      "@/components/assistant-ui/use-sandbox-image": {
+        useSandboxImage: () => ({
+          ref: { current: null },
+          state: { status: "idle" },
+        }),
+      },
+      "../image-normalize": { MAX_CHAT_IMAGE_BYTES },
+      "../lib/match-ranges": { matchRanges: () => [] },
+      "@/components/ui/button": { Button: "button" },
+      "@/lib/sort-icon": { SortIcon: [] },
+      "@/features/settings": { useShortcut: () => {} },
       "@/lib/native-files": {},
       "@/lib/toast": {},
       "@assistant-ui/react": {},
       "../chat-project-scope": {},
       "../stores/chat-runtime-store": {},
       "../utils/rewind": {},
+      "./chat-file-icon": {
+        CHAT_FILE_ICON_BUTTON: "",
+        ChatFileIcon: () => null,
+        chatFileExtension: () => "txt",
+      },
       "./chat-file-preview": {},
       "./chat-header-menu": {},
     },
@@ -99,8 +136,8 @@ test("new inventories only build file groups and rows while the popover content 
   assert.ok(inspect.mock.callCount() > 0);
 });
 
-test("selecting a non-image renders no preview and skips the image loader", () => {
-  const { ChatFilePreview } = loadWithStubs<typeof Preview>(
+function loadPreview(stubs: Record<string, unknown> = {}) {
+  return loadWithStubs<typeof Preview>(
     new URL("chat-file-preview.tsx", components),
     {
       ...common,
@@ -109,22 +146,102 @@ test("selecting a non-image renders no preview and skips the image loader", () =
         useSandboxImage: () =>
           assert.fail("unexpected image loader for a non-image"),
       },
+      "@/components/assistant-ui/link-context-menu": {
+        loadSandboxFile: () => new Promise(() => {}),
+      },
+      "@/components/code-source-view": {
+        CodeSourceView: (props: { code: string; language: string }) =>
+          React.createElement(
+            "pre",
+            { "data-language": props.language },
+            props.code,
+          ),
+      },
+      "../artifacts/html-frame": {
+        ArtifactHtmlFrame: () => React.createElement("iframe"),
+      },
+      "../attachment-content": {
+        attachmentTextLanguage: (name: string) =>
+          name.endsWith(".py") ? "python" : null,
+      },
       "../image-normalize": { MAX_CHAT_IMAGE_BYTES },
       "../lib/chat-file-preview-source": previewSource,
+      "./chat-file-icon": {
+        CHAT_FILE_ICON_BUTTON: "",
+        ChatFileIcon: () => null,
+      },
+      "@/components/assistant-ui/code-toggle-icon": {
+        CodeToggleIcon: () => null,
+      },
+      "@/lib/play-icon": { PlayIcon: () => null },
+      "@/components/ui/tooltip": {
+        Tooltip: (props: { children: React.ReactNode }) => props.children,
+        TooltipTrigger: (props: { children: React.ReactNode }) =>
+          props.children,
+        TooltipContent: () => null,
+      },
+      ...stubs,
     },
   );
-  const text = file(1);
-  text.sandbox = { sessionId: "chat", name: text.name };
+}
+
+function renderPreview(target: ChatFile) {
+  const { ChatFilePreview } = loadPreview();
   const noop = () => {};
-  const html = renderToStaticMarkup(
+  return renderToStaticMarkup(
     React.createElement(ChatFilePreview, {
-      file: text,
-      index: -1,
+      file: target,
+      kind: previewSource.chatFilePreviewKind(target),
+      index: 0,
       count: 1,
       onPrevious: noop,
       onNext: noop,
       onClose: noop,
     }),
   );
-  assert.equal(html, "");
+}
+
+test("a file that can only be saved renders no preview and skips the image loader", () => {
+  const archive = file(1);
+  archive.name = "archive.zip";
+  archive.sandbox = { sessionId: "chat", name: archive.name };
+  assert.equal(renderPreview(archive), "");
+});
+
+test("an inline snippet previews its text with the language from its name", () => {
+  const snippet = file(2);
+  snippet.name = "snippet.py";
+  snippet.kind = "code";
+  snippet.text = "print('hi')";
+  const html = renderPreview(snippet);
+  assert.match(html, /data-language="python"/);
+  assert.match(html, /print\(&#x27;hi&#x27;\)/);
+});
+
+test("a sandbox text file shows a loading state until it is read", () => {
+  const notes = file(3);
+  notes.sandbox = { sessionId: "chat", name: notes.name };
+  assert.match(renderPreview(notes), /common\.loading/);
+});
+
+test("an HTML file opens as a rendered page with a code toggle", () => {
+  const page = file(4);
+  page.name = "page.html";
+  page.kind = "html";
+  page.text = "<p>hi</p>";
+  const html = renderPreview(page);
+  assert.match(html, /<iframe/);
+  assert.match(html, /aria-pressed="true"/);
+  assert.match(html, /library\.preview\.code/);
+});
+
+test("an edited file opens on its changes, as a diff", () => {
+  const notes = file(5);
+  notes.name = "notes.md";
+  notes.kind = "file";
+  notes.sandbox = { sessionId: "chat", name: notes.name };
+  notes.edits = ["@@ -1 +1 @@\n-a\n+b"];
+  const html = renderPreview(notes);
+  assert.match(html, /data-language="diff"/);
+  assert.match(html, /chatFiles\.changes/);
 });
