@@ -39,7 +39,7 @@ export function CharacterCard({
   const holder = useRef<HTMLDivElement>(null);
   // A large library would otherwise fetch every picture at once.
   const seen = useSeen(holder);
-  const square = useCharacterPreferences((s) => s.cardShape === "square");
+  const square = useCharacterPreferences((s) => s.cardShape === "square") || Boolean(character.assistant);
   const chats =
     character.chatCount === 0
       ? null
@@ -68,6 +68,7 @@ export function CharacterCard({
         <Portrait
           subject={seen ? character : { ...character, hasAvatar: false }}
           variant="card"
+          liftEmoji={true}
           className={cn(
             "w-full transition-[filter] duration-150 group-hover/char:brightness-[1.08]",
             square ? "aspect-square" : "aspect-[2/3]",
@@ -81,6 +82,9 @@ export function CharacterCard({
         <span className="line-clamp-2 font-heading text-ui-16 font-semibold leading-tight [text-shadow:0_1px_2px_rgb(0_0_0/0.35)]">
           {character.name}
         </span>
+        {character.assistant && character.creatorNotes.trim() ? (
+          <span className="line-clamp-2 text-ui-12 leading-snug text-white/80">{character.creatorNotes}</span>
+        ) : null}
       </div>
       <Checkbox
         checked={selected}

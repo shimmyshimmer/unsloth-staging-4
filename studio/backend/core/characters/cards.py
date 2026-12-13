@@ -43,6 +43,13 @@ MAX_TAGS = 64
 MAX_TAG_CHARS = 100
 # Where a character's read-aloud voice lives; it names this install's saved voices, so cards never carry it.
 VOICE_EXTENSION = "unsloth_voice"
+# Unlike the voice, part of the card's definition, so exports keep it.
+ASSISTANT_EXTENSION = "unsloth_assistant"
+MAX_ASSISTANT_STARTERS = 8
+MAX_STARTER_CHARS = 500
+MAX_EMOJI_CHARS = 16
+MAX_CONTEXT_MESSAGES = 200
+REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 # Every stored avatar is decoded once on import; this bounds what a browser will later decode.
 MAX_AVATAR_PIXELS = MAX_IMAGE_PIXELS
 _AVATAR_FORMATS = {
@@ -348,6 +355,50 @@ def _string_list(
             warnings.append(f"Kept the first {limit} of {len(seen)} {label}.")
         if clipped:
             warnings.append(f"Shortened {label} longer than {max_chars:,} characters.")
+    return out
+
+
+def assistant_config(extensions: Any) -> Optional[dict]:
+    value = extensions.get(ASSISTANT_EXTENSION) if isinstance(extensions, dict) else None
+    if not isinstance(value, dict):
+        return None
+    emoji = _text(value.get("emoji"), None).strip() if isinstance(value.get("emoji"), str) else ""
+    starters = value.get("starters")
+    out: dict[str, Any] = {
+        "emoji": emoji[:MAX_EMOJI_CHARS],
+        "starters": _string_list(starters, MAX_ASSISTANT_STARTERS, MAX_STARTER_CHARS)
+        if isinstance(starters, list)
+        else [],
+    }
+    for key, low, high in (("temperature", 0, 2), ("topP", 0, 1)):
+        number = value.get(key)
+        if (
+            isinstance(number, (int, float))
+            and not isinstance(number, bool)
+            and math.isfinite(number)
+            and low <= number <= high
+        ):
+            out[key] = float(number)
+    count = value.get("contextMessages")
+    if (
+        isinstance(count, int)
+        and not isinstance(count, bool)
+        and 1 <= count <= MAX_CONTEXT_MESSAGES
+    ):
+        out["contextMessages"] = count
+    for key in ("webSearch", "codeTools", "mcpTools", "thinking"):
+        if isinstance(value.get(key), bool):
+            out[key] = value[key]
+    if value.get("thinkingEffort") in REASONING_EFFORTS:
+        out["thinkingEffort"] = value["thinkingEffort"]
+    for key, limit in (
+        ("knowledgeBaseId", 256),
+        ("replyLanguage", MAX_SHORT_CHARS),
+        ("preferredModel", 1000),
+    ):
+        text = value.get(key)
+        if isinstance(text, str) and text.strip():
+            out[key] = text.strip()[:limit]
     return out
 
 
