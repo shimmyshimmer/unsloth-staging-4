@@ -14,7 +14,7 @@ import {
   useInCharacterReply,
 } from "@/features/characters";
 import { addressName } from "@/features/profile";
-import { AiSpeechIcon, BookmarkIcon, FileSearchIcon, FilterHorizontalCircleIcon, TrashIcon } from "@/lib/hugeicons-derived";
+import { AiSpeechIcon, AssistantIcon, BookmarkIcon, FileSearchIcon, FilterHorizontalCircleIcon, TrashIcon } from "@/lib/hugeicons-derived";
 import { createPortal } from "react-dom";
 import {
   canQueueTextAttachment,
@@ -7346,7 +7346,7 @@ const ComposerToolsMenu: FC<{
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [skillsOn, setSkillsOn] = useSkillsSwitch();
   const [promptStorageOpen, setPromptStorageOpen] = useState(false);
-  const [characterPickerOpen, setCharacterPickerOpen] = useState(false);
+  const [characterPickerOpen, setCharacterPickerOpen] = useState<"character" | "assistant" | null>(null);
   const [libraryPickerOpen, setLibraryPickerOpen] = useState(false);
   const libraryPickerRequested = useRef(false);
   const activeThreadId = useChatRuntimeStore((s) => s.activeThreadId);
@@ -7690,9 +7690,15 @@ const ComposerToolsMenu: FC<{
       </DropdownMenuSub>
     ),
     characters: (
-      <DropdownMenuItem onSelect={() => setCharacterPickerOpen(true)}>
+      <DropdownMenuItem onSelect={() => setCharacterPickerOpen("character")}>
         <HugeiconsIcon icon={MaskTheater02Icon} strokeWidth={2} />
         {t("characters.plusMenu")}
+      </DropdownMenuItem>
+    ),
+    assistants: (
+      <DropdownMenuItem onSelect={() => setCharacterPickerOpen("assistant")}>
+        <HugeiconsIcon icon={AssistantIcon} strokeWidth={2} />
+        {t("characters.plusMenuAssistant")}
       </DropdownMenuItem>
     ),
   };
@@ -7709,7 +7715,7 @@ const ComposerToolsMenu: FC<{
     ) : null}
     {characterPickerOpen ? (
       <Suspense fallback={null}>
-        <LazyCharacterChatPicker onClose={() => setCharacterPickerOpen(false)} />
+        <LazyCharacterChatPicker only={characterPickerOpen} onClose={() => setCharacterPickerOpen(null)} />
       </Suspense>
     ) : null}
     <PromptStorageDialog
