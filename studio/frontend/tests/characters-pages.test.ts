@@ -65,7 +65,7 @@ test("the save body clears an empty note and book and drops blank alternate gree
   assert.equal(fields.name, "Mara");
   assert.deepEqual(fields.alternateGreetings, ["hi"]);
   assert.equal("depthPrompt" in fields, false);
-  assert.deepEqual(clear, ["depthPrompt", "characterBook", "voice"]);
+  assert.deepEqual(clear, ["depthPrompt", "characterBook", "voice", "assistant"]);
 });
 
 test("the token estimate counts every field sent each turn", () => {
@@ -189,4 +189,9 @@ test("a sort chosen in Settings reaches the mounted library", () => {
   writeSort("recent");
   assert.deepEqual(seen, ["name"]);
   assert.match(read("features/characters/components/characters-library.tsx"), /useEffect\(\(\) => subscribeSort\(setSort\), \[\]\);/);
+});
+
+test("the characters route waits for the auth guard before redirecting old assistant links", () => {
+  const route = readFileSync(new URL("../src/app/routes/characters.tsx", import.meta.url), "utf8");
+  assert.match(route, /beforeLoad: async \(\{ search \}\) => \{\s*await requireAuth\(\);/);
 });
