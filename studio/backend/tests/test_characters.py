@@ -782,11 +782,8 @@ def test_starter_characters_arrive_once_with_portraits_and_stay_deleted(client):
         "Brannoc Steele",
         "Elowen",
         "Kael Ardent",
-        "Dr. Vivienne Hart",
-        "Julian Cross",
         "Magnus Fairweather",
         "Ashvin Varendra",
-        "Sloane Mercer",
     }
     assert all(c["hasAvatar"] and c["creator"] == "Unsloth" for c in starters)
     rin = next(c for c in starters if c["name"] == "Rin Takeda")
@@ -803,6 +800,30 @@ def test_starter_characters_arrive_once_with_portraits_and_stay_deleted(client):
     again = client.get("/api/characters").json()["characters"]
     assert len([c for c in again if "Starter" in c["tags"]]) == len(STARTERS) - 1
     assert all(c["name"] != "Rin Takeda" for c in again)
+
+
+def test_retired_starters_leave_only_when_never_edited_or_chatted_with(client):
+    from storage import characters_db
+
+    def seed_old(starter, name):
+        fields = {"name": name, "creator": "Unsloth", "tags": ["Starter"]}
+        return characters_db.create_character(fields, starter_id = starter)
+
+    untouched = seed_old("sloane-mercer", "Sloane Mercer")
+    edited = seed_old("vivienne-hart", "Dr. Vivienne Hart")
+    client.patch(f"/api/characters/{edited['id']}", json = {"favorite": True})
+    chatted = seed_old("julian-cross", "Julian Cross")
+    client.post("/api/characters/chats", json = {"characterIds": [chatted["id"]]})
+
+    names = {c["name"] for c in client.get("/api/characters").json()["characters"]}
+    assert "Sloane Mercer" not in names
+    assert {"Dr. Vivienne Hart", "Julian Cross"} <= names
+    assert characters_db.get_character(untouched["id"]) is None
+
+    # Once per account: a card the user makes later under the same name stays.
+    characters_db.create_character({"name": "Sloane Mercer", "creator": "Unsloth", "tags": ["Starter"]})
+    again = {c["name"] for c in client.get("/api/characters").json()["characters"]}
+    assert "Sloane Mercer" in again
 
 
 def test_starters_list_in_the_curated_order(client):
