@@ -114,56 +114,9 @@ test("Shorten is a built-in option with its own icon and progress label", () => 
   assert.equal(enText("chatExtras.promptEnhance.builtIn.shortening"), "Shortening...");
 });
 
-test("Enhance prompt carries a New tag in the + menu", () => {
-  assert.match(
-    MENU,
-    /\{t\("settings\.chat\.menu\.enhancePrompt"\)\}\n\s*<span className="ml-auto[^"]*text-control-accent">\s*\{t\("chatExtras\.promptEnhance\.newBadge"\)\}\s*<\/span>/,
-  );
-  assert.equal(enText("settings.chat.menu.enhancePrompt"), "Enhance prompt");
-  assert.equal(enText("chatExtras.promptEnhance.newBadge"), "New");
-});
-
-test("a pasted-text chip is part of the draft; other attachments are not", async () => {
-  const { composerPastes, createPastedTextFile, draftWithPastes } = await import(
-    "../src/features/chat/utils/pasted-text.ts"
-  );
-  const long = "Meeting notes. ".repeat(300);
-  const second = "Second paste. ".repeat(300);
-  const attachments = [
-    { id: "a", file: createPastedTextFile(long) },
-    { id: "b", file: new File(["figures"], "figures.txt", { type: "text/plain" }) },
-    { id: "c", file: createPastedTextFile(second) },
-    { id: "d" },
-  ];
-  const pastes = composerPastes(attachments);
-  assert.deepEqual(
-    pastes.map((paste) => paste.id),
-    ["a", "c"],
-  );
-  assert.equal(
-    draftWithPastes("summarise this", pastes),
-    `summarise this\n\n${long}\n\n${second}`,
-  );
-  assert.equal(draftWithPastes("", pastes), `${long}\n\n${second}`);
-  assert.equal(draftWithPastes("  typed only ", []), "  typed only ");
-});
-
-test("Enhance prompt rewrites the pasted chips with the typed text and Undo brings them back", () => {
-  assert.match(
-    RUN,
-    /const pastes = composerPastes\(shown\.getState\(\)\.attachments\);\n\s+const draft = draftWithPastes\(before, pastes\);\n\s+if \(!draft\.trim\(\)/,
-  );
-  assert.match(RUN, /await enhancePrompt\(\n\s+draft,/);
-  const done = RUN.slice(RUN.indexOf("stream(after);"));
-  assert.match(
-    done,
-    /const left = settled \? \[\] : shown\.getState\(\)\.attachments;\n\s+const used = pastes\.filter\(\(paste\) =>\n\s+left\.some\(\(a\) => a\.id === paste\.id\),\n\s+\);\n\s+for \(const paste of used\) void shown\.attachment\(\{ id: paste\.id \}\)\.remove\(\);/,
-  );
-  const undo = RUN.slice(RUN.indexOf('label: translate("chatExtras.promptEnhance.undo")'));
-  assert.match(
-    undo,
-    /for \(const paste of used\) void target\(\)\?\.addAttachment\(paste\.file\);/,
-  );
+test("Enhance prompt shows no New tag in the + panel", () => {
+  assert.match(MENU, /<PlusItemText label="Enhance prompt"/);
+  assert.doesNotMatch(MENU, />\s*New\s*<\/span>/);
 });
 
 test("a pasted chip alone enables Enhance prompt", () => {

@@ -36,10 +36,29 @@ import {
 } from "./utils/composer-preferences";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
-import { AiSpeechIcon, BookmarkIcon, FileSearchIcon, FilterHorizontalCircleIcon } from "@/lib/hugeicons-derived";
+import { AiSpeechIcon, BookmarkIcon, FileSearchIcon } from "@/lib/hugeicons-derived";
+import {
+  afterPlusPanelCloses,
+  runAfterPlusPanelCloses,
+  PLUS_ITEM_DESCRIPTIONS,
+  PlusItemText,
+  plusOffText,
+  PlusMenuFooter,
+  PlusSubContent,
+  PlusMenuNoResults,
+  PlusMenuQueryContext,
+  PlusMenuSection,
+  matchesPlusQuery,
+  plusOrderCustomized,
+  sectionPlusItems,
+  usePlusMenuPlacement,
+  usePlusMenuSearch,
+} from "@/components/assistant-ui/plus-menu-parts";
+import { PlusMcpSubmenu, PlusSkillsSubmenu } from "@/features/chat/plus-menu-submenus";
+
+const NEEDS_TOOL_MODEL = "Needs a model with tool calling";
 import { InternetGlyph } from "@/lib/internet-icon";
 import { MicIcon } from "@/lib/mic-icon";
-import { MenuTickIcon } from "@/lib/tick-icon";
 import { BrowserAgentMenuItem, BrowserAgentPill } from "@/features/browser/agent/lazy-composer-toggle";
 import { ComputerUseMenuItem, ComputerUsePill } from "@/features/computer-use/lazy-composer-toggle";
 import { markComposerScrollEdges } from "@/lib/composer-scroll-fade";
@@ -48,7 +67,6 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuShortcut,
   DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuSub,
@@ -136,7 +154,6 @@ import {
   LayoutTwoColumnIcon,
   McpServerIcon,
   Scroll01Icon,
-  MoreHorizontalIcon,
   PlusSignIcon,
   Cancel01Icon,
 } from "@hugeicons/core-free-icons";
@@ -169,7 +186,8 @@ import {
 } from "./api/prompts-api";
 import { PromptCountBadge } from "./prompt-storage/prompt-count-badge";
 import { insertSavedPrompt } from "./prompt-storage/insert-prompt";
-import { McpComposerButton } from "./mcp-composer-button";
+import { McpComposerButton, useMcpMenu } from "./mcp-composer-button";
+import { ChatSkillsDialog } from "./components/chat-skills-dialog";
 import { SkillsComposerButton, useSkillsSwitch } from "./skills-composer-button";
 import { PermissionModeComposerPill } from "./permission-mode-select";
 import { reasoningCapsFromLoad } from "./lib/apply-inference-status-to-store";
@@ -246,7 +264,6 @@ import { useUiSpaceScale } from "@/hooks/use-ui-space-scale";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { translate, useT } from "@/i18n";
 import {
-  splitPlusMenuItems,
   type PlusMenuItemId,
   usePlusMenuPrefsStore,
 } from "./stores/plus-menu-prefs-store";
@@ -828,8 +845,10 @@ export function SharedComposer({
       if (seq === recentSeqRef.current) setRecentLists([]);
     }
   }, []);
-  const plusPins = usePlusMenuPrefsStore((s) => s.pins);
   const plusOrder = usePlusMenuPrefsStore((s) => s.order);
+  const plusPins = usePlusMenuPrefsStore((s) => s.pins);
+  const plusWidth = usePlusMenuPrefsStore((s) => s.widthPercent);
+  const plusDescriptions = usePlusMenuPrefsStore((s) => s.showDescriptions);
   const [isQueueRunning, setIsQueueRunning] = useState(false);
   const [queueProgress, setQueueProgress] = useState({ current: 0, total: 0 });
   const queueRef = useRef<string[]>([]);
@@ -2532,9 +2551,19 @@ export function SharedComposer({
     { enabled: chatActive },
   );
   const [plusOpen, setPlusOpen] = useState(false);
+  const plusRef = useRef<HTMLButtonElement>(null);
+  const search = usePlusMenuSearch(plusOpen, text, setCurrentText, textareaRef, () =>
+    setPlusMenuOpen(false),
+  );
+  // A pick from a search means "use this": it switches a toggle on, never off.
+  const searchOn = (on: boolean) => search.query !== "" || !on;
+  // Kept here, outside the panel, so the MCP setup and Skills dialogs survive the panel closing.
+  const mcpMenu = useMcpMenu({ watch: false, openDialog: afterPlusPanelCloses });
+  const [skillsDialogOpen, setSkillsDialogOpen] = useState(false);
   const setPlusMenuOpen = (open: boolean) => {
     setPlusOpen(open);
     if (open) void refreshRecentPrompts();
+    else search.reset();
   };
   useShortcut(
     "openComposerMenu",
@@ -2640,50 +2669,36 @@ export function SharedComposer({
             setRagPanelHidden(false);
             return;
           }
-          setRagEnabled(!ragEnabled);
+          setRagEnabled(searchOn(ragEnabled));
         }}
       >
         <HugeiconsIcon icon={FileSearchIcon} strokeWidth={2} />
-        {t("chatComposer.chatWithFiles")}
-        {ragEnabled && !ragDisabled ? (
-          <HugeiconsIcon icon={MenuTickIcon} strokeWidth={2} className="ml-auto" />
-        ) : null}
+        <PlusItemText
+          label="Chat with files"
+          description={
+            ragEnabled && !ragDisabled ? plusOffText("Chat with files") : PLUS_ITEM_DESCRIPTIONS.chatWithFiles
+          }
+        />
       </DropdownMenuItem>
     ),
     mcp: (
-      <DropdownMenuItem
+      <PlusMcpSubmenu
+        mcp={mcpMenu}
+        onClose={() => setPlusMenuOpen(false)}
         disabled={!supportsTools}
-        className={mcpEnabledForChat ? "text-primary font-medium" : undefined}
-        onSelect={() => setMcpEnabledForChat(!mcpEnabledForChat)}
-      >
-        <HugeiconsIcon icon={McpServerIcon} strokeWidth={2} />
-        {t("settings.chat.menu.mcp")}
-        {mcpEnabledForChat ? (
-          <HugeiconsIcon icon={MenuTickIcon} strokeWidth={2} className="ml-auto" />
-        ) : null}
-      </DropdownMenuItem>
+        disabledHint={NEEDS_TOOL_MODEL}
+      />
     ),
-    skills: (
-      <DropdownMenuItem
-        className={skillsOn ? "text-primary font-medium" : undefined}
-        onSelect={() => setSkillsOn(!skillsOn)}
-      >
-        <HugeiconsIcon icon={Scroll01Icon} strokeWidth={2} />
-        {t("settings.chat.menu.skills")}
-        {skillsOn ? (
-          <HugeiconsIcon icon={MenuTickIcon} strokeWidth={2} className="ml-auto" />
-        ) : null}
-      </DropdownMenuItem>
-    ),
+    skills: <PlusSkillsSubmenu onManage={() => afterPlusPanelCloses(() => setSkillsDialogOpen(true))} />,
     // Two chats at once, so this is the account-wide switch only.
     memory: <MemoryMenuItem />,
     savedPrompts: (
       <DropdownMenuSub>
         <DropdownMenuSubTrigger>
           <HugeiconsIcon icon={BookmarkIcon} strokeWidth={2} />
-          {t("settings.chat.menu.savedPrompts")}
+          <PlusItemText label="Saved prompts" description={PLUS_ITEM_DESCRIPTIONS.savedPrompts} />
         </DropdownMenuSubTrigger>
-        <DropdownMenuSubContent
+        <PlusSubContent
           collisionPadding={16}
           className="unsloth-plus-menu w-[calc(208px*var(--ui-space-scale,1))]"
         >
@@ -2710,7 +2725,7 @@ export function SharedComposer({
           <DropdownMenuItem onSelect={() => setPromptStorageOpen(true)}>
             {t("chatComposer.allSavedPrompts")}
           </DropdownMenuItem>
-        </DropdownMenuSubContent>
+        </PlusSubContent>
       </DropdownMenuSub>
     ),
     compareChat: (
@@ -2719,23 +2734,27 @@ export function SharedComposer({
         onSelect={handleExitCompare}
       >
         <HugeiconsIcon icon={LayoutTwoColumnIcon} strokeWidth={2} />
-        {t("settings.chat.menu.compareChat")}
-        <HugeiconsIcon icon={MenuTickIcon} strokeWidth={2} className="ml-auto" />
+        <PlusItemText label="Compare chat" description={plusOffText("Compare chat")} />
       </DropdownMenuItem>
     ),
     exportChat: (
       <DropdownMenuSub>
         <DropdownMenuSubTrigger disabled={exportThreadIds.length === 0}>
           <HugeiconsIcon icon={Download01Icon} strokeWidth={2} />
-          {t("settings.chat.menu.exportChat")}
+          <PlusItemText
+            label="Export chat"
+            description={
+              exportThreadIds.length === 0 ? "Send a message first" : PLUS_ITEM_DESCRIPTIONS.exportChat
+            }
+          />
         </DropdownMenuSubTrigger>
-        <DropdownMenuSubContent
+        <PlusSubContent
           collisionPadding={16}
           className="unsloth-plus-menu w-[calc(208px*var(--ui-space-scale,1))]"
         >
           <ExportFormatItems
-            options={composerExportFormats(t).map(({ label }) => ({ key: label, label }))}
-            subContentClassName="unsloth-plus-menu w-[calc(176px*var(--ui-space-scale,1))]"
+            options={composerExportFormats().map(({ label }) => ({ key: label, label }))}
+            subContentClassName="unsloth-plus-menu sidebar-row-menu sidebar-menu plus-sub w-[calc(176px*var(--ui-space-scale,1))]"
             onSelect={(label) => {
               const fn = composerExportFormats(t).find((f) => f.label === label)?.fn;
               if (!fn) return;
@@ -2752,17 +2771,17 @@ export function SharedComposer({
               });
             }}
           />
-        </DropdownMenuSubContent>
+        </PlusSubContent>
       </DropdownMenuSub>
     ),
     projects: (
       <DropdownMenuSub>
         <DropdownMenuSubTrigger>
           <HugeiconsIcon icon={ProjectIcon} strokeWidth={2} />
-          {t("chatComposer.projects")}
+          <PlusItemText label="Projects" description={PLUS_ITEM_DESCRIPTIONS.projects} />
         </DropdownMenuSubTrigger>
-        <DropdownMenuSubContent className="unsloth-plus-menu w-[calc(232px*var(--ui-space-scale,1))]">
-          <DropdownMenuItem onSelect={() => setNewProjectOpen(true)}>
+        <PlusSubContent className="unsloth-plus-menu w-[calc(232px*var(--ui-space-scale,1))]">
+          <DropdownMenuItem onSelect={() => afterPlusPanelCloses(() => setNewProjectOpen(true))}>
             <HugeiconsIcon icon={FolderAddIcon} strokeWidth={2} />
             {t("projectsPage.newProject")}
           </DropdownMenuItem>
@@ -2782,12 +2801,27 @@ export function SharedComposer({
               {t("chatComposer.noRecentProjects")}
             </DropdownMenuItem>
           )}
-        </DropdownMenuSubContent>
+        </PlusSubContent>
       </DropdownMenuSub>
     ),
   };
-  const { pinned: pinnedPlusItems, overflow: overflowPlusItems } =
-    splitPlusMenuItems(plusOrder, plusPins);
+  const placement = usePlusMenuPlacement(plusRef, "top", plusOpen);
+  const { query } = search;
+  const shows = (key: string) => !query || matchesPlusQuery(key, query);
+  const flatMenu = plusOrderCustomized(plusOrder);
+  const sections = sectionPlusItems(plusOrder, { projectsLast: true, flat: flatMenu });
+  const visible = (id: PlusMenuItemId) => plusPins[id] !== false && plusMenuNodes[id] != null && shows(id);
+  const addPlusItems = sections.add.filter(visible);
+  const toolPlusItems = sections.tools.filter(visible);
+  const chatPlusItems = sections.chat.filter(visible);
+  const noResults =
+    !!query &&
+    addPlusItems.length === 0 &&
+    toolPlusItems.length === 0 &&
+    chatPlusItems.length === 0 &&
+    !["addFiles", "webSearch", "tools"].some(shows) &&
+    !(activeModel?.hasAudioInput && shows("uploadAudio")) &&
+    !(showImagePill && shows("images"));
 
   return (
     <div
@@ -2918,11 +2952,14 @@ export function SharedComposer({
               open={newProjectOpen}
               onOpenChange={setNewProjectOpen}
             />
+            {mcpMenu.dialogs}
+            <ChatSkillsDialog open={skillsDialogOpen} onOpenChange={setSkillsDialogOpen} />
             {/* Same + menu as single-chat (ComposerToolsMenu), wired to the compare composer's own file/audio
                 inputs and tools. */}
-            <DropdownMenu open={plusOpen} onOpenChange={setPlusMenuOpen}>
+            <DropdownMenu open={plusOpen} onOpenChange={setPlusMenuOpen} modal={false}>
               <DropdownMenuTrigger asChild={true}>
                 <button
+                  ref={plusRef}
                   type="button"
                   aria-label={t("chatComposer.toolsAndAttachments")}
                   data-tooltip-side="top"
@@ -2935,24 +2972,49 @@ export function SharedComposer({
               <DropdownMenuContent
                 side="top"
                 align="start"
-                sideOffset={0}
-                avoidCollisions={true}
-                className="unsloth-plus-menu w-[calc(244px*var(--ui-space-scale,1))]"
-                onCloseAutoFocus={(event) => event.preventDefault()}
+                sideOffset={placement?.sideOffset ?? 0}
+                alignOffset={placement?.alignOffset ?? 0}
+                avoidCollisions={!placement}
+                style={
+          placement
+            ? ({ width: (placement.width * plusWidth) / 100, "--plus-radius": placement.radius } as CSSProperties)
+            : undefined
+        }
+                className="unsloth-plus-menu composer-plus-menu w-[calc(420px*var(--ui-space-scale,1))]"
+                ref={search.contentRef}
+                data-plus-flat={flatMenu && !query ? "" : undefined}
+                data-plus-plain={plusDescriptions ? undefined : ""}
+                onKeyDown={search.onKeyDown}
+                {...search.contentProps}
+                onCloseAutoFocus={(event) => {
+                  event.preventDefault();
+                  runAfterPlusPanelCloses();
+                }}
               >
+                {/* No MenuDismissGuard: a click outside the panel also lands where it was aimed. */}
+        <PlusMenuQueryContext.Provider value={query}>
+                {query || flatMenu ? null : <PlusMenuSection>Add</PlusMenuSection>}
+                {noResults ? <PlusMenuNoResults query={query} /> : null}
+                {shows("addFiles") ? (
                 <DropdownMenuItem onSelect={() => fileInputRef.current?.click()}>
                   <HugeiconsIcon icon={Attachment01Icon} strokeWidth={2} />
-                  {t("settings.chat.menu.addFiles")}
-                  {attachShortcut ? <DropdownMenuShortcut>{attachShortcut}</DropdownMenuShortcut> : null}
+                  <PlusItemText label="Add photos & files" />
+                  {attachShortcut ? <kbd className="plus-item-kbd">{attachShortcut}</kbd> : null}
                 </DropdownMenuItem>
-                {activeModel?.hasAudioInput && (
+                ) : null}
+                {activeModel?.hasAudioInput && shows("uploadAudio") && (
                   <DropdownMenuItem
                     onSelect={() => audioInputRef.current?.click()}
                   >
                     <HugeiconsIcon icon={AiSpeechIcon} strokeWidth={2} />
-                    {t("chatComposer.uploadAudio")}
+                    <PlusItemText label="Upload audio" description={PLUS_ITEM_DESCRIPTIONS.uploadAudio} />
                   </DropdownMenuItem>
                 )}
+                {addPlusItems.map((id) => (
+                  <Fragment key={id}>{plusMenuNodes[id]}</Fragment>
+                ))}
+                {query || flatMenu ? null : <PlusMenuSection>Tools</PlusMenuSection>}
+                {shows("webSearch") ? (
                 <DropdownMenuItem
                   disabled={searchDisabled}
                   className={
@@ -2961,7 +3023,7 @@ export function SharedComposer({
                       : undefined
                   }
                   onSelect={() => {
-                    const next = !toolsEnabled;
+                    const next = searchOn(toolsEnabled);
                     setToolsEnabled(next);
                     syncKimiPaneThinking(next);
                     // Mirror the Search pill: Kimi forbids search + thinking together.
@@ -2972,15 +3034,19 @@ export function SharedComposer({
                   }}
                 >
                   <InternetGlyph />
-                  {t("settings.chat.menu.webSearch")}
-                  {toolsEnabled && !searchDisabled ? (
-                    <HugeiconsIcon
-                      icon={MenuTickIcon}
-                      strokeWidth={2}
-                      className="ml-auto"
-                    />
-                  ) : null}
+                  <PlusItemText
+                    label="Web search"
+                    description={
+                      searchDisabled
+                        ? NEEDS_TOOL_MODEL
+                        : toolsEnabled
+                          ? plusOffText("Web search")
+                          : PLUS_ITEM_DESCRIPTIONS.webSearch
+                    }
+                  />
                 </DropdownMenuItem>
+                ) : null}
+                {shows("tools") ? (
                 <DropdownMenuItem
                   disabled={codeDisabled}
                   className={
@@ -2988,7 +3054,7 @@ export function SharedComposer({
                       ? "text-primary font-medium"
                       : undefined
                   }
-                  onSelect={() => setCodeToolsEnabled(!codeToolsEnabled)}
+                  onSelect={() => setCodeToolsEnabled(searchOn(codeToolsEnabled))}
                 >
                   {/* Scale, not width: an oversized box pushed the label out of line. */}
                   <HugeiconsIcon
@@ -2996,16 +3062,19 @@ export function SharedComposer({
                     strokeWidth={2}
                     className="scale-[1.12]"
                   />
-                  {t("settings.chat.menu.tools")}
-                  {codeToolsEnabled && !codeDisabled ? (
-                    <HugeiconsIcon
-                      icon={MenuTickIcon}
-                      strokeWidth={2}
-                      className="ml-auto"
-                    />
-                  ) : null}
+                  <PlusItemText
+                    label="Tools"
+                    description={
+                      codeDisabled
+                        ? NEEDS_TOOL_MODEL
+                        : codeToolsEnabled
+                          ? plusOffText("Tools")
+                          : PLUS_ITEM_DESCRIPTIONS.tools
+                    }
+                  />
                 </DropdownMenuItem>
-                {showImagePill && (
+                ) : null}
+                {showImagePill && shows("images") && (
                   <DropdownMenuItem
                     disabled={imageDisabled}
                     className={
@@ -3013,44 +3082,33 @@ export function SharedComposer({
                         ? "text-primary font-medium"
                         : undefined
                     }
-                    onSelect={() => setImageToolsEnabled(!imageToolsEnabled)}
+                    onSelect={() => setImageToolsEnabled(searchOn(imageToolsEnabled))}
                   >
                     <HugeiconsIcon icon={ImageIcon} strokeWidth={2} />
-                    {t("chatComposer.images")}
-                    {imageToolsEnabled && !imageDisabled ? (
-                      <HugeiconsIcon
-                        icon={MenuTickIcon}
-                        strokeWidth={2}
-                        className="ml-auto"
-                      />
-                    ) : null}
+                    <PlusItemText
+                      label="Images"
+                      description={
+                        imageDisabled
+                          ? "Load a model first"
+                          : imageToolsEnabled
+                            ? plusOffText("Images")
+                            : PLUS_ITEM_DESCRIPTIONS.images
+                      }
+                    />
                   </DropdownMenuItem>
                 )}
-                <DropdownMenuSeparator />
                 {/* Browser use sits right under Chat with files, or leads this section without it. */}
-                {pinnedPlusItems.map((id) => (
+                {toolPlusItems.map((id) => (
                   <Fragment key={id}>{plusMenuNodes[id]}</Fragment>
                 ))}
-                <DropdownMenuSub>
-                  <DropdownMenuSubTrigger>
-                    <HugeiconsIcon icon={MoreHorizontalIcon} className="size-4" />
-                    {t("settings.chat.menu.more")}
-                  </DropdownMenuSubTrigger>
-                  <DropdownMenuSubContent className="unsloth-plus-menu w-[calc(248px*var(--ui-space-scale,1))]">
-                    {overflowPlusItems.map((id) => (
-                      <Fragment key={id}>{plusMenuNodes[id]}</Fragment>
-                    ))}
-                    {overflowPlusItems.length > 0 && <DropdownMenuSeparator />}
-                    <DropdownMenuItem
-                      onSelect={() => useSettingsDialogStore.getState().openDialog("chat", {
-                        scrollTarget: "chat-menu",
-                      })}
-                    >
-                      <HugeiconsIcon icon={FilterHorizontalCircleIcon} strokeWidth={1.75} className="size-4" />
-                      {t("composerSettings.settings")}
-                    </DropdownMenuItem>
-                  </DropdownMenuSubContent>
-                </DropdownMenuSub>
+                {query || flatMenu || chatPlusItems.length === 0 ? null : (
+                  <PlusMenuSection>Chat</PlusMenuSection>
+                )}
+                {chatPlusItems.map((id) => (
+                  <Fragment key={id}>{plusMenuNodes[id]}</Fragment>
+                ))}
+                </PlusMenuQueryContext.Provider>
+                <PlusMenuFooter />
               </DropdownMenuContent>
             </DropdownMenu>
             {/* Active in compare mode; sits first. Click to exit back to single chat. */}
