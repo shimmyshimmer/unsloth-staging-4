@@ -56,6 +56,13 @@ export interface CharacterVoice {
   pitch?: number;
 }
 
+export interface CharacterModel {
+  /** A local checkpoint id, or a connection model id (`buildExternalModelId`). */
+  id: string;
+  /** A local GGUF's quant; unset matches any loaded quant of the repo. */
+  variant?: string;
+}
+
 export interface Character {
   id: string;
   name: string;
@@ -78,6 +85,7 @@ export interface Character {
   depthPrompt: DepthPrompt | null;
   characterBook: Lorebook | null;
   voice?: CharacterVoice | null;
+  model?: CharacterModel | null;
   extensions: Record<string, unknown>;
   hasAvatar: boolean;
   avatarType: string | null;
@@ -156,7 +164,15 @@ export interface CharacterChatSummary {
 export type RoleplayMessageMeta =
   | { kind: "opening" }
   | { kind: "turn"; speakerId: string }
-  | { kind: "reply"; speakerId: string; speakerName: string; greeting?: number; plan?: string[] };
+  | {
+      kind: "reply";
+      speakerId: string;
+      speakerName: string;
+      greeting?: number;
+      plan?: string[];
+      model?: string;
+      modelFallback?: boolean;
+    };
 
 export type CharacterReplyMeta = Extract<RoleplayMessageMeta, { kind: "reply" }>;
 
