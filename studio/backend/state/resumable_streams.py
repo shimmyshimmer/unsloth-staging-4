@@ -1,0 +1,227 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+"""Studio UI chat streams that outlive their connection: the reply keeps generating into memory
+and the tab reattaches by byte offset. Nothing is persisted, so browser-held keys and media stay
+off disk; only an explicit Stop or logout ends the generation."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from typing import AsyncIterator, Optional
+
+from starlette.responses import StreamingResponse
+
+from loggers import get_logger
+
+logger = get_logger(__name__)
+
+RESUMABLE_STREAM_HEADER = "X-Unsloth-Resumable-Stream"
+# Long enough for a phone to come back from the background, short enough to free the reply.
+_KEEP_AFTER_DONE_S = 600.0
+# Generating at once; finished replies are kept up to _MAX_KEPT, oldest evicted first.
+_MAX_LIVE = 64
+_MAX_KEPT = 256
+_ID = re.compile(r"[A-Za-z0-9_-]{16,64}")
+
+
+class _Stream:
+    __slots__ = ("owner", "data", "done", "changed", "task", "finished_at", "cancelled", "started")
+
+    def __init__(self, owner: tuple[str, str]) -> None:
+        self.owner = owner
+        self.data = bytearray()
+        self.done = False
+        self.changed = asyncio.Event()
+        self.task: Optional[asyncio.Task] = None
+        self.finished_at = 0.0
+        self.cancelled = False
+        self.started = False
+
+    def wake(self) -> None:
+        event, self.changed = self.changed, asyncio.Event()
+        event.set()
+
+    def finish(self) -> None:
+        self.done = True
+        self.finished_at = time.monotonic()
+        self.wake()
+        # An idle server gets no next reservation to sweep, so expire this one on a timer.
+        try:
+            asyncio.get_running_loop().call_later(_KEEP_AFTER_DONE_S + 1, _sweep)
+        except RuntimeError:
+            pass
+
+    def cancel(self) -> None:
+        # A second cancel (a retried Stop, logout after Stop) could interrupt the generator's teardown.
+        if self.cancelled:
+            return
+        self.cancelled = True
+        # Before its first step a cancelled task never runs its finally; the flag stops it instead.
+        if self.task is not None and self.started and not self.done:
+            self.task.cancel()
+
+
+_STREAMS: dict[str, _Stream] = {}
+# Stops for ids not reserved yet (the POST still queued): that POST then keeps cancel-on-disconnect.
+_STOPPED_EARLY: dict[str, tuple[tuple[str, str], float]] = {}
+
+
+def valid_id(stream_id: object) -> bool:
+    return isinstance(stream_id, str) and _ID.fullmatch(stream_id) is not None
+
+
+def _sweep() -> None:
+    cutoff = time.monotonic() - _KEEP_AFTER_DONE_S
+    for stream_id, (_, stopped_at) in list(_STOPPED_EARLY.items()):
+        if stopped_at < cutoff:
+            del _STOPPED_EARLY[stream_id]
+    finished = sorted(
+        (stream.finished_at, stream_id) for stream_id, stream in _STREAMS.items() if stream.done
+    )
+    excess = len(_STREAMS) - _MAX_KEPT + 1
+    for index, (finished_at, stream_id) in enumerate(finished):
+        if finished_at < cutoff or index < excess:
+            del _STREAMS[stream_id]
+
+
+def reserve(stream_id: object, owner: tuple[str, str]) -> bool:
+    """False for a malformed or taken id or a full table: the caller keeps cancel-on-disconnect."""
+    if not valid_id(stream_id):
+        return False
+    _sweep()
+    if stream_id in _STREAMS or stream_id in _STOPPED_EARLY:
+        return False
+    if sum(not s.done for s in _STREAMS.values()) >= _MAX_LIVE:
+        return False
+    _STREAMS[stream_id] = _Stream(owner)
+    return True
+
+
+def release(stream_id: Optional[str]) -> None:
+    """End a reservation whose request never produced a stream; a waiting reattach sees it end."""
+    stream = _STREAMS.get(stream_id) if stream_id is not None else None
+    if stream is not None and stream.task is None:
+        stream.finish()
+
+
+async def _pump(stream: _Stream, body: AsyncIterator, cleanup, activity, scope) -> None:
+    stream.started = True
+    if activity is not None:
+        from core.inference import llama_keepwarm
+
+        # Code in the generation asks whether its chat is counted (tool calls discount exactly it),
+        # and flags a failed reply on the request scope the middleware decides its slot claim on.
+        if not (isinstance(scope, dict) and scope.get(llama_keepwarm._TRACKED_SCOPE_KEY)):
+            scope = {llama_keepwarm._TRACKED_SCOPE_KEY: True}
+        llama_keepwarm.set_current_response_scope(scope)
+    try:
+        # A Stop or logout before the producer started: the finally still releases everything.
+        if stream.cancelled:
+            return
+        async for chunk in body:
+            stream.data += chunk if isinstance(chunk, (bytes, bytearray)) else chunk.encode("utf-8")
+            stream.wake()
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception("Resumable chat stream failed")
+    finally:
+        # Closing the generator runs its cleanup, which is what stops the generation.
+        aclose = getattr(body, "aclose", None)
+        if aclose is not None:
+            try:
+                await aclose()
+            except Exception:
+                pass
+        # Nothing yielded: the generator may never have entered its finally, so release eager state.
+        if cleanup is not None and not stream.data:
+            try:
+                await cleanup()
+            except Exception:
+                pass
+        if activity is not None:
+            activity.finish()
+        stream.finish()
+
+
+async def _follow(stream: _Stream, offset: int) -> AsyncIterator[bytes]:
+    while True:
+        if offset < len(stream.data):
+            chunk = bytes(stream.data[offset:])
+            offset += len(chunk)
+            yield chunk
+            continue
+        if stream.done:
+            return
+        await stream.changed.wait()
+
+
+def wrap(
+    stream_id: Optional[str],
+    response,
+    scope = None,
+):
+    """Drive a reserved stream's body independently of its connection; anything else passes through."""
+    if stream_id is None:
+        return response
+    if not isinstance(response, StreamingResponse):
+        release(stream_id)
+        return response
+    from core.inference import llama_keepwarm
+
+    stream = _STREAMS[stream_id]
+    # The producer owns these now: a follower failing before its first byte must not tear them down.
+    cleanup = getattr(response, "_unstarted_cleanup", None)
+    response._unstarted_cleanup = None
+    # Idle unload and swap guards count requests, and the producer outlives this one: it takes the
+    # request's count over, so the generation is counted once. A remote-provider request opted out
+    # of local tracking, so its producer stays out too.
+    activity = None
+    if not (isinstance(scope, dict) and scope.get(llama_keepwarm._UNTRACKED_SCOPE_KEY)):
+        activity = llama_keepwarm.InferenceActivityReservation()
+        activity.reserve()
+        activity.start_admitted()
+        llama_keepwarm.transfer_request_count(scope)
+    stream.task = asyncio.create_task(
+        _pump(stream, response.body_iterator, cleanup, activity, scope)
+    )
+    response.body_iterator = _follow(stream, 0)
+    return response
+
+
+def resume(stream_id: str, owner: tuple[str, str], offset: int) -> Optional[AsyncIterator[bytes]]:
+    """Also follows a reservation not yet producing, for a tab that lost the first response."""
+    _sweep()
+    stream = _STREAMS.get(stream_id)
+    if stream is None or stream.owner != owner or offset > len(stream.data):
+        return None
+    # Finished with nothing left: a 404 tells the tab the reply really ended there.
+    if stream.done and offset == len(stream.data):
+        return None
+    return _follow(stream, offset)
+
+
+def cancel(stream_id: str, owner: tuple[str, str]) -> bool:
+    """Explicit Stop: with logout, the only way to end a reply its tab dropped."""
+    stream = _STREAMS.get(stream_id)
+    if stream is None:
+        if valid_id(stream_id) and len(_STOPPED_EARLY) < _MAX_KEPT:
+            _STOPPED_EARLY[stream_id] = (owner, time.monotonic())
+        return False
+    if stream.owner != owner:
+        return False
+    stream.cancel()
+    return True
+
+
+def cancel_owner(owner: tuple[str, str]) -> int:
+    """Logout: stop every reply this account and user still has generating."""
+    cancelled = 0
+    for stream in list(_STREAMS.values()):
+        if stream.owner == owner and not stream.done:
+            stream.cancel()
+            cancelled += 1
+    return cancelled

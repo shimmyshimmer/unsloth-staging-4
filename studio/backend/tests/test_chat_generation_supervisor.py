@@ -186,6 +186,41 @@ async def test_public_chat_wrapper_keeps_cancel_on_disconnect(monkeypatch):
     assert observed == [True]
 
 
+_STREAM_ID = "a" * 32
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers,expected",
+    [
+        ({"X-Unsloth-Events": "1", "X-Unsloth-Resumable-Stream": _STREAM_ID}, False),
+        ({"X-Unsloth-Events": "1"}, True),
+        ({"X-Unsloth-Resumable-Stream": _STREAM_ID}, True),
+        ({"X-Unsloth-Events": "0", "X-Unsloth-Resumable-Stream": _STREAM_ID}, True),
+        ({"X-Unsloth-Events": "1", "X-Unsloth-Resumable-Stream": "short"}, True),
+        ({}, True),
+    ],
+)
+async def test_only_resumable_ui_streams_survive_disconnect(monkeypatch, headers, expected):
+    observed = []
+
+    async def fake(_payload, _request, _subject, *, cancel_on_disconnect):
+        observed.append(cancel_on_disconnect)
+        return "response"
+
+    monkeypatch.setattr(inference, "produce_openai_chat_completions", fake)
+    payload = ChatCompletionRequest(
+        model = "local",
+        messages = [{"role": "user", "content": "Hello"}],
+    )
+    request = SimpleNamespace(headers = headers)
+    assert await inference.openai_chat_completions(payload, request, "alice") == "response"
+    assert observed == [expected]
+    # A request that produced no stream leaves no live reservation behind.
+    leftover = inference.resumable_streams._STREAMS.pop(_STREAM_ID, None)
+    assert leftover is None or leftover.done
+
+
 @pytest.mark.parametrize(
     "is_mlx,durable_run,generation_run_id,completion_tokens,expected",
     [
