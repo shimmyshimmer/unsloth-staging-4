@@ -72,6 +72,15 @@ del fix_trl_vllm_ascend
 # import once it ran, and install_cpu_training_defaults keeps their implicit reference the in-memory policy.
 install_cpu_training_defaults()
 
+# TRL's fused LM head runs `model.base_model`, the whole causal LM for Llama4ForCausalLM: run its decoder instead.
+from .import_fixes import fix_trl_fused_lm_head_backbone
+
+try:
+    fix_trl_fused_lm_head_backbone()
+except Exception:
+    pass
+del fix_trl_fused_lm_head_backbone
+
 # peft 0.19-0.21 reject torchao below their minimum in get_peft_model; CPU LoRA never uses torchao.
 from .import_fixes import fix_peft_stale_torchao_import_error
 
@@ -1207,13 +1216,19 @@ def _install_cpu_ademamix_layout_record():
 
     @functools.wraps(save)
     def _save_optimizer_and_scheduler(self, *args, **kwargs):
+        # Unwrapped here, not through models.portable_resume: importing unsloth.models applies Zoo's patches,
+        # which then read a Llama 4 stock PEFT expert LoRA as factor-swapped and rewrite every later save of it.
         inner = getattr(self, "optimizer", None)
-        if inner is not None:
-            inner = _import_without_triton("models.portable_resume")._inner(inner)
+        while isinstance(getattr(inner, "optimizer", None), torch.optim.Optimizer):
+            inner = inner.optimizer
         register = getattr(inner, "register_state_dict_post_hook", None)
         if getattr(inner, "optimizer_name", None) != "ademamix" or register is None:
             return save(self, *args, **kwargs)
-        handle = register(_import_without_triton("models.fsdp2_bnb_optim").ademamix_layout_hook)
+        # By file as well: _import_without_triton would import unsloth.models (see above) whenever Triton exists.
+        module = sys.modules.get(f"{__package__}.models.fsdp2_bnb_optim") or _load_by_file(
+            "_cpu_fsdp2_bnb_optim", "models", "fsdp2_bnb_optim.py"
+        )
+        handle = register(module.ademamix_layout_hook)
         try:
             return save(self, *args, **kwargs)
         finally:
