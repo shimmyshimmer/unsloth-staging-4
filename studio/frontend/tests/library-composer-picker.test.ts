@@ -66,6 +66,8 @@ function pickerHarness({
     useLayoutEffect: effect,
   };
   const aui = { composer: () => ({ getState: () => ({ isEditing: true }), addAttachment: add }) };
+  // The list view: its rows are the cmdk items these tests pick.
+  (globalThis as { localStorage?: unknown }).localStorage = { getItem: () => "list", setItem: () => {} };
   const { LibraryAttachmentPicker } = loadWithStubs<{
     LibraryAttachmentPicker: (props: { onClose: () => void }) => StubElement;
   }>(new URL("../src/components/assistant-ui/library-attachment-picker.tsx", import.meta.url), {
@@ -82,12 +84,17 @@ function pickerHarness({
         sizeBytes: 12, contentType: "text/plain", source: "uploaded", updatedAt: 1 }] }),
       libraryItemFile: read,
       fileKind: () => "document",
-      KIND_ICONS: { document: "FileIcon" },
-      KIND_ICON_CLASS: {},
       LibraryFileTooLarge: class extends Error {},
     },
     "@/lib/utils": { cn: (...parts: unknown[]) => parts.filter(Boolean).join(" ") },
     "@hugeicons/react": { HugeiconsIcon: "HugeiconsIcon" },
+    "@hugeicons/core-free-icons": { GridViewIcon: "GridViewIcon", LeftToRightListBulletIcon: "ListIcon" },
+    "@/features/library/components/library-cards": { ItemCard: "ItemCard", ItemTile: "ItemTile", Masonry: "Masonry" },
+    "@/features/library/actions-context": { LibraryActionsProvider: "LibraryActionsProvider" },
+    "./library-attachment-picker.css": {},
+    "@/components/ui/button": { Button: "Button" },
+    "@/features/library/components/card-selection": { CardSelectionContext: { Provider: "CardSelectionProvider" } },
+    "@/components/assistant-ui/composer-model-picker/list-scrollbar": { ListScrollbar: "ListScrollbar" },
     "@/lib/audio-utils": {},
     "@/lib/video-utils": {},
     "@/i18n": { useT: () => (key: string) => key, useLocale: () => "en" },
@@ -112,6 +119,21 @@ function pickerHarness({
   };
 }
 
+function findNode(tree: unknown, match: (node: StubElement) => boolean): StubElement | undefined {
+  if (Array.isArray(tree)) return tree.map((child) => findNode(child, match)).find(Boolean);
+  if (tree === null || typeof tree !== "object") return;
+  const node = tree as StubElement;
+  return match(node) ? node : findNode(node.props?.children, match);
+}
+
+/** Selects the row, then presses "Add to chat": rows toggle a selection that the footer button attaches. */
+function pickAndAdd(host: ReturnType<typeof pickerHarness>, instance: Parameters<ReturnType<typeof pickerHarness>["render"]>[0]) {
+  (selectedRow(host.render(instance)).props.onSelect as () => void)();
+  const add = findNode(host.render(instance), (node) => node.props?.["data-add-chosen"] === "");
+  assert.ok(add, "the footer must offer Add to chat");
+  (add.props.onClick as () => void)();
+}
+
 function selectedRow(tree: StubElement): StubElement {
   const visit = (value: unknown): StubElement | undefined => {
     if (Array.isArray(value)) return value.map(visit).find(Boolean);
@@ -131,7 +153,7 @@ test("leaving Chat while the picker reads a file cancels attachment and closes t
   const picker = host.mount();
   host.render(picker);
   await turn();
-  (selectedRow(host.render(picker)).props.onSelect as () => void)();
+  pickAndAdd(host, picker);
   picker.target = null;
   host.render(picker);
   read.resolve(file());
@@ -150,7 +172,7 @@ test("an old adapter finishing after the picker reopens does not close the repla
   old.onClose = () => { old.closes += 1; open = false; };
   host.render(old);
   await turn();
-  (selectedRow(host.render(old)).props.onSelect as () => void)();
+  pickAndAdd(host, old);
   await turn();
   assert.equal(starts, 1, "the actual attachment adapter must have started");
   host.unmount(old);

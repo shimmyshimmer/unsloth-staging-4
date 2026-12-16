@@ -210,12 +210,22 @@ function PlayButton({ item }: { item: LibraryItem }) {
   );
 }
 
-export function ItemCard({ item }: { item: LibraryItem }) {
+/** `menu={false}` drops the actions menu and `square` overrides the image layout setting, for the composer's picker. */
+export function ItemCard({
+  item,
+  menu = true,
+  square: squareOverride,
+}: {
+  item: LibraryItem;
+  menu?: boolean;
+  square?: boolean;
+}) {
   const locale = useLocale();
   useTimeFormat();
   const actions = useLibraryActions();
   const showTime = useLibrarySettingsStore((s) => s.showCardDates);
-  const square = useLibrarySettingsStore((s) => s.imageLayout === "square");
+  const squareSetting = useLibrarySettingsStore((s) => s.imageLayout === "square");
+  const square = squareOverride ?? squareSetting;
   const thumb = hasThumbnail(item);
   const playable = fileKind(item) === "audio" && streamsPreview(item.id, "audio");
   const summary = audioSummary(item).join(" · ");
@@ -227,11 +237,13 @@ export function ItemCard({ item }: { item: LibraryItem }) {
       onOpen={() => actions.openItem(item)}
       control={playable ? <PlayButton item={item} /> : undefined}
       menu={
-        <LibraryActionsMenu
-          target={{ kind: "item", item }}
-          variant="overlay"
-          className={thumb ? GLASS_CONTROL : undefined}
-        />
+        menu ? (
+          <LibraryActionsMenu
+            target={{ kind: "item", item }}
+            variant="overlay"
+            className={thumb ? GLASS_CONTROL : undefined}
+          />
+        ) : null
       }
       glass={thumb}
       className={thumb ? cn("relative bg-muted", CARD_SHADOW) : CARD_SURFACE}
