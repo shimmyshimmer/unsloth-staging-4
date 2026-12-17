@@ -93,6 +93,7 @@ import { npuDisplayNameNow } from "@/features/npu/use-npu-display-name";
 // eslint-disable-next-line no-restricted-imports -- Avoid the hub barrel's React and download-manager exports.
 import {
   isOllamaModelId,
+  loadingModelId,
   modelDisplayName,
   servedCheckpoint,
 } from "@/features/hub/lib/model-identity";
@@ -829,6 +830,12 @@ export async function syncInferenceStatusToStore(options?: {
       // Image, video or audio loads evict the chat model; clear the stale selection.
       const { residentCheckpoint: wasResident, modelLoading } =
         useChatRuntimeStore.getState();
+      // The server is reloading it after its process stopped.
+      if (
+        wasResident &&
+        statusRes.loading?.includes(loadingModelId(wasResident))
+      )
+        return;
       // specFallbackReason survives here; clearing activeModelIsLocal alone mislabels the warning.
       useChatRuntimeStore.setState({
         residentCheckpoint: null,
