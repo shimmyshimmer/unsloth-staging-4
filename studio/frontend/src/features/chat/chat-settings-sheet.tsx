@@ -175,6 +175,8 @@ export function ParamSlider({
   valueSize,
   disabled,
   inline,
+  labelClassName,
+  sliderClassName,
   commitWhileDragging = false,
 }: {
   label: string;
@@ -189,6 +191,9 @@ export function ParamSlider({
   valueSize?: number;
   disabled?: boolean;
   inline?: boolean;
+  /** Inline only: a fixed width lines up the sliders of a stack. */
+  labelClassName?: string;
+  sliderClassName?: string;
   commitWhileDragging?: boolean;
 }) {
   const commit = (v: number) => onChange(snapSliderToStep(v, step, min, max));
@@ -204,7 +209,12 @@ export function ParamSlider({
   if (inline) {
     return (
       <div className="flex items-center gap-3">
-        <div className="flex min-w-[calc(104px*var(--ui-space-scale,1))] shrink-0 items-center gap-1.5">
+        <div
+          className={cn(
+            "flex min-w-[calc(104px*var(--ui-space-scale,1))] shrink-0 items-center gap-1.5",
+            labelClassName,
+          )}
+        >
           <span className="text-ui-13 font-medium leading-[1.25] tracking-nav text-nav-fg">
             {label}
           </span>
@@ -215,7 +225,7 @@ export function ParamSlider({
           max={max}
           step={step}
           {...sliderProps}
-          className="min-w-0 flex-1"
+          className={cn("min-w-0 flex-1", sliderClassName)}
           disabled={disabled}
         />
         <NumericValueInput
@@ -1559,7 +1569,7 @@ export function ChatSettingsPanel({
           ) : (
           <div
             className={cn(
-              "panel-text-surface h-20 w-full overflow-hidden corner-squircle",
+              "panel-text-surface w-full overflow-hidden !rounded-lg",
               systemPromptOverflows && "cursor-pointer",
             )}
           >
@@ -1579,7 +1589,8 @@ export function ChatSettingsPanel({
               placeholder={t("runSettings.systemPrompt.placeholder")}
               aria-label={t("runSettings.systemPrompt.label")}
               className={cn(
-                "block size-full resize-none bg-transparent px-3.5 py-2.5 text-left text-ui-13 font-medium leading-relaxed text-nav-fg outline-none placeholder:text-muted-foreground",
+                // Two lines to start, growing with the prompt; past the cap a click opens the editor.
+                "block field-sizing-content min-h-[calc(3.25em+1.25rem)] max-h-[calc(9.75em+1.25rem)] w-full resize-none overflow-y-auto bg-transparent px-3.5 py-2.5 text-left text-ui-13 font-medium leading-relaxed text-nav-fg outline-none [scrollbar-width:thin] placeholder:text-muted-foreground",
                 systemPromptOverflows && "cursor-pointer",
               )}
             />
