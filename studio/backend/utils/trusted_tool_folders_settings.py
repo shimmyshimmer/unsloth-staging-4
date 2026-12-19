@@ -87,3 +87,40 @@ def set_trusted_tool_folders(value: Any) -> list[str]:
 
     run_as(OWNER, upsert_app_settings, {TRUSTED_TOOL_FOLDERS_SETTING_KEY: folders})
     return folders
+
+
+def add_trusted_tool_folder_for(path: Any) -> tuple[str, list[str]]:
+    """Trusts the folder a sandbox read approval names: the path itself, or a file's own folder."""
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("A path is required.")
+    expanded = os.path.expanduser(path.strip())
+    if not os.path.isabs(expanded):
+        raise ValueError("The path is not absolute.")
+    real = os.path.realpath(expanded)
+    folder = real if os.path.isdir(real) else os.path.dirname(real)
+    if not os.path.isdir(folder):
+        raise ValueError(f"{folder} does not exist or is not a folder.")
+    reason = _refusal(folder)
+    if reason:
+        raise ValueError(f"{folder} cannot be trusted: it is {reason}.")
+    from storage.studio_db import compare_and_set_app_setting, get_app_setting
+    from utils.account_context import OWNER, run_as
+
+    # Compare-and-set: two approvals adding different folders at once must both stay saved.
+    for _ in range(8):
+        stored = run_as(OWNER, get_app_setting, TRUSTED_TOOL_FOLDERS_SETTING_KEY, None)
+        current = (
+            [item for item in stored if isinstance(item, str) and item]
+            if isinstance(stored, list)
+            else []
+        )
+        if folder in current:
+            return folder, current
+        if len(current) >= MAX_TRUSTED_TOOL_FOLDERS:
+            raise ValueError(f"At most {MAX_TRUSTED_TOOL_FOLDERS} trusted folders.")
+        folders = [*current, folder]
+        if run_as(
+            OWNER, compare_and_set_app_setting, TRUSTED_TOOL_FOLDERS_SETTING_KEY, stored, folders
+        ):
+            return folder, folders
+    raise ValueError("The trusted folders kept changing while saving. Try again.")
