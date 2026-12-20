@@ -38,6 +38,7 @@ import { Tooltip, TooltipContent } from "@/components/ui/tooltip";
 import { isTouchClick } from "@/components/ui/touch-click";
 
 import {
+  browserPanelAvailable,
   filesOpenInBrowser,
   openFileInBrowser,
   openHtmlInBrowser,
@@ -65,6 +66,7 @@ import {
   FilterMailIcon,
   FolderLibraryIcon,
   Search01Icon,
+  SidebarRightIcon,
 } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Tooltip as TooltipPrimitive } from "radix-ui";
@@ -72,6 +74,8 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
   type RefObject,
+  Suspense,
+  lazy,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -473,6 +477,36 @@ function ViewMenu({
   );
 }
 
+function OpenInPanelButton({ onOpened }: { onOpened: () => void }) {
+  const t = useT();
+  if (!browserPanelAvailable()) return null;
+  const label = t("browser.surfaces.openInPanel");
+  return (
+    <Tooltip>
+      <TooltipPrimitive.Trigger asChild={true}>
+        <button
+          type="button"
+          aria-label={label}
+          onClick={() => {
+            onOpened();
+            useBrowserStore.getState().openSurface({ surface: "files" });
+          }}
+          className={CHAT_FILE_ICON_BUTTON}
+        >
+          <HugeiconsIcon
+            icon={SidebarRightIcon}
+            strokeWidth={1.75}
+            className="size-4"
+          />
+        </button>
+      </TooltipPrimitive.Trigger>
+      <TooltipContent side="bottom" sideOffset={6} className="tooltip-compact">
+        {label}
+      </TooltipContent>
+    </Tooltip>
+  );
+}
+
 function Highlighted({ text, query }: { text: string; query: string }) {
   const ranges = matchRanges(text, query);
   if (!ranges.length) return <>{text}</>;
@@ -661,6 +695,7 @@ function ChatFilesContents({
   view,
   onViewChange,
   search,
+  panel = false,
 }: {
   files: ChatFile[];
   onJump: JumpToMessage;
@@ -668,6 +703,7 @@ function ChatFilesContents({
   view: ChatFilesView;
   onViewChange: (view: ChatFilesView) => void;
   search: RefObject<HTMLInputElement | null>;
+  panel?: boolean;
 }) {
   const t = useT();
   const locale = useLocale();
@@ -739,7 +775,14 @@ function ChatFilesContents({
   };
 
   return (
-    <div className="relative flex w-80 max-w-[calc(100vw-1rem)] max-h-(--radix-popover-content-available-height) min-h-0 flex-col p-3">
+    <div
+      className={cn(
+        "relative flex min-h-0 flex-col p-3",
+        panel
+          ? "size-full"
+          : "w-80 max-w-[calc(100vw-1rem)] max-h-(--radix-popover-content-available-height)",
+      )}
+    >
       <div className="flex items-center gap-2 ps-3 pe-1 pb-2">
         <p className="min-w-0 truncate text-sm font-medium">
           {t("chatFiles.title")}
@@ -748,6 +791,7 @@ function ChatFilesContents({
           {files.length.toLocaleString(locale)}
         </span>
         <ViewMenu files={files} view={view} onChange={onViewChange} />
+        {panel ? null : <OpenInPanelButton onOpened={onOpened} />}
       </div>
       <label className="flex h-[calc(32px*var(--ui-space-scale,1))] shrink-0 items-center gap-2 rounded-full bg-muted ps-3 pe-2">
         <HugeiconsIcon
@@ -808,7 +852,8 @@ function ChatFilesContents({
         onScroll={fades.onScroll}
         onKeyDown={navigateRows}
         className={cn(
-          "chat-files-list panel-scroll-fade-action mt-2 min-h-0 max-h-80 overflow-y-auto overscroll-contain",
+          "chat-files-list panel-scroll-fade-action mt-2 min-h-0 overflow-y-auto overscroll-contain",
+          panel ? "flex-1" : "max-h-80",
           // Pinned headings would fade at the top, so only a flat list fades there.
           flat ? fades.className : fades.className.replace("is-scrolled", ""),
         )}
@@ -846,7 +891,12 @@ function ChatFilesContents({
               }
             >
               {!isFlat && (
-                <h3 className="sticky top-0 z-[1] bg-popover px-3 py-2 text-xs text-muted-foreground">
+                <h3
+                  className={cn(
+                    "sticky top-0 z-[1] px-3 py-2 text-xs text-muted-foreground",
+                    panel ? "bg-background" : "bg-popover",
+                  )}
+                >
                   {promptId === null ? (
                     <span className="block truncate">{label}</span>
                   ) : (
@@ -883,6 +933,94 @@ function ChatFilesContents({
       />
     </div>
   );
+}
+
+/** The chat's files as a side panel tab; files open in tabs beside it. */
+// Published from inside the chat's runtime, so the header's panel menu, outside it, sees it too.
+const useFilesProject = create<{ projectId: string | null }>(() => ({ projectId: null }));
+
+const ProjectFilesPanel = lazy(() =>
+  import("./project-files-panel").then((module) => ({ default: module.ProjectFilesPanel })),
+);
+
+function ChatFilesList() {
+  const t = useT();
+  const files = useChatFiles((state) => state.files);
+  const [view, setView] = useState<ChatFilesView>(DEFAULT_VIEW);
+  const search = useRef<HTMLInputElement>(null);
+  if (files.length === 0) {
+    return (
+      <div className="flex size-full items-center justify-center p-6 text-center text-sm text-muted-foreground">
+        {t("browser.surfaces.filesEmpty")}
+      </div>
+    );
+  }
+  return (
+    <ChatFilesContents
+      files={files}
+      onJump={requestJumpToMessage}
+      onOpened={() => undefined}
+      view={view}
+      onViewChange={setView}
+      search={search}
+      panel={true}
+    />
+  );
+}
+
+/** The Files tab; a project chat can switch to its project's folder, kept apart from the chat's own files. */
+export function ChatFilesPanel() {
+  const t = useT();
+  // The published scope, not context: the mobile and project overlays render outside the runtime.
+  const projectId = useFilesProject((state) => state.projectId);
+  const [source, setSource] = useState<"chat" | "project">("chat");
+  if (!projectId) return <ChatFilesList />;
+  return (
+    <div className="flex size-full min-h-0 flex-col">
+      <div className="flex shrink-0 px-3 pt-3">
+        <div className="flex items-center gap-0.5 rounded-full bg-muted p-0.5">
+          {(["chat", "project"] as const).map((value) => (
+            <button
+              key={value}
+              type="button"
+              aria-pressed={source === value}
+              data-active={source === value}
+              onClick={() => setSource(value)}
+              className="flex h-7 items-center rounded-full px-3 text-ui-13 font-medium transition-colors data-[active=false]:text-muted-foreground data-[active=false]:hover:text-foreground data-[active=true]:bg-background data-[active=true]:text-foreground data-[active=true]:shadow-sm"
+            >
+              {t(value === "chat" ? "browser.surfaces.filesChat" : "browser.surfaces.filesProject")}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        {source === "chat" ? (
+          <ChatFilesList />
+        ) : (
+          <Suspense fallback={null}>
+            <div className="p-3">
+              <ProjectFilesPanel projectId={projectId} />
+            </div>
+          </Suspense>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function FilesProjectBridge() {
+  const projectId = useChatProjectScope();
+  useEffect(() => {
+    useFilesProject.setState({ projectId });
+    return () => useFilesProject.setState({ projectId: null });
+  }, [projectId]);
+  return null;
+}
+
+/** A project chat always has its project's folder to show. */
+export function useChatHasFiles(): boolean {
+  const projectId = useFilesProject((state) => state.projectId);
+  return useChatFiles((state) => state.files.length > 0) || projectId !== null;
 }
 
 export function ChatFilesMenu() {

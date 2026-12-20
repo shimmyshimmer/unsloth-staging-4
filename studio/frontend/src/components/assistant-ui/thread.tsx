@@ -75,6 +75,7 @@ import {
 } from "@/components/assistant-ui/message-response-details-sheet";
 import { ComposerDraftPreview } from "@/components/assistant-ui/composer-draft-preview";
 import { PromptQueueList } from "@/components/assistant-ui/lazy-prompt-queue-list";
+import { TaskListStrip, TaskListToolUI } from "@/features/chat/components/task-list";
 import { QueueResumeIcon } from "@/components/assistant-ui/queue-resume-icon";
 import { observeReplyPaint } from "@/components/assistant-ui/reply-paint";
 import { observeDistantRow } from "@/components/assistant-ui/distant-rows";
@@ -191,6 +192,7 @@ import {
   useChatActive,
   useChatAudioUpload,
   useInComparePane,
+  useInDetachedChat,
   refreshSkillsCatalog,
   stopRecoveredRun,
   pythonToolRunsInStudio,
@@ -2054,7 +2056,7 @@ const ThreadMessage: FC = () => {
 };
 
 const PendingCompactionRule: FC = () => {
-  const threadId = useChatRuntimeStore((s) => s.activeThreadId);
+  const threadId = useShownThreadId();
   const pending = useCompactRequestStore((s) =>
     threadId === null ? false : s.requested[threadId] === true,
   );
@@ -2166,7 +2168,7 @@ function forkSourceTitle(sourceThreadId: string): Promise<string | null> {
 // is propless and the boundary arrives through the store.
 const ForkContinuationRule: FC = () => {
   const t = useT();
-  const threadId = useChatRuntimeStore((s) => s.activeThreadId);
+  const threadId = useShownThreadId();
   const messageId = useAuiState(({ message }) => message.id);
   // Two plain values so rows do not re-render when an unrelated thread publishes.
   const anchor = useForkBoundaryStore((s) =>
@@ -2295,6 +2297,14 @@ function useNewChatComposerDocked(): boolean {
   );
 }
 
+/** The chat this view shows: a side chat's own thread, else the active chat. */
+function useShownThreadId(): string | null {
+  const detached = useInDetachedChat();
+  const own = useAuiState(({ threadListItem }) => threadListItem.remoteId ?? threadListItem.id);
+  const active = useChatRuntimeStore((s) => s.activeThreadId);
+  return detached ? own : active;
+}
+
 export const Thread: FC<{
   hideComposer?: boolean;
   hideWelcome?: boolean;
@@ -2318,7 +2328,7 @@ export const Thread: FC<{
   const runtimeThreadId = useAuiState(
     ({ threadListItem }) => threadListItem.id,
   );
-  const activeThreadId = useChatRuntimeStore((s) => s.activeThreadId);
+  const activeThreadId = useShownThreadId();
   const threadId = targetThreadId ?? activeThreadId ?? null;
   // Turn ticks would count a character chat's hidden turns, and roleplay reads as one scene.
   const inCharacterChat = useInCharacterChat();
@@ -2823,7 +2833,7 @@ const ThreadComposerDock: FC<{
   onHeightChange?: (height: number | null) => void;
 }> = ({ disabled, threadId, onHeightChange }) => {
   const { overlay } = useGeneratedImageOverlay();
-  const activeThreadId = useChatRuntimeStore((s) => s.activeThreadId);
+  const activeThreadId = useShownThreadId();
   const threadListItemId = useAuiState(
     ({ threadListItem }) => threadListItem.id,
   );
@@ -3333,7 +3343,7 @@ const Composer: FC<{
   const deepResearchEnabled = useChatRuntimeStore(
     (s) => s.deepResearchEnabled,
   );
-  const activeThreadId = useChatRuntimeStore((s) => s.activeThreadId);
+  const activeThreadId = useShownThreadId();
   const researchThreadId = threadId ?? activeThreadId ?? null;
   const researchThreadClaimed = useResearchRunStore((state) =>
     researchThreadId ? Boolean(state.claimedThreadIds[researchThreadId]) : false,
@@ -6793,6 +6803,7 @@ const Composer: FC<{
       onSubmit={handleSubmit}
     >
       {!isDictating ? toolStatus : null}
+      {!isDictating ? <TaskListStrip /> : null}
       <PromptQueueStack queueThreadIds={promptQueueThreadIds} />
       {/* Chat with files card. Stays mounted while dictating to keep indexing state. */}
       <div className={isDictating ? "hidden" : "contents"}>
@@ -7437,7 +7448,7 @@ const ComposerToolsMenu: FC<{
   const [characterPickerOpen, setCharacterPickerOpen] = useState<"character" | "assistant" | null>(null);
   const [libraryPickerOpen, setLibraryPickerOpen] = useState(false);
   const libraryPickerRequested = useRef(false);
-  const activeThreadId = useChatRuntimeStore((s) => s.activeThreadId);
+  const activeThreadId = useShownThreadId();
   const aui = useAui();
   const composerCanAddAttachments = useAuiState(
     ({ composer }) => composer.isEditing,
@@ -8173,7 +8184,7 @@ const ComposerRightControls: FC<{
     findPromptQueueEntry(s, queueThreadIds),
   );
   const isQueueRunning = Boolean(queueEntry);
-  const activeThreadId = useChatRuntimeStore((state) => state.activeThreadId);
+  const activeThreadId = useShownThreadId();
   const threadRemoteId = useAuiState(
     ({ threadListItem }) => threadListItem.remoteId,
   );
@@ -8945,6 +8956,7 @@ const ASSISTANT_PART_COMPONENTS = {
       search_knowledge_base: KnowledgeBaseToolUIConfirmable,
       read_skill: ReadSkillToolUIConfirmable,
       update_memory: withToolConfirmation(MemoryToolUI),
+      update_todos: withToolConfirmation(TaskListToolUI),
       studio_load_skill: ReadSkillToolUIConfirmable,
       python: PythonToolUIConfirmable,
       terminal: TerminalToolUIConfirmable,
@@ -9349,7 +9361,7 @@ const useOwnsResearchMessage = () => {
 
 // After a reload `thread.isRunning` is false while durable research runs; gate on this too.
 const useThreadResearchActive = (): boolean => {
-  const activeThreadId = useChatRuntimeStore((s) => s.activeThreadId);
+  const activeThreadId = useShownThreadId();
   return useResearchRunStore((state) => {
     const runId = activeThreadId
       ? state.latestRunByThreadId[activeThreadId]

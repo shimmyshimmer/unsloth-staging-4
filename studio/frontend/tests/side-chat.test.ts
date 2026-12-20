@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+
+import { sideChatHistory } from "../src/features/chat/lib/side-chat.ts";
+import { registerSideChatContext, sideChatContext } from "../src/features/chat/side-chat-context.ts";
+
+const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
+const text = (role: string, value: string) => ({ role, content: [{ type: "text", text: value }] });
+
+test("the side chat's context is the main chat's text, newest first within its budget, starting on a user turn", () => {
+  const messages = [
+    text("user", "first question"),
+    text("assistant", "first answer"),
+    { role: "assistant", content: [{ type: "tool-call", toolName: "python", args: {} }] },
+    text("user", "second question"),
+    text("assistant", "second answer"),
+  ];
+  assert.deepEqual(sideChatHistory(messages), [
+    { role: "user", content: "first question" },
+    { role: "assistant", content: "first answer" },
+    { role: "user", content: "second question" },
+    { role: "assistant", content: "second answer" },
+  ]);
+  assert.deepEqual(sideChatHistory(messages, "second question".length + "second answer".length + 5), [
+    { role: "user", content: "second question" },
+    { role: "assistant", content: "second answer" },
+  ]);
+  assert.deepEqual(sideChatHistory(messages, "second answer".length), []);
+});
+
+test("context is read when the side chat sends, under its local and saved ids, and only while it is mounted", () => {
+  let main = [{ role: "user" as const, content: "early" }];
+  const stop = registerSideChatContext(["__LOCALID_side", "side-1"], () => main);
+  main = [{ role: "user" as const, content: "later" }];
+  assert.deepEqual(sideChatContext("side-1"), [{ role: "user", content: "later" }]);
+  assert.deepEqual(sideChatContext("__LOCALID_side"), [{ role: "user", content: "later" }]);
+  assert.deepEqual(sideChatContext("main-thread"), []);
+  assert.deepEqual(sideChatContext(null), []);
+  stop();
+  assert.deepEqual(sideChatContext("side-1"), []);
+});
+
+test("the side chat is a full chat that is never saved and never takes over the chat on screen", () => {
+  const panel = read("../src/features/chat/components/side-chat.tsx");
+  assert.match(panel, /<ChatRuntimeProvider\s+modelType="base"\s+detached=\{true\}\s+syncActiveThreadId=\{false\}\s+listThreads=\{false\}\s*>/);
+  assert.match(panel, /<ChatActiveContext\.Provider value=\{false\}>/);
+  assert.match(panel, /<Thread hideWelcome=\{true\} \/>/);
+  // The panel sits in the main chat's runtime, which cannot nest another: the side chat runs beside it.
+  assert.match(panel, /\{slot \? createPortal\(<SideChatView \/>, slot\) : null\}/);
+  assert.match(read("../src/features/chat/chat-page.tsx"), /\) : null\}\s*<SideChatHost \/>\s*<\/LibraryAttachmentTargetContext\.Provider>/);
+
+  const provider = read("../src/features/chat/runtime-provider.tsx");
+  assert.match(provider, /const ownsActiveChat = modelType === "base" && !pairId && !backgrounded && !detached;/);
+  for (const sync of ["ThreadScopedSettingsSync", "ActiveBranchRegistrar", "ThreadContextUsageRecount"]) {
+    assert.match(provider, new RegExp(`<${sync} enabled=\\{ownsActiveChat\\} />`));
+  }
+  // Its first save must not publish it as the active chat, which would take the header and title.
+  assert.match(provider, /backgroundedRef\.current = backgrounded \|\| detached;/);
+  assert.match(provider, /backgrounded=\{backgrounded \|\| detached\}/);
+  assert.match(provider, /<ActiveThreadSync enabled=\{ownsActiveChat && !newThreadNonce && !initialThreadId\} \/>/);
+
+  const thread = read("../src/components/assistant-ui/thread.tsx");
+  assert.match(provider, /const incognitoAtInit =\s*detached \|\| \(claim \? claim\.incognito : runtimeStateAtInit\.incognito\);/);
+  assert.match(provider, /createStudioDbAdapter\(modelType, pairId, projectId, listThreads, newThreadSwitchStateRef, detached\)/);
+  // Only useShownThreadId reads the active chat; every view asks it for the chat it shows.
+  assert.equal(thread.match(/useChatRuntimeStore\(\((s|state)\) => (s|state)\.activeThreadId\)/g)?.length, 1);
+
+  const adapter = read("../src/features/chat/api/chat-adapter.ts");
+  assert.match(adapter, /const sideContext = sideChatContext\(resolvedThreadId\);\s*if \(sideContext\.length > 0\) outboundMessages = \[\.\.\.sideContext, \.\.\.outboundMessages\];/);
+});

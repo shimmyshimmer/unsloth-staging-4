@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+import { Thread } from "@/components/assistant-ui/thread";
+import { useBrowserStore } from "@/features/browser";
+import { currentEntry } from "@/features/browser/store";
+import { useT } from "@/i18n";
+import { useAui, useAuiState } from "@assistant-ui/react";
+import { MessageCirclePlusIcon } from "@hugeicons/core-free-icons";
+import { HugeiconsIcon } from "@hugeicons/react";
+import { useCallback, useEffect } from "react";
+import { createPortal } from "react-dom";
+import { create } from "zustand";
+import { sideChatHistory } from "../lib/side-chat";
+import { ChatActiveContext, ChatRuntimeProvider } from "../runtime-provider";
+import { registerSideChatContext } from "../side-chat-context";
+import { trackThreadScroll } from "../thread-scroll-flag";
+
+type MessageLike = { role: string; content: readonly unknown[] };
+
+let mainThreadMessages: () => readonly MessageLike[] = () => [];
+
+/** Lets a side chat read the main chat, which lives in the page's runtime, not the panel's. */
+export function MainThreadBridge() {
+  const aui = useAui();
+  useEffect(() => {
+    mainThreadMessages = () =>
+      aui.thread().getState().messages as readonly MessageLike[];
+    return () => {
+      mainThreadMessages = () => [];
+    };
+  }, [aui]);
+  return null;
+}
+
+// By chat key (browser store `chat`), for the Activity tab and the panel toggle's dot.
+const useSideChatRunningStore = create<{ running: Record<string, boolean> }>(
+  () => ({ running: {} }),
+);
+
+export function useSideChatRunning(chat: string): boolean {
+  return useSideChatRunningStore((state) => state.running[chat] === true);
+}
+
+/** Sends the main chat ahead of each side question, and reports when the side chat is answering. */
+function SideChatLink({ chat }: { chat: string }) {
+  const ids = useAuiState(({ threadListItem }) =>
+    [threadListItem.id, threadListItem.remoteId].filter(Boolean).join("\u0000"),
+  );
+  const running = useAuiState(({ thread }) => thread.isRunning);
+  useEffect(
+    () =>
+      registerSideChatContext(ids.split("\u0000"), () =>
+        sideChatHistory(mainThreadMessages()),
+      ),
+    [ids],
+  );
+  useEffect(() => {
+    useSideChatRunningStore.setState((state) => ({
+      running: { ...state.running, [chat]: running },
+    }));
+  }, [chat, running]);
+  useEffect(
+    () => () =>
+      useSideChatRunningStore.setState((state) => {
+        const { [chat]: _gone, ...running } = state.running;
+        return { running };
+      }),
+    [chat],
+  );
+  return null;
+}
+
+function SideChatEmpty() {
+  const t = useT();
+  const empty = useAuiState(({ thread }) => thread.messages.length === 0);
+  if (!empty) return null;
+  return (
+    <div className="pointer-events-none absolute inset-x-0 top-0 bottom-40 z-10 flex flex-col items-center justify-center gap-2 px-6 text-center">
+      <HugeiconsIcon
+        icon={MessageCirclePlusIcon}
+        strokeWidth={1.75}
+        className="mb-1 size-7 text-muted-foreground"
+      />
+      <h2 className="font-heading text-ui-16 font-medium text-foreground">
+        {t("browser.surfaces.side")}
+      </h2>
+      <p className="max-w-80 text-ui-13 text-muted-foreground">
+        {t("browser.surfaces.sideDescription")}
+      </p>
+    </div>
+  );
+}
+
+// The panel tab only lends a slot: the panel sits inside the main chat's runtime, which cannot nest
+// another, so each side chat runs beside it (SideChatHost) and draws into its tab's slot.
+const useSideChatSlots = create<{ slots: Record<string, HTMLElement> }>(() => ({
+  slots: {},
+}));
+
+/** The Side chat tab: where the chat's side chat draws while the tab is on screen. */
+export function SideChatPanel() {
+  const chat = useBrowserStore((state) => state.chat);
+  const attach = useCallback(
+    (element: HTMLDivElement | null) => {
+      useSideChatSlots.setState((state) => {
+        const { [chat]: _old, ...slots } = state.slots;
+        return { slots: element ? { ...slots, [chat]: element } : slots };
+      });
+    },
+    [chat],
+  );
+  return (
+    <div
+      ref={attach}
+      data-side-chat-slot=""
+      className="flex size-full min-h-0 flex-col"
+    />
+  );
+}
+
+function SideChatView() {
+  return (
+    // The main chat keeps the window's chat shortcuts; this one answers to clicks and its own fields.
+    <ChatActiveContext.Provider value={false}>
+      <div
+        ref={trackThreadScroll}
+        data-thread-scroll-host=""
+        data-side-chat=""
+        className="relative flex size-full min-h-0 min-w-0 flex-col overflow-hidden bg-background [&_.aui-thread-viewport]:px-4"
+      >
+        <SideChatEmpty />
+        <Thread hideWelcome={true} />
+      </div>
+    </ChatActiveContext.Provider>
+  );
+}
+
+/** One chat's side chat: a second, temporary chat that is never saved and sends the main chat as
+ *  context it does not show. Lives while its tab is open, even with the panel closed. */
+function SideChatInstance({ chat }: { chat: string }) {
+  const slot = useSideChatSlots((state) => state.slots[chat]);
+  return (
+    <ChatRuntimeProvider
+      modelType="base"
+      detached={true}
+      syncActiveThreadId={false}
+      listThreads={false}
+    >
+      <SideChatLink chat={chat} />
+      {slot ? createPortal(<SideChatView />, slot) : null}
+    </ChatRuntimeProvider>
+  );
+}
+
+const sideChatKeys = (state: ReturnType<typeof useBrowserStore.getState>) =>
+  [
+    ...new Set(
+      state.tabs.flatMap((tab) => {
+        const entry = currentEntry(tab);
+        return entry.kind === "surface" && entry.surface === "side"
+          ? [tab.chat]
+          : [];
+      }),
+    ),
+  ].join("\u0000");
+
+/** Mounted beside the main chat's runtime: a side chat for every chat with a Side chat tab open. */
+export function SideChatHost() {
+  const keys = useBrowserStore(sideChatKeys);
+  return (
+    <>
+      {keys
+        ? keys
+            .split("\u0000")
+            .map((chat) => <SideChatInstance key={chat} chat={chat} />)
+        : null}
+    </>
+  );
+}
