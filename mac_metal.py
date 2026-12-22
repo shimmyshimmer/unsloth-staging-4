@@ -8,7 +8,7 @@ from PIL import Image
 B, MD, O = map(Path, sys.argv[1:4]); O.mkdir(parents=True, exist_ok=True); SMOKE = os.environ.get("SMOKE") == "1"
 P = "a red fox sitting in fresh snow at dawn, detailed fur, soft golden light, 35mm photo"
 KS = {"SD_METAL_IM2COL_DISABLE": "1", "SD_METAL_COPY_DISABLE": "1", "GGML_METAL_FUSION_DISABLE": "1"}
-JOBS = {"klein4b": dict(dit="flux-2-klein-4b-Q4_K_M.gguf", llm="Qwen3-4B-Q4_K_M.gguf", vae="flux2-vae.safetensors", px=128 if SMOKE else 512, steps=1 if SMOKE else 4),
+JOBS = {"klein4b": dict(dit="klein4b_nobf16.gguf", llm="Qwen3-4B-Q4_K_M.gguf", vae="flux2-vae.safetensors", px=128 if SMOKE else 512, steps=1 if SMOKE else 4),
         "h3img4": dict(dit="h3_4blocks.gguf", llm="h3te_2layers.gguf", vae="h3_vae.safetensors", px=256, steps=6)}
 
 
@@ -47,6 +47,6 @@ for job in (["klein4b"] if SMOKE else os.environ.get("JOBS", "klein4b h3img4").s
               run(job, "base", "basecpu", extra=("--backend", "diffusion=cpu"))]
         s = {f"{a}|{b}": cmp(job, a, b) for a, b in (("S0", "base0"), ("base0", "base1"), ("head0", "head1"), ("base0", "head0"), ("base0", "head_off"), ("base0", "head_ropeonly"), ("base0", "head_copyonly"), ("base0", "basecpu"), ("head0", "basecpu"))}
         print("COMPARE", job, json.dumps(s, indent=1), flush=True); (O / f"compare_{job}.json").write_text(json.dumps(s, indent=1))
-        h = next(r for r in R if r["tag"] == "head0"); bad += not (h["kernels"].get("copy") or h["kernels"].get("im2col")) + (not any(k.startswith("rope") for k in h["kernels"]))
+        h = next(r for r in R if r["tag"] == "head0"); bad += int(not (h["kernels"].get("copy") or h["kernels"].get("im2col"))) + int(not any(k.startswith("rope") for k in h["kernels"]))
     bad += sum(r["rc"] != 0 or not r["metal"] or not r["png"] for r in R)
 print("DONE bad =", bad); sys.exit(1 if bad else 0)

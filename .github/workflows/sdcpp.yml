@@ -60,10 +60,11 @@ jobs:
           python - <<'E'
           import os
           from huggingface_hub import hf_hub_download as g
-          F = [("unsloth/FLUX.2-klein-4B-GGUF", "flux-2-klein-4b-Q4_K_M.gguf", None), ("unsloth/Qwen3-4B-GGUF", "Qwen3-4B-Q4_K_M.gguf", None), ("unsloth/FLUX.2-VAE", "split_files/vae/flux2-vae.safetensors", None)]
+          F = [("unsloth/Qwen3-4B-GGUF", "Qwen3-4B-Q4_K_M.gguf", None), ("unsloth/FLUX.2-VAE", "split_files/vae/flux2-vae.safetensors", None)]
           if os.environ["SMOKE"] != "1": F.append(("MiniMaxAI/MiniMax-H3-Image", "vae/diffusion_pytorch_model.safetensors", "h3_vae.safetensors"))
           for r, f, n in F: os.symlink(os.path.realpath(g(r, f)), "models/" + (n or os.path.basename(f)))
           E
+          python h/h3_trunc.py unsloth/FLUX.2-klein-4B-GGUF flux-2-klein-4b-Q4_K_M.gguf 999 models/klein4b_nobf16.gguf
           python h/h3_trunc.py unsloth/MiniMax-H3-GGUF qwen3vl_32b_minimax_h3-Q2_K_M.gguf 2 models/h3te_2layers.gguf
           [ "$SMOKE" = 1 ] || python h/h3_trunc.py unsloth/MiniMax-H3-Image-GGUF minimax_h3_image_pruned-Q4_K_M.gguf 4 models/h3_4blocks.gguf
           ls -laL models

@@ -1,6 +1,8 @@
 """Cut a public GGUF down to its first N blocks with HTTP range reads (real weights, nothing else downloaded).
 usage: python h3_trunc.py REPO FILE KEEP_BLOCKS OUT [--list]"""
-import re, struct, sys, urllib.request
+import math, re, struct, sys, urllib.request
+
+import numpy as np
 
 SZ = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
 
@@ -57,24 +59,28 @@ def main():
     if "--list" in sys.argv:
         for p in pick: print(p)
         return
+    # BF16 (30) has no kernels on the virtual GPU: small tensors to F32 (exact), large ones to F16
+    new = lambda ne, ty: ty if ty != 30 else (0 if math.prod(ne) < 4 << 20 else 1)  # noqa: E731
+    size2 = lambda ne, ty, nb: nb * 2 if ty == 30 and new(ne, ty) == 0 else nb  # noqa: E731
+    pad = lambda n: -n % align  # noqa: E731
     with open(out, "wb") as f:
         f.write(b"GGUF" + struct.pack("<IQQ", ver, len(pick), nkv) + kv)
         pos = 0
         for n, ne, ty, off, nb in pick:
-            b = n.encode(); f.write(struct.pack("<Q", len(b)) + b + struct.pack(f"<I{len(ne)}QIQ", len(ne), *ne, ty, pos)); pos += nb
-        f.write(b"\0" * (-f.tell() % align))
-        run = []  # merge neighbours, 128 MB a request
-
-        def flush():
-            if run:
-                a, b = run[0][0], run[-1][1]
-                while a < b:
-                    c = min(b, a + (128 << 20)); f.write(rng(url, data + a, data + c)); a = c
-                run.clear()
-        for _, _, _, off, nb in pick:
-            if run and run[-1][1] != off: flush()
-            run.append((off, off + nb))
-        flush()
+            b = n.encode(); f.write(struct.pack("<Q", len(b)) + b + struct.pack(f"<I{len(ne)}QIQ", len(ne), *ne, new(ne, ty), pos)); z = size2(ne, ty, nb); pos += z + pad(z)
+        f.write(b"\0" * pad(f.tell()))
+        i = 0
+        while i < len(pick):
+            j = i + 1   # neighbours in one request, up to 256 MB
+            while j < len(pick) and pick[j][3] == pick[j - 1][3] + pick[j - 1][4] and pick[j][3] + pick[j][4] - pick[i][3] < 256 << 20: j += 1
+            a = pick[i][3]; e = pick[j - 1][3] + pick[j - 1][4]; buf = b"".join(rng(url, data + x, data + min(e, x + (512 << 20))) for x in range(a, e, 512 << 20))
+            for n, ne, ty, off, nb in pick[i:j]:
+                raw = buf[off - a:off - a + nb]
+                if ty == 30:
+                    v = (np.frombuffer(raw[:math.prod(ne) * 2], "<u2").astype("<u4") << 16).view("<f4"); raw = (v if new(ne, ty) == 0 else v.astype("<f2")).tobytes(); assert np.isfinite(np.frombuffer(raw, "<f4" if new(ne, ty) == 0 else "<f2")).all(), n
+                    raw += b"\0" * (size2(ne, ty, nb) - len(raw))
+                f.write(raw + b"\0" * pad(len(raw)))
+            i = j
     print("wrote", out, flush=True)
 
 
