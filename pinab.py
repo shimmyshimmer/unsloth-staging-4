@@ -11,6 +11,9 @@ FOX = "a red fox sitting in fresh snow at dawn, detailed fur, soft golden light,
 NOOK = "a cozy reading nook with a green armchair, a tall bookshelf and a window with rain, warm lamp light"
 MARKET = "a busy night market street in the rain, neon signs, reflections on wet pavement, people with umbrellas"
 BR = r"a wooden shop sign that says OPEN \(24h\) and \[WELCOME\], photo"
+REFKEEP = [dict(prompt="make it night, with a full moon", seed=42), dict(prompt="turn it into a watercolor painting", seed=43), dict(prompt="turn it into a watercolor painting", seed=43, ref="pixel"), dict(prompt="turn it into a watercolor painting", seed=43, ref="crop"),
+           dict(prompt="turn it into a watercolor painting", seed=43, px=768), dict(prompt="add a red scarf", seed=44, px=768), dict(prompt="add a red scarf", seed=44), dict(prompt="put both animals side by side", seed=45, refs=["crop"]), dict(prompt="put both animals side by side", seed=46, refs=["pixel"]),
+           dict(prompt="put both animals side by side", seed=46, ref="crop", refs=["pixel"]), dict(prompt="add a red scarf", seed=44, swap=True), dict(prompt="make it rain", seed=47)]
 PLAIN = [dict(prompt=FOX, seed=42), dict(prompt=NOOK, seed=43), dict(prompt=MARKET, seed=44)]
 C = {
     "zimage": dict(repo="unsloth/Z-Image-Turbo-GGUF", gguf="z-image-turbo-Q4_K_M.gguf", steps=8, guidance=0.0, px=512, gens=PLAIN),
@@ -27,6 +30,10 @@ C = {
     "klein3base_edit": dict(repo="unsloth/flux-3-image-klein-base-GGUF", gguf="flux-3-image-klein-base-Q4_K_M.gguf", steps=8, guidance=4.0, px=512, ref=True,
                             gens=[dict(prompt="make it night, with a full moon", seed=42), dict(prompt="turn it into a watercolor painting", seed=43)]),
     "klein3base_edit1024": dict(repo="unsloth/flux-3-image-klein-base-GGUF", gguf="flux-3-image-klein-base-Q4_K_M.gguf", steps=12, guidance=4.0, px=1024, ref=True, gens=[dict(prompt="make it night, with a full moon", seed=42)]),
+    # sd.cpp#140 keeps the first FLUX.3 reference's latents: same reference again (hit), one pixel, a crop, another output size, back again, two references, then another model in between
+    "refkeep": dict(repo="unsloth/flux-3-image-klein-GGUF", gguf="flux-3-image-klein-Q4_K_M.gguf", guidance=1.0, steps=4, px=512, ref=True, once=True, gens=REFKEEP, swap=("unsloth/flux-3-image-klein-base-GGUF", "flux-3-image-klein-base-Q4_K_M.gguf")),
+    "refkeep1024": dict(repo="unsloth/flux-3-image-klein-GGUF", gguf="flux-3-image-klein-Q4_K_M.gguf", guidance=1.0, steps=4, px=1024, ref=True, gens=[dict(prompt=x, seed=42 + i, ref="1024") for i, x in enumerate(("make it night, with a full moon", "turn it into a watercolor painting", "add a red scarf"))]),
+    "refbudget": dict(repo="unsloth/flux-3-image-klein-base-GGUF", gguf="flux-3-image-klein-base-Q4_K_M.gguf", guidance=4.0, steps=6, px=512, ref=True, once=True, memory_mode="low_vram", max_vram="2.5", gens=[dict(prompt="make it night, with a full moon", seed=42), dict(prompt="turn it into a watercolor painting", seed=43)]),
     "klein4b": dict(repo="unsloth/FLUX.2-klein-4B-GGUF", gguf="flux-2-klein-4b-Q4_K_M.gguf", steps=4, guidance=1.0, px=512, gens=PLAIN),
     "h3img": dict(repo="unsloth/MiniMax-H3-Image-GGUF", gguf="minimax_h3_image_pruned-Q4_K_M.gguf", steps=6, guidance=1.0, px=512, gens=PLAIN[:2]),
     "h3img_q8": dict(repo="unsloth/MiniMax-H3-Image-GGUF", gguf="minimax_h3_image_pruned-Q8_0.gguf", steps=6, guidance=1.0, px=1024, gens=PLAIN[:2]),
@@ -168,22 +175,44 @@ def one(arm, cell, tag):
         if c.get("lora") and fam.name == "krea-2":   # Studio refuses LoRAs for Krea-2 on sd.cpp today: lift that here, to see what both engines would do
             from core.inference import diffusion_lora as DL
             DL._NATIVE_LORA_FAMILY_TOKENS += ("krea-2",); rec["note"] = "Studio's Krea-2 LoRA refusal lifted by the test"
-        t = time.time(); R.begin_load_on(eng, lambda: eng.begin_load(c["repo"], gguf_filename=c["gguf"], model_kind="gguf", local_files_only=tag != "warm", **kw))
-        while True:
-            st = eng.status(); pr = eng.load_progress()
-            if st.get("loaded") or pr.get("error"): break
-            if time.time() - t > 5400: raise TimeoutError("load")
-            time.sleep(.1)
+        if c.get("max_vram"):   # a hard VRAM budget on top of Studio's own switches
+            from core.inference.sd_cpp_server import SdCppServer as SV
+            real = SV.start; SV.start = lambda self, *a, extra_args=None, **k: real(self, *a, extra_args=[*(extra_args or []), "--max-vram", c["max_vram"]], **k)
+        kinds = []
+
+        def load(repo, gguf):
+            t = time.time(); R.begin_load_on(eng, lambda: eng.begin_load(repo, gguf_filename=gguf, model_kind="gguf", local_files_only=tag != "warm", **({"memory_mode": c["memory_mode"]} if c.get("memory_mode") else {}), **kw)); time.sleep(.2)
+            while True:
+                st, pr = eng.status(), eng.load_progress()
+                if pr.get("error") or (st.get("loaded") and str(getattr(eng._state, "gguf_filename", gguf)).endswith(gguf)): break
+                if time.time() - t > 5400: raise TimeoutError("load")
+                time.sleep(.1)
+            if not st.get("loaded"): raise RuntimeError(f"load failed: {pr.get('error')}")
+            return st
+        t = time.time()
+        if tag == "warm" and c.get("swap"): load(*c["swap"])
+        st = load(c["repo"], c["gguf"])
         rec["load_s"] = round(time.time() - t, 2)
-        if not st.get("loaded"): raise RuntimeError(f"load failed: {pr.get('error')}")
         b = eng._native_binary(eng._state); rec["tag_installed"] = SA._installed_sd_cpp_tag(str(b)); rec["status"] = {k: v for k, v in st.items() if isinstance(v, (str, int, float, bool))}
         k = {}
         if c.get("ref"):
-            f = HERE / "ref.png"
-            k = dict(workflow="edit" if getattr(fam, "reference_edit", False) else "reference", init_image=base64.b64encode(f.read_bytes()).decode())
+            from PIL import Image
+
+            def pic(kind):
+                im = Image.open(HERE / "ref.png").convert("RGB")
+                if kind == "pixel": p = im.getpixel((256, 200)); im.putpixel((256, 200), (255 - p[0], p[1], p[2]))
+                elif kind == "crop": im = im.crop((64, 64, 448, 448))
+                elif kind == "1024": im = im.resize((1024, 1024), Image.LANCZOS)
+                b = io.BytesIO(); im.save(b, "PNG"); return base64.b64encode(b.getvalue()).decode()
+            k = dict(workflow="edit" if getattr(fam, "reference_edit", False) else "reference", init_image=None)
         for i, g in enumerate(c["gens"][:1] if tag[0] in "wk" else c["gens"]):
+            g = dict(g); px = g.pop("px", c["px"]); kind = g.pop("ref", "same"); more = g.pop("refs", [])
+            if g.pop("swap", None):   # another model in between, then the first one again: nothing kept may survive
+                for rp, gg in (c["swap"], (c["repo"], c["gguf"])): load(rp, gg)
+            if c.get("ref"): k["init_image"] = pic(kind); k["reference_images"] = [pic(x) for x in more] or None
+            kinds.append(kind + ("+" + "+".join(more) if more else ""))
             n0 = len(lines); t = time.time()
-            r = eng.generate(width=c["px"], height=c["px"], steps=2 if tag == "warm" else c["steps"], guidance=c["guidance"], **k, **kw, **g); w = time.time() - t
+            r = eng.generate(width=px, height=px, steps=2 if tag == "warm" else c["steps"], guidance=c["guidance"], **k, **kw, **g); w = time.time() - t
             im = r["images"][0]
             if isinstance(im, str): im = base64.b64decode(im.split(",", 1)[-1])
             if isinstance(im, (bytes, bytearray)):
@@ -192,7 +221,7 @@ def one(arm, cell, tag):
             im = im.convert("RGB"); im.save(out / f"{cell}_{tag}{arm}_{i}.png"); x = "\n".join(m for _, m in lines[n0:])
 
             def tk(p): v = [float(a) / (1000 if u == "ms" else 1) for a, u in re.findall(p, x)]; return round(sum(v), 2) if v else None
-            rec["gens"].append(dict(i=i, seed=g["seed"], wall_s=round(w, 2), sampling_s=tk(r"sampling completed, taking ([0-9.]+) ?(m?s)"), te_s=tk(r"get_learned_condition completed, taking ([0-9.]+) ?(m?s)"),
+            rec["gens"].append(dict(i=i, ref=kinds[-1], px=px, hit=x.count("reference VAE cache hit"), seed=g["seed"], wall_s=round(w, 2), sampling_s=tk(r"sampling completed, taking ([0-9.]+) ?(m?s)"), te_s=tk(r"get_learned_condition completed, taking ([0-9.]+) ?(m?s)"),
                                     decode_s=tk(r"decode_first_stage completed, taking ([0-9.]+) ?(m?s)"), encode_s=tk(r"encode_first_stage completed, taking ([0-9.]+) ?(m?s)"), sha=hashlib.sha256(im.tobytes()).hexdigest()[:16]))
         import collections   # weights the build repacked, by kernel: no q4_K here means the tiled Q4_K kernel ran
         rec["repack"] = dict(collections.Counter(k for _, m in lines for k in re.findall(r"repack tensor \S+ with (\w+)", m)))
@@ -266,7 +295,7 @@ def psnr():
     from PIL import Image
     o = {}
     for q in sorted((ART / "runs").glob("*_[rk]*.png"), key=lambda q: (q.stem.rsplit("_", 2)[0], q.stem.rsplit("_", 2)[2], q.stem.rsplit("_", 2)[1].replace("k", "z"))):
-        cell, t, i = re.fullmatch(r"(.+)_([rk]\d[AB])_(\d)", q.stem).groups() if re.fullmatch(r"(.+)_([rk]\d[AB])_(\d)", q.stem) else (None,) * 3
+        cell, t, i = re.fullmatch(r"(.+)_([rk]\d[AB])_(\d+)", q.stem).groups() if re.fullmatch(r"(.+)_([rk]\d[AB])_(\d+)", q.stem) else (None,) * 3
         if cell is None: continue
         k = f"{cell}_{i}"; a = np.asarray(Image.open(q)).astype(float)
         if k not in o: o[k] = {"ref": t}; o[k + "_"] = a; continue
