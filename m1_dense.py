@@ -188,13 +188,19 @@ def body(L, name):
         L.check("kept_through_decode", a["kept_after_mib"] == a["kept_at_step_mib"][-1]); b = L.clip(1); L.check("no_refill_needed", b["counts"]["cached"] == 0 and b["counts"]["hits"] > a["counts"]["hits"]); L.check("same_clip", a["sha"] == b["sha"]); L.clip(2)
     elif name == "guard_mid":
         c = L.clip(1, on_step=lambda i: i == 3 and (r.__setitem__("ballast_chunks", L.press(.2)), time.sleep(1.1)))
+        L.check("metal_blocks_back_mid_clip", any(x["driver_drop_mib"] > 900 for x in r["releases"]), [x["driver_drop_mib"] for x in r["releases"]])
         L.check("released_mid_clip", c["kept_at_step_mib"][2] > 300 and c["kept_after_mib"] == 0 and any(x.get("refill") is False for x in r["releases"]), c["kept_at_step_mib"]); L.check("same_clip", a["sha"] == c["sha"])
         L.free(); d = L.clip(1); L.check("stays_off_until_reload", not any(d["kept_at_step_mib"])); L.check("same_clip_after", a["sha"] == d["sha"])
         L.eng.unload(); L.pipe = L.dit = None; gc.collect(); L.load(); e = L.clip(1); L.check("fills_after_reload", e["kept_at_step_mib"][-1] > 300); L.check("same_clip_reloaded", a["sha"] == e["sha"])
     elif name in ("guard_idle", "guard_host"):
         from core.inference import media_keepwarm as mk
         asyncio.run(mk.idle_unload_step()); L.check("stays_when_roomy", L.kept() > 300); r["ballast_chunks"] = L.press(.2) if name == "guard_idle" else L.press_host(.2); r["free_gib_pressed"] = round(dc.free_bytes("mps", shared=False) / GIB, 3)
-        asyncio.run(mk.idle_unload_step()); L.check("released_idle", L.kept() == 0, r["free_gib_pressed"]); L.free(); b = L.clip(1); L.check("refilled", b["kept_at_step_mib"][-1] > 300, b["kept_at_step_mib"]); L.check("same_clip", a["sha"] == b["sha"])
+        seen = []   # the server's loop looks again and again; free memory moves while another app presses
+        for _ in range(40):
+            seen.append(round(dc.free_bytes("mps", shared=False) / GIB, 3)); asyncio.run(mk.idle_unload_step())
+            if L.kept() == 0: break
+            time.sleep(.25)
+        r["free_seen_gib"] = seen; L.check("released_idle", L.kept() == 0, seen); L.free(); b = L.clip(1); L.check("refilled", b["kept_at_step_mib"][-1] > 300, b["kept_at_step_mib"]); L.check("same_clip", a["sha"] == b["sha"])
     elif name.startswith("second_"):
         from core.inference import gpu_arbiter as arb, gpu_residency as gr
         from core.inference.diffusion import get_diffusion_backend
