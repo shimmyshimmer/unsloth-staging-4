@@ -1,0 +1,18 @@
+name: arm bf16
+on:
+  push:
+    branches: ['mac-arm-ci-dec21']
+    paths: ['run_mmla']
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - run: bash h/mmla_gate.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: mmla-gate, path: art, retention-days: 5}
