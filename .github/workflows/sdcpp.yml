@@ -16,7 +16,10 @@ jobs:
   metal:
     needs: plan
     if: contains(needs.plan.outputs.only, 'metal')
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix: {os: [macos-15, macos-26]}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 330
     env: {SMOKE: "${{ needs.plan.outputs.smoke }}", PIN: b8ee94caafb9e0d503119d5351a336bc76efb896}
     steps:
@@ -67,7 +70,7 @@ jobs:
       - run: python -u h/mac_metal.py bins models res
       - uses: actions/upload-artifact@v4
         if: always()
-        with: {name: metal, path: res, retention-days: 5}
+        with: {name: "metal-${{ matrix.os }}", path: res, retention-days: 5}
   arm:
     needs: plan
     if: contains(needs.plan.outputs.only, 'arm')
