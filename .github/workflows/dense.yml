@@ -32,7 +32,8 @@ jobs:
           uv pip install -q --no-deps "$spec"; uv pip install -q pillow psutil imageio imageio-ffmpeg av tiktoken sentencepiece pytest pytest-asyncio gguf
           v/bin/python -c 'import torch, diffusers, transformers as t; print(torch.__version__, diffusers.__version__, t.__version__, torch.backends.mps.is_available()); assert torch.backends.mps.is_available()' | tee -a res/host.txt
       - name: Tests (base with the new test file, then head)
-        if: '!cancelled()'
+        if: hashFiles('h/no_tests') == ''
+        timeout-minutes: 60
         run: |
           export UNSLOTH_STUDIO_HOME=$PWD/home_t UNSLOTH_IS_PRESENT=1; P=$PWD/v/bin/python
           cp head/studio/backend/tests/test_diffusion_gguf_dense_cache.py t_new.py
