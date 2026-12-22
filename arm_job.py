@@ -57,9 +57,9 @@ def build():
         run(["git", "checkout", "-q", UP_SHA], "checkout.log", src)
         run(["git", "submodule", "update", "--init", "--recursive", "--depth", "1", "ggml"], "submodule.log", src)
     base = ["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DSD_BUILD_EXAMPLES=ON", "-DSD_SERVER_BUILD_FRONTEND=OFF", "-DSD_WEBP=OFF", "-DSD_WEBM=OFF"]
-    if WIN:   # MSVC cannot build ggml for ARM: clang, one library per CPU level, best one picked at run time (as Studio's own bundle)
-        base += ["-DCMAKE_C_COMPILER=clang", "-DCMAKE_CXX_COMPILER=clang++", "-DGGML_OPENMP=OFF", "-DGGML_NATIVE=OFF", "-DSD_BUILD_SHARED_GGML_LIB=ON",
-                 "-DBUILD_SHARED_LIBS=ON", "-DGGML_BACKEND_DL=ON", "-DGGML_CPU_ALL_VARIANTS=ON"]
+    if WIN:   # upstream refuses per-CPU variants on Windows ARM and MSVC cannot build ggml there: clang, fixed at this CPU's level (Neoverse N2)
+        arch = "armv8.6-a+dotprod+i8mm+bf16+fp16"
+        base += ["-DCMAKE_C_COMPILER=clang", "-DCMAKE_CXX_COMPILER=clang++", "-DGGML_OPENMP=OFF", "-DGGML_NATIVE=OFF", f"-DGGML_CPU_ARM_ARCH={arch}", f"-DCMAKE_C_FLAGS=-march={arch}", f"-DCMAKE_CXX_FLAGS=-march={arch}"]
     else:
         base += ["-DGGML_NATIVE=ON", "-DCMAKE_C_FLAGS=-mcpu=native", "-DCMAKE_CXX_FLAGS=-mcpu=native"]
     var = {"U": [], "Uk": ["-DGGML_CPU_KLEIDIAI=ON"]}
@@ -69,11 +69,11 @@ def build():
         try:
             run(["cmake", "-S", str(src), "-B", str(W / f"b_{n}"), *base, *fl], f"cfg_{n}.log", W)
             run(["cmake", "--build", str(W / f"b_{n}"), "-j", str(THREADS), "--target", "sd-server"], f"build_{n}.log", W)
-            if WIN: run(["cmake", "--build", str(W / f"b_{n}"), "-j", str(THREADS)], f"build_all_{n}.log", W)
             out[n] = next(p for p in (W / f"b_{n}").rglob("sd-server*") if p.is_file() and p.suffix in ("", ".exe"))
             rec(kind="build", arm=n, seconds=round(time.time() - t))
         except Exception as e:  # noqa: BLE001
             rec(kind="build", arm=n, error=str(e)[-2500:])
+    assert out, "no upstream build"
     return out
 
 

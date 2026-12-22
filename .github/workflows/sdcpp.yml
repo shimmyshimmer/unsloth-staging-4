@@ -75,8 +75,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-24.04-arm, model: klein4b}
-          - {os: ubuntu-24.04-arm, model: zimage}
           - {os: windows-11-arm, model: klein4b}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
