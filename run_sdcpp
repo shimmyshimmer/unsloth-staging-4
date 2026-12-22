@@ -1,2 +1,2 @@
-smoke=1
-only=metal,arm
+smoke=0
+only=arm
