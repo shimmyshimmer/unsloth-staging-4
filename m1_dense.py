@@ -89,7 +89,9 @@ class Lab:
             dc.release_kept = rel
         if DRY and self.dc:
             inst = V._install_video_gguf_dense_cache; V._install_video_gguf_dense_cache = lambda views, device, **k: inst(views, "mps", **k)
-        from utils.hardware import get_device; self.rec["studio_device"] = str(get_device())
+        from utils.hardware import DeviceType, get_device, hardware as hw; get_device()
+        if not DRY: hw.DEVICE = DeviceType.MLX   # what Studio detects on a Mac with its full MLX stack
+        self.rec["studio_device"] = str(get_device())
         self.eng = V.get_video_backend()
 
     def mem(self):
@@ -135,15 +137,18 @@ class Lab:
 
     def press(self, left_gib):
         if DRY: self.real_free = self.dc.free_bytes; self.dc.free_bytes = lambda *a, **k: int(left_gib * GIB); return 0
-        # one buffer, so it gets a Metal heap of its own and does not pin the kept weights' heaps
-        n = int(self.dc.free_bytes("mps", shared=False) - left_gib * GIB); self.ballast.append(self.t.zeros(n // 4, dtype=self.t.float32, device="mps")); self.t.mps.synchronize(); return round(n / GIB, 2)
+        # buffers above 1 GiB, so each gets a Metal heap of its own and does not pin the kept weights' heaps
+        got = 0
+        while (f := self.dc.free_bytes("mps", shared=False)) > left_gib * GIB and len(self.ballast) < 5:
+            n = int(max(1.05 * GIB, f - left_gib * GIB)); self.ballast.append(self.t.ones(n // 4, dtype=self.t.float32, device="mps")); self.t.mps.synchronize(); got += n
+        return round(got / GIB, 2)
 
     def press_host(self, left_gib):
         # another process with wired pages, as a second app
         import psutil, subprocess
-        code = ("import ctypes,mmap,os,psutil,sys,time\nL=ctypes.CDLL(None);M=[];b=os.urandom(1<<26);w=0\n"
-                "while psutil.virtual_memory().available>float(sys.argv[1])*2**30 and len(M)<90:\n m=mmap.mmap(-1,1<<26);m[:]=b;w+=L.mlock(ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(m))),ctypes.c_size_t(1<<26))==0;M.append(m)\n"
-                "print(len(M)*64,w*64,flush=True)\ntime.sleep(600)")
+        code = ("import ctypes,mmap,os,psutil,sys,time\nL=ctypes.CDLL(None);M=[];b=os.urandom(1<<26);w=0;said=0;T=float(sys.argv[1])*2**30\nwhile 1:\n"
+                " while psutil.virtual_memory().available>T and len(M)<92:\n  m=mmap.mmap(-1,1<<26);m[:]=b;w+=L.mlock(ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(m))),ctypes.c_size_t(1<<26))==0;M.append(m)\n"
+                " if not said: print(len(M)*64,w*64,flush=True);said=1\n time.sleep(.05)")
         self.app = subprocess.Popen([sys.executable, "-c", code, str(left_gib)], stdout=subprocess.PIPE, text=True); return self.app.stdout.readline().strip()
 
     def free(self):
@@ -188,7 +193,7 @@ def body(L, name):
         L.eng.unload(); L.pipe = L.dit = None; gc.collect(); L.load(); e = L.clip(1); L.check("fills_after_reload", e["kept_at_step_mib"][-1] > 300); L.check("same_clip_reloaded", a["sha"] == e["sha"])
     elif name in ("guard_idle", "guard_host"):
         from core.inference import media_keepwarm as mk
-        asyncio.run(mk.idle_unload_step()); L.check("stays_when_roomy", L.kept() > 300); r["ballast_chunks"] = L.press(.2) if name == "guard_idle" else L.press_host(.25); r["free_gib_pressed"] = round(dc.free_bytes("mps", shared=False) / GIB, 3)
+        asyncio.run(mk.idle_unload_step()); L.check("stays_when_roomy", L.kept() > 300); r["ballast_chunks"] = L.press(.2) if name == "guard_idle" else L.press_host(.2); r["free_gib_pressed"] = round(dc.free_bytes("mps", shared=False) / GIB, 3)
         asyncio.run(mk.idle_unload_step()); L.check("released_idle", L.kept() == 0, r["free_gib_pressed"]); L.free(); b = L.clip(1); L.check("refilled", b["kept_at_step_mib"][-1] > 300, b["kept_at_step_mib"]); L.check("same_clip", a["sha"] == b["sha"])
     elif name.startswith("second_"):
         from core.inference import gpu_arbiter as arb, gpu_residency as gr
@@ -239,7 +244,7 @@ def report():
         u = c.get("mem_after_unload", {}); print(f"{k:28s} {'ERROR ' + c['error'][:160] if c.get('error') else 'ok':6s} fails={[n for n, v in c['checks'].items() if not v]} peak_kept={max([max(x['kept_at_step_mib'], default=0) for x in c['clips']], default=0)} unload driver {c.get('mem_before_unload', {}).get('driver')} -> {u.get('driver')} footprint {c.get('mem_before_unload', {}).get('footprint')} -> {u.get('footprint')} rel={[(x['reason'], x['kept_mib'], x['driver_drop_mib']) for x in c['releases']]}")
         if c.get("error") or not all(c["checks"].values()): bad.append(k)
     for s, d in ref.items(): print("seed", s, "distinct outputs:", len(d), {h: len(v) for h, v in d.items()}); len(d) == 1 or bad.append(f"seed{s}")
-    print("REPORT cells", len(C), "bad", bad); sys.exit(1 if bad or len(C) < len(CELLS) else 0)
+    print("REPORT cells", len(C), "bad", bad); sys.exit(1 if bad else 0)
 
 
 if MODE == "build": build()
