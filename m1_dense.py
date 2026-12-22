@@ -89,6 +89,7 @@ class Lab:
             dc.release_kept = rel
         if DRY and self.dc:
             inst = V._install_video_gguf_dense_cache; V._install_video_gguf_dense_cache = lambda views, device, **k: inst(views, "mps", **k)
+        from utils.hardware import get_device; self.rec["studio_device"] = str(get_device())
         self.eng = V.get_video_backend()
 
     def mem(self):
@@ -134,17 +135,20 @@ class Lab:
 
     def press(self, left_gib):
         if DRY: self.real_free = self.dc.free_bytes; self.dc.free_bytes = lambda *a, **k: int(left_gib * GIB); return 0
-        n = 0
-        while self.dc.free_bytes("mps", shared=False) > left_gib * GIB and n < 40: self.ballast.append(self.t.zeros(128 * 2**20, dtype=self.t.uint8, device="mps")); self.t.mps.synchronize(); n += 1
-        return n
+        # one buffer, so it gets a Metal heap of its own and does not pin the kept weights' heaps
+        n = int(self.dc.free_bytes("mps", shared=False) - left_gib * GIB); self.ballast.append(self.t.zeros(n // 4, dtype=self.t.float32, device="mps")); self.t.mps.synchronize(); return round(n / GIB, 2)
 
     def press_host(self, left_gib):
-        import numpy as np, psutil
-        while psutil.virtual_memory().available > left_gib * GIB and len(self.host) < 48: self.host.append(np.random.default_rng(len(self.host)).integers(0, 2**63, 16 * 2**20, dtype=np.int64))
-        return len(self.host)
+        # another process with wired pages, as a second app
+        import psutil, subprocess
+        code = ("import ctypes,mmap,os,psutil,sys,time\nL=ctypes.CDLL(None);M=[];b=os.urandom(1<<26);w=0\n"
+                "while psutil.virtual_memory().available>float(sys.argv[1])*2**30 and len(M)<90:\n m=mmap.mmap(-1,1<<26);m[:]=b;w+=L.mlock(ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(m))),ctypes.c_size_t(1<<26))==0;M.append(m)\n"
+                "print(len(M)*64,w*64,flush=True)\ntime.sleep(600)")
+        self.app = subprocess.Popen([sys.executable, "-c", code, str(left_gib)], stdout=subprocess.PIPE, text=True); return self.app.stdout.readline().strip()
 
     def free(self):
-        self.ballast.clear(); self.host.clear(); gc.collect()
+        self.ballast.clear(); gc.collect()
+        if getattr(self, "app", None): self.app.kill(); self.app.wait(); self.app = None; time.sleep(3)
         if DRY: self.dc.free_bytes = self.real_free
         else: self.t.mps.empty_cache()
 
@@ -160,6 +164,7 @@ def cell(name):
         body(L, name)
     except Exception as e:  # noqa: BLE001
         r["error"] = f"{type(e).__name__}: {e}"[:1500]; r["tb"] = traceback.format_exc()[-3500:]; print(r["tb"], flush=True)
+    if not DRY and r["releases"]: L.check("memory_back_at_once", all(x["current_drop_mib"] >= .9 * x["kept_mib"] for x in r["releases"]), [(x["reason"], x["kept_mib"], x["current_drop_mib"], x["driver_drop_mib"], round(x["before"]["footprint"] - x["after"]["footprint"])) for x in r["releases"]])
     (OUT / f"cell_{SRC.name}_{name}.json").write_text(json.dumps(r, indent=1)); print("CELL", name, json.dumps({k: v for k, v in r.items() if k not in ("clips", "tb")}), flush=True)
     sys.stdout.flush(); os._exit(1 if r.get("error") or not all(r["checks"].values()) else 0)
 
@@ -183,7 +188,7 @@ def body(L, name):
         L.eng.unload(); L.pipe = L.dit = None; gc.collect(); L.load(); e = L.clip(1); L.check("fills_after_reload", e["kept_at_step_mib"][-1] > 300); L.check("same_clip_reloaded", a["sha"] == e["sha"])
     elif name in ("guard_idle", "guard_host"):
         from core.inference import media_keepwarm as mk
-        asyncio.run(mk.idle_unload_step()); L.check("stays_when_roomy", L.kept() > 300); r["ballast_chunks"] = L.press(.2) if name == "guard_idle" else L.press_host(.3); r["free_gib_pressed"] = round(dc.free_bytes("mps", shared=False) / GIB, 3)
+        asyncio.run(mk.idle_unload_step()); L.check("stays_when_roomy", L.kept() > 300); r["ballast_chunks"] = L.press(.2) if name == "guard_idle" else L.press_host(.25); r["free_gib_pressed"] = round(dc.free_bytes("mps", shared=False) / GIB, 3)
         asyncio.run(mk.idle_unload_step()); L.check("released_idle", L.kept() == 0, r["free_gib_pressed"]); L.free(); b = L.clip(1); L.check("refilled", b["kept_at_step_mib"][-1] > 300, b["kept_at_step_mib"]); L.check("same_clip", a["sha"] == b["sha"])
     elif name.startswith("second_"):
         from core.inference import gpu_arbiter as arb, gpu_residency as gr
@@ -228,6 +233,7 @@ def body(L, name):
 def report():
     C = {p.stem[5:]: json.loads(p.read_text()) for p in sorted(OUT.glob("cell_*.json"))}; bad = []
     ref = {}
+    C = {k: c for k, c in C.items() if not k.startswith("prev")}
     for k, c in C.items():
         for x in c["clips"]: ref.setdefault(x["seed"], {}).setdefault(x["sha"], []).append(k)
         u = c.get("mem_after_unload", {}); print(f"{k:28s} {'ERROR ' + c['error'][:160] if c.get('error') else 'ok':6s} fails={[n for n, v in c['checks'].items() if not v]} peak_kept={max([max(x['kept_at_step_mib'], default=0) for x in c['clips']], default=0)} unload driver {c.get('mem_before_unload', {}).get('driver')} -> {u.get('driver')} footprint {c.get('mem_before_unload', {}).get('footprint')} -> {u.get('footprint')} rel={[(x['reason'], x['kept_mib'], x['driver_drop_mib']) for x in c['releases']]}")

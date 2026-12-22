@@ -1,5 +1,5 @@
 diff --git a/studio/backend/core/inference/diffusion_gguf_dense_cache.py b/studio/backend/core/inference/diffusion_gguf_dense_cache.py
-index 17ef0af467..e60e397dbe 100644
+index 17ef0af467..d701854990 100644
 --- a/studio/backend/core/inference/diffusion_gguf_dense_cache.py
 +++ b/studio/backend/core/inference/diffusion_gguf_dense_cache.py
 @@ -13,13 +13,19 @@ prices a fill at the measured footprint per kept byte (``footprint_multiplier``)
@@ -98,7 +98,19 @@ index 17ef0af467..e60e397dbe 100644
      def _stop(self, why: str) -> bool:
          self.full = True
          if self.kept:
-@@ -408,6 +448,86 @@ def invalidate(model: Any) -> int:
+@@ -334,7 +374,10 @@ def _capture_linear(call: Callable[[], Any]) -> tuple[Any, list]:
+ 
+     with _Capture():
+         out = call()
+-    return out, seen
++    # The mode's class is a reference cycle that holds ``seen``: left filled, a released weight stays until a collection.
++    captured = seen[:]
++    seen.clear()
++    return out, captured
+ 
+ 
+ _TABLE: dict = {}
+@@ -408,6 +451,86 @@ def invalidate(model: Any) -> int:
      return dropped
  
  
@@ -185,7 +197,7 @@ index 17ef0af467..e60e397dbe 100644
  def _forward_native(self: Any, inputs: Any) -> Any:
      import torch
  
-@@ -420,6 +540,9 @@ def _forward_native(self: Any, inputs: Any) -> Any:
+@@ -420,6 +543,9 @@ def _forward_native(self: Any, inputs: Any) -> Any:
          key, dense, bias = entry
          if key == _key(self) and dense.device == inputs.device:
              COUNTS["hits"] += 1
@@ -195,7 +207,7 @@ index 17ef0af467..e60e397dbe 100644
              return torch.nn.functional.linear(inputs, dense, bias)
          self.__dict__.pop(_ENTRY, None)
          stale = self.__dict__.get(_STATE_ATTR)
-@@ -503,8 +626,12 @@ def install(
+@@ -503,8 +629,12 @@ def install(
      free: Optional[Callable[[], Optional[int]]] = None,
      reserve: Optional[int] = None,
      offloaded: bool = False,
@@ -209,7 +221,7 @@ index 17ef0af467..e60e397dbe 100644
      requested = mode()
      reason = decline_reason(device, requested, offloaded = offloaded)
      if reason is not None:
-@@ -523,13 +650,17 @@ def install(
+@@ -523,13 +653,17 @@ def install(
          total = reading[1]
      multiplier = footprint_multiplier(device)
      full_dense = dense_bytes(layers)
@@ -229,7 +241,7 @@ index 17ef0af467..e60e397dbe 100644
          target_bytes = full_dense,
          auto = requested == MODE_AUTO,
          total = total,
-@@ -542,6 +673,9 @@ def install(
+@@ -542,6 +676,9 @@ def install(
              continue
          module.__dict__[_STATE_ATTR] = state
          module.__dict__[_FORWARD_ATTR] = types.MethodType(_forward_native, module)
@@ -239,7 +251,7 @@ index 17ef0af467..e60e397dbe 100644
      COUNTS["installs"] += 1
      COUNTS["layers"] += len(layers)
      if logger is not None:
-@@ -578,6 +712,8 @@ def uninstall(model: Any) -> int:
+@@ -578,6 +715,8 @@ def uninstall(model: Any) -> int:
          for attr in (_ENTRY, _STATE_ATTR, _FORWARD_ATTR, "_unsloth_gguf_dense_declined"):
              d.pop(attr, None)
          touched += 1
@@ -439,10 +451,10 @@ index 2d432db3ca..904a674036 100644
  
  def tiled_decode(vae: Any, z: Any) -> Any:
 diff --git a/studio/backend/tests/test_diffusion_gguf_dense_cache.py b/studio/backend/tests/test_diffusion_gguf_dense_cache.py
-index ef259d71fd..c9159e87ab 100644
+index ef259d71fd..03055816c7 100644
 --- a/studio/backend/tests/test_diffusion_gguf_dense_cache.py
 +++ b/studio/backend/tests/test_diffusion_gguf_dense_cache.py
-@@ -651,3 +651,335 @@ def test_force_on_discrete_device_admits_against_its_own_free_memory(monkeypatch
+@@ -651,3 +651,353 @@ def test_force_on_discrete_device_admits_against_its_own_free_memory(monkeypatch
      assert dc.install(roomy, device = "cuda") == 1
      roomy(_inputs(torch.bfloat16, (1,))[0])
      assert dc.kept_bytes(roomy) > 0
@@ -611,6 +623,24 @@ index ef259d71fd..c9159e87ab 100644
 +    mac.other = 0
 +    mac.step(4)
 +    assert mac.kept() == 0, "no refill until the model is reloaded"
++
++
++def test_a_release_frees_the_kept_weights_without_a_garbage_collection(monkeypatch):
++    # Metal memory comes back when the last reference goes; the first forward's capture may not hold one in a cycle.
++    import gc
++    import weakref
++
++    mac = _Mac(monkeypatch, 128, base = 40, layers = 2)
++    mac.load()
++    gc.collect()
++    gc.disable()
++    try:
++        mac.step()
++        kept = [weakref.ref(layer.__dict__[dc._ENTRY][1]) for layer in mac.net.layers]
++        assert dc.release_kept("test") > 0
++        assert [ref() for ref in kept] == [None, None]
++    finally:
++        gc.enable()
 +
 +
 +def test_video_kept_weights_go_when_free_memory_falls_between_clips(monkeypatch):

@@ -69,6 +69,7 @@ jobs:
           set -eux
           mkdir -p base res && cd base && git init -q && git fetch -q --depth 1 https://github.com/unslothai/unsloth $BASE && git checkout -q FETCH_HEAD && cd ..
           cp -R base head && git -C head apply ../h/dense.patch && git -C head status -s
+          cp -R base prev && git -C prev apply ../h/dense_prev.patch
           { sysctl hw.memsize hw.ncpu machdep.cpu.brand_string; sw_vers; } | tee res/host.txt
       - name: Install (torch 2.14.1, 2.15 skips this virtual GPU)
         run: |
@@ -78,7 +79,7 @@ jobs:
           r=head/studio/backend/requirements
           uv pip install -q -r $r/no-torch-runtime.txt; uv pip install -q --no-deps -r $r/extras-no-deps.txt; uv pip install -q -r $r/studio.txt; uv pip install -q -r $r/diffusers-pin.txt
           spec="$(v/bin/python -c 'import sys; sys.path.insert(0, "head/studio"); from install_python_stack import _select_torchao_spec as s; import torch; print(s(torch.__version__))' || echo torchao)"
-          uv pip install -q --no-deps "$spec"; uv pip install -q pillow psutil imageio imageio-ffmpeg av tiktoken sentencepiece pytest pytest-asyncio gguf
+          uv pip install -q --no-deps "$spec"; uv pip install -q pillow psutil imageio imageio-ffmpeg av tiktoken sentencepiece pytest pytest-asyncio gguf "mlx>=0.32.0,<0.34.0"
           v/bin/python -c 'import torch, diffusers, transformers as t; print(torch.__version__, diffusers.__version__, t.__version__, torch.backends.mps.is_available()); assert torch.backends.mps.is_available()' | tee -a res/host.txt
       - name: Tests (base with the new test file, then head)
         if: hashFiles('h/no_tests') == ''
@@ -101,6 +102,7 @@ jobs:
           export WORKSPACE=$PWD UNSLOTH_STUDIO_HOME=$PWD/home_c HF_HUB_OFFLINE=1; set +e; rc=0
           c() { echo "=== $1 $2"; v/bin/python -u h/m1_dense.py cell $1 res/w $2 > res/cell_$1_$2.log 2>&1; r=$?; grep -E '^(CHECK|CLIP|CELL)' res/cell_$1_$2.log | cut -c1-900; echo "rc=$r"; [ $r = 0 ] || grep -v -E '^(CHECK|CLIP|CELL)' res/cell_$1_$2.log | tail -14 | cut -c1-300; }
           c base off
+          echo '### before the last fix: memory_back_at_once must be False'; c prev on
           for x in $(cat h/run_dense); do c head $x; done
           v/bin/python h/m1_dense.py report res/w 2>&1 | tee res/report.txt; exit ${PIPESTATUS[0]}
       - run: rm -rf res/w/base res/w/zimage res/w/gguf
