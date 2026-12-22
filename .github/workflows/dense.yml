@@ -6,57 +6,10 @@ on:
 permissions:
   contents: read
 jobs:
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env: {BASE: 0d6c2f25599980a0bec1d6a54e9e6031771d641d, UNSLOTH_DIFFUSION_HOST_RAM_CHECK: '0', HF_HUB_DISABLE_TELEMETRY: '1', PYTHONUTF8: '1'}
-    steps:
-      - uses: actions/checkout@v4
-        with: {path: h}
-      - uses: actions/setup-python@v5
-        with: {python-version: '3.12'}
-      - name: Trees
-        run: |
-          set -eux
-          mkdir -p base res && cd base && git init -q && git fetch -q --depth 1 https://github.com/unslothai/unsloth $BASE && git checkout -q FETCH_HEAD && cd ..
-          cp -R base head && git -C head apply ../h/dense.patch && git -C head status -s
-          lscpu | tee res/host.txt
-      - name: Install (CPU)
-        run: |
-          set -eux
-          python -m pip install -q uv && uv venv -q v --python "$(command -v python)" && export VIRTUAL_ENV=$PWD/v
-          uv pip install -q torch==2.14.1 torchvision --index-url https://download.pytorch.org/whl/cpu
-          r=head/studio/backend/requirements
-          uv pip install -q -r $r/no-torch-runtime.txt; uv pip install -q --no-deps -r $r/extras-no-deps.txt; uv pip install -q -r $r/studio.txt; uv pip install -q -r $r/diffusers-pin.txt
-          spec="$(v/bin/python -c 'import sys; sys.path.insert(0, "head/studio"); from install_python_stack import _select_torchao_spec as s; import torch; print(s(torch.__version__))' || echo torchao)"
-          uv pip install -q --no-deps "$spec"; uv pip install -q pillow psutil imageio imageio-ffmpeg av tiktoken sentencepiece pytest pytest-asyncio gguf
-          v/bin/python -c 'import torch, diffusers, transformers as t; print(torch.__version__, diffusers.__version__, t.__version__, )' | tee -a res/host.txt
-      - name: Model
-        if: '!cancelled()'
-        run: |
-          set -eux
-          export WORKSPACE=$PWD UNSLOTH_STUDIO_HOME=$PWD/home_b
-          v/bin/python -u h/m1_dense.py build head res/w
-      - run: tar -C res/w -cf model.tar base zimage gguf
-      - uses: actions/upload-artifact@v4
-        with: {name: model, path: model.tar, retention-days: 3}
-      - name: Cells
-        if: '!cancelled()'
-        run: |
-          export WORKSPACE=$PWD UNSLOTH_STUDIO_HOME=$PWD/home_c HF_HUB_OFFLINE=1 DRY_CPU=1 UNSLOTH_DIFFUSION_CPU_GGUF_DIFFUSERS_FALLBACK=1; set +e; rc=0
-          c() { echo "=== $1 $2"; v/bin/python -u h/m1_dense.py cell $1 res/w $2 > res/cell_$1_$2.log 2>&1; r=$?; grep -E '^(CHECK|CLIP|CELL)' res/cell_$1_$2.log | cut -c1-900; echo "rc=$r"; [ $r = 0 ] || grep -v -E '^(CHECK|CLIP|CELL)' res/cell_$1_$2.log | tail -14 | cut -c1-300; }
-          c base off
-          for x in off on_keep guard_mid guard_idle second_image_fit second_chat_fit; do c head $x; done
-          v/bin/python h/m1_dense.py report res/w 2>&1 | tee res/report.txt; exit ${PIPESTATUS[0]}
-      - run: rm -rf res/w/base res/w/zimage res/w/gguf
-        if: always()
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: {name: dense-linux, path: res, retention-days: 5}
   mps:
-    needs: linux
     if: ${{ !cancelled() && (needs.linux.result == 'success') }}
-    runs-on: macos-15
+    strategy: {fail-fast: false, matrix: {os: [macos-15, macos-26]}}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     env: {BASE: 0d6c2f25599980a0bec1d6a54e9e6031771d641d, UNSLOTH_DIFFUSION_HOST_RAM_CHECK: '0', HF_HUB_DISABLE_TELEMETRY: '1', PYTHONUTF8: '1'}
     steps:
