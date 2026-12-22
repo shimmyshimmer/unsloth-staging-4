@@ -80,9 +80,11 @@ jobs:
       matrix:
         include:
           - {os: windows-11-arm, model: klein4b}
+          - {os: ubuntu-24.04-arm, model: klein4b}
+          - {os: ubuntu-24.04-arm, model: zimage}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
-    env: {SMOKE: "${{ needs.plan.outputs.smoke }}", MODEL: "${{ matrix.model }}", PYTHONUTF8: '1'}
+    env: {SMOKE: "${{ needs.plan.outputs.smoke }}", MODEL: "${{ matrix.model }}", PYTHONUTF8: '1', CYCLES: '1'}
     steps:
       - uses: actions/checkout@v4
         with: {path: h}
@@ -98,7 +100,7 @@ jobs:
       - shell: bash
         run: |
           python -m pip install -q huggingface_hub hf_xet numpy pillow psutil ninja || python -m pip install -q huggingface_hub numpy pillow psutil ninja
-          mkdir -p j && cd j && python -u ../h/arm_job.py 2>&1 | tee run.log; exit ${PIPESTATUS[0]}
+          mkdir -p j && cd j && python -u ../h/arm_job2.py 2>&1 | tee run.log; exit ${PIPESTATUS[0]}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
