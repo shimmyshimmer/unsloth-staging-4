@@ -144,6 +144,9 @@ def one(arm, cell, tag):
         fam = detect_family(c["repo"]); t = time.time(); eng = R.select_and_activate_engine(fam, model_kind="gguf", gguf_filename=c["gguf"]); rec["select_s"] = round(time.time() - t, 2)
         rec.update(family=fam.name, engine=R.active_engine_name(), fallback=R._fallback_reason); assert rec["engine"] == "sd_cpp", rec["fallback"]
         kw = dict(loras=[(c["lora"], 1.0)]) if c.get("lora") else {}
+        if c.get("lora") and fam.name == "krea-2":   # Studio refuses LoRAs for Krea-2 on sd.cpp today: lift that here, to see what both engines would do
+            from core.inference import diffusion_lora as DL
+            DL._NATIVE_LORA_FAMILY_TOKENS += ("krea-2",); rec["note"] = "Studio's Krea-2 LoRA refusal lifted by the test"
         t = time.time(); R.begin_load_on(eng, lambda: eng.begin_load(c["repo"], gguf_filename=c["gguf"], model_kind="gguf", local_files_only=tag != "warm", **kw))
         while True:
             st = eng.status(); pr = eng.load_progress()
@@ -156,7 +159,7 @@ def one(arm, cell, tag):
         k = {}
         if c.get("ref"):
             f = HERE / "ref.png"
-            k = dict(workflow="reference", reference_images=[base64.b64encode(f.read_bytes()).decode()])
+            k = dict(workflow="edit" if getattr(fam, "reference_edit", False) else "reference", init_image=base64.b64encode(f.read_bytes()).decode())
         for i, g in enumerate(c["gens"][:1] if tag == "warm" else c["gens"]):
             n0 = len(lines); t = time.time()
             r = eng.generate(width=c["px"], height=c["px"], steps=2 if tag == "warm" else c["steps"], guidance=c["guidance"], **k, **kw, **g); w = time.time() - t
@@ -198,6 +201,7 @@ def run():
         base = dict(NOSECRET, SHIP=str(HERE), PYTHONUTF8="1", UNSLOTH_IS_PRESENT="1", HF_HOME=str(W / "hf"), HF_HUB_DISABLE_TELEMETRY="1", HF_HUB_DISABLE_PROGRESS_BARS="1", W=str(W), ART=str(ART), UNSLOTH_DISABLE_AUTO_UPDATES="1")
         if os.environ.get("ENGINE"): base["UNSLOTH_DIFFUSION_ENGINE"] = os.environ["ENGINE"]
         if ACC == "cuda": cuda_env(base)
+        if ACC == "cpu": base["GGML_VK_VISIBLE_DEVICES"] = ""   # an AMD host with a CPU torch would take the Vulkan build
 
         def go(arm, tag):
             e = dict(base, UNSLOTH_STUDIO_HOME=str(W / f"home_{arm}")); t = time.time()
