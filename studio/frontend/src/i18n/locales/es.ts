@@ -1169,6 +1169,7 @@ export const es = {
       newChat: "Nuevo chat",
       chatGenerating: "Generando",
       chatAwaitingApproval: "Esperando aprobación",
+      chatRecording: "Grabando en este chat",
       chatUnread: "No leído",
       compare: "Comparar",
       search: "Buscar",
@@ -2311,6 +2312,11 @@ export const es = {
         audioUploadVideoUnsupported:
           "Elige una grabación de audio, no un vídeo.",
         audioUploadNoSpeech: "El modelo no detectó voz en esa grabación.",
+        noSpeech:
+          "No se ha oído ninguna voz. Comprueba que esté seleccionado el micrófono correcto.",
+        micDisconnected:
+          "El micrófono se ha desconectado. La grabación se ha detenido.",
+        pausedAway: "Grabación en pausa. Continúa cuando vuelvas al chat.",
         audioUploadFailed: "No se pudo transcribir la grabación.",
         audioUploadCancel: "Cancelar transcripción",
         audioUploadTranscribing: "Transcribiendo audio…",
@@ -7735,6 +7741,7 @@ export const es = {
     dictate: "Dictar",
     stopDictation: "Detener el dictado",
     cancelTranscription: "Cancelar transcripción",
+    discardRecording: "Descartar grabación",
     stopGenerating: "Detener generación",
     stopPromptQueue: "Detener la cola de mensajes",
     stopQueue: "Detener la cola {current}/{total}",

@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import * as dictationProgress from "../src/features/chat/adapters/dictation-progress.ts";
 import { loadWithStubs } from "./helpers/module-stubs.ts";
 
 type Result = [transcript: string, isFinal: boolean];
@@ -42,6 +43,7 @@ class FakeRecognition extends EventTarget {
 }
 
 const recent: string[] = [];
+const toasts: string[] = [];
 
 const track = { readyState: "live", stop() {} };
 Object.defineProperty(globalThis, "window", {
@@ -70,6 +72,8 @@ const { StudioWebSpeechDictationAdapter } = loadWithStubs<{
   StudioWebSpeechDictationAdapter: new () => {
     listen(): {
       stop(): Promise<void>;
+      pause(): void;
+      resume(): void;
       onSpeech(callback: (result: { transcript: string }) => void): void;
     };
   };
@@ -89,13 +93,22 @@ const { StudioWebSpeechDictationAdapter } = loadWithStubs<{
       useVoiceSettingsStore: { getState: () => ({ micDeviceId: "default" }) },
     },
     "@/lib/api-base": { isTauri: false },
-    sonner: { toast: { error() {} } },
+    sonner: {
+      toast: {
+        error: (message: string) => toasts.push(message),
+        info: (message: string) => toasts.push(message),
+        warning: (message: string) => toasts.push(message),
+      },
+    },
+    "@/i18n": { translate: (key: string) => key },
+    "./dictation-progress": dictationProgress,
     "../stores/chat-runtime-store": {
       useChatRuntimeStore: { getState: () => ({ activeThreadId: "chat-1" }) },
     },
     "./dictation-level": { startDictationLevelMeter: () => () => {} },
     "./dictation-outcome": {
       beginDictationSession() {},
+      focusDictationOutcome() {},
       markDictationFailed() {},
       markDictationTranscript() {},
     },
@@ -169,4 +182,31 @@ test("interim text still left at stop is kept once", async () => {
   ]);
 
   assert.deepEqual(spoken, ["what is the capital of France"]);
+});
+
+test("silence is explained rather than reported as a failure", async () => {
+  toasts.length = 0;
+  const session = new StudioWebSpeechDictationAdapter().listen();
+  await new Promise((resolve) => setImmediate(resolve));
+  FakeRecognition.last?.dispatchEvent(
+    Object.assign(new Event("error"), { error: "no-speech" }),
+  );
+  await session.stop();
+  assert.deepEqual(toasts, ["settings.voice.dictation.noSpeech"]);
+});
+
+test("a pause does not end the session, and text from both sides is kept", async () => {
+  recent.length = 0;
+  const session = new StudioWebSpeechDictationAdapter().listen();
+  const wait = () => new Promise((resolve) => setImmediate(resolve));
+  await wait();
+  FakeRecognition.last?.emit(0, [["before", false]]);
+  session.pause();
+  await wait();
+  assert.deepEqual(recent, []);
+  session.resume();
+  await wait();
+  FakeRecognition.last?.emit(0, [["after", true]]);
+  await session.stop();
+  assert.deepEqual(recent, ["before after"]);
 });
