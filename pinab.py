@@ -22,6 +22,7 @@ C = {
     "klein3base": dict(repo="unsloth/flux-3-image-klein-base-GGUF", gguf="flux-3-image-klein-base-Q4_K_M.gguf", steps=8, guidance=4.0, px=512, gens=PLAIN),
     "klein3base_edit": dict(repo="unsloth/flux-3-image-klein-base-GGUF", gguf="flux-3-image-klein-base-Q4_K_M.gguf", steps=8, guidance=4.0, px=512, ref=True,
                             gens=[dict(prompt="make it night, with a full moon", seed=42), dict(prompt="turn it into a watercolor painting", seed=43)]),
+    "klein3base_edit1024": dict(repo="unsloth/flux-3-image-klein-base-GGUF", gguf="flux-3-image-klein-base-Q4_K_M.gguf", steps=12, guidance=4.0, px=1024, ref=True, gens=[dict(prompt="make it night, with a full moon", seed=42)]),
     "klein4b": dict(repo="unsloth/FLUX.2-klein-4B-GGUF", gguf="flux-2-klein-4b-Q4_K_M.gguf", steps=4, guidance=1.0, px=512, gens=PLAIN),
     "h3img": dict(repo="unsloth/MiniMax-H3-Image-GGUF", gguf="minimax_h3_image_pruned-Q4_K_M.gguf", steps=6, guidance=1.0, px=512, gens=PLAIN[:2]),
     "h3img_q8": dict(repo="unsloth/MiniMax-H3-Image-GGUF", gguf="minimax_h3_image_pruned-Q8_0.gguf", steps=6, guidance=1.0, px=1024, gens=PLAIN[:2]),
@@ -60,18 +61,27 @@ def setup():
         sh(["git", "-C", r, "config", "core.autocrlf", "false"]); sh(["git", "-C", r, "sparse-checkout", "set", "--no-cone", "/studio/backend/", "/studio/*.py", "/scripts/", "!/studio/backend/tests/"])
         sh(["git", "-C", r, "fetch", "-q", "--depth", "1", "--filter=blob:none", "https://github.com/unslothai/unsloth", BASE_SHA]); sh(["git", "-C", r, "checkout", "-q", "FETCH_HEAD"])
         d = HERE / "head.diff"
-        if arm == "B" and d.exists() and d.stat().st_size: sh(["git", "-C", r, "apply", "--whitespace=nowarn", d])
+        if arm == "B" and d.exists() and d.stat().st_size: sh(["git", "-C", r, "apply", "--whitespace=nowarn", "--exclude=studio/backend/tests/*", d])
     if not vpy().exists():
         uv = shutil.which("uv")
         if not uv: sh([sys.executable, "-m", "pip", "install", "-q", "uv"], check=False); uv = shutil.which("uv")
+        if not uv and subprocess.run([sys.executable, "-m", "uv", "--version"], capture_output=True).returncode:   # a system python that refuses pip
+            b = W / "uvenv"; sh([sys.executable, "-m", "venv", b], "uvenv.log"); sh([b / "bin/python", "-m", "pip", "install", "-q", "uv"], "uvenv_pip.log"); uv = b / "bin/uv"
         u = [uv] if uv else [sys.executable, "-m", "uv"]
         sys_site = os.environ.get("SYS_SITE") == "1"   # Kaggle / Colab GPU images: keep their torch, it matches the driver
         sh([*u, "venv", "-q", *(["--system-site-packages", "--python", sys.executable] if sys_site else ["--python", os.environ.get("PY", "3.12")]), W / "venv"], "venv.log")
         pip = [*u, "pip", "install", "-q", "--python", vpy()]
         if not sys_site: sh([*pip, "torch==2.14.1", "torchvision", *([] if MAC else ["--index-url", "https://download.pytorch.org/whl/cpu"])], "pip_torch.log")
+        if sys_site and subprocess.run([str(vpy()), "-c", "import torch, torchvision; assert torch.cuda.is_available()"], capture_output=True).returncode: sh([*pip, "torch", "torchvision"], "pip_torch.log")
         r = W / "tree_A/studio/backend/requirements"
         for n, a in (("no-torch-runtime.txt", []), ("extras-no-deps.txt", ["--no-deps"]), ("studio.txt", []), ("diffusers-pin.txt", [])):
-            sh([*pip, *a, "-r", r / n], f"pip_{n}.log", check=n == "studio.txt" or n == "diffusers-pin.txt")
+            try: sh([*pip, *a, "-r", r / n], f"pip_{n}.log")
+            except RuntimeError as e:   # one package without a wheel here (pyarrow on Windows ARM64) must not cost the others
+                log("line by line", n, str(e)[-300:]); miss = []
+                for ln in (r / n).read_text(encoding="utf-8").splitlines():
+                    if ln.strip() and not ln.strip().startswith(("#", "-")):
+                        if subprocess.run([str(x) for x in (*pip, *a, ln.split(" #")[0].strip())], capture_output=True).returncode: miss.append(ln[:60])
+                log("not installed", miss)
         sh([*pip, "pillow", "psutil", "numpy", "gguf", "tiktoken", "sentencepiece", "safetensors", "huggingface_hub", "hf_xet"], "pip_more.log", check=False)
     log("SETUP", sh([vpy(), "-c", "import torch,sys;print(sys.version.split()[0],torch.__version__,torch.cuda.is_available(),torch.backends.mps.is_available())"]).strip()[-200:])
 

@@ -19,7 +19,7 @@ jobs:
     name: "${{ matrix.x.os }} ${{ matrix.x.CELLS }}"
     runs-on: ${{ matrix.x.os }}
     timeout-minutes: 345
-    env: {ACC: "${{ matrix.x.ACC }}", CELLS: "${{ matrix.x.CELLS }}", SET: "${{ matrix.x.SET }}", ENGINE: "${{ matrix.x.ENGINE }}", BUDGET_MIN: '300', PYTHONUTF8: '1', FREE: '1'}
+    env: {ACC: "${{ matrix.x.ACC }}", CELLS: "${{ matrix.x.CELLS }}", SET: "${{ matrix.x.SET }}", ENGINE: "${{ matrix.x.ENGINE }}", BUDGET_MIN: '300', PYTHONUTF8: '1', FREE: '1', ORDER: "${{ matrix.x.ORDER || 'ABBA' }}"}
     steps:
       - uses: actions/checkout@v4
         with: {path: h}
