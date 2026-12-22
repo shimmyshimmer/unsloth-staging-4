@@ -1,0 +1,107 @@
+name: sdcpp arm and metal
+on:
+  push:
+    branches: ['mac-arm-ci-dec21']
+    paths: ['run_sdcpp', '.github/workflows/sdcpp.yml']
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs: {smoke: "${{ steps.s.outputs.smoke }}", only: "${{ steps.s.outputs.only }}"}
+    steps:
+      - uses: actions/checkout@v4
+      - id: s
+        run: cat run_sdcpp >> "$GITHUB_OUTPUT"
+  metal:
+    needs: plan
+    if: contains(needs.plan.outputs.only, 'metal')
+    runs-on: macos-15
+    timeout-minutes: 330
+    env: {SMOKE: "${{ needs.plan.outputs.smoke }}", PIN: b8ee94caafb9e0d503119d5351a336bc76efb896}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: |
+          pip install -q huggingface_hub hf_xet numpy pillow
+          mkdir -p bins/shipped bins/base bins/head models res
+          { sysctl hw.model hw.memsize hw.ncpu machdep.cpu.brand_string; sw_vers; system_profiler SPDisplaysDataType; df -h .; } | tee res/host.txt
+          Z=sd-master-982-0518b34-ub8ee94c-bin-Darwin-macOS-arm64.zip
+          curl -sfL -o s.zip https://github.com/unslothai/stable-diffusion.cpp/releases/download/master-982-0518b34-ub8ee94c/$Z
+          echo "51457b0aa68cd8f0ce93aa89f18718c0b14420447d525af85698885dca040032  s.zip" | shasum -a 256 -c
+          unzip -q s.zip -d bins/shipped && find bins/shipped -name 'sd-*' -exec chmod +x {} +
+      - name: Build base, then the same tree with PRs 136 and 137
+        if: env.SMOKE != '1'
+        run: |
+          set -eux
+          git clone -q https://github.com/unslothai/stable-diffusion.cpp src && cd src
+          git fetch -q origin $PIN && git checkout -q $PIN && git submodule update --init --depth 1 ggml
+          for p in scripts/unsloth/ggml-patches/*.patch; do git -C ggml apply "../$p"; done
+          # both arms: read the text state after layer 2, so a 2-layer cut of the H3 encoder loads (H3 only)
+          sed -i '' 's/std::set<int>{50}/std::set<int>{2}/' src/conditioning/conditioner.hpp
+          sed -i '' -e 's/(config.num_layers == 50 || config.num_layers == 64)/(config.num_layers == 2 || config.num_layers == 64)/' -e 's/if (config.num_layers == 50) {/if (config.num_layers == 2) {/' src/model/te/llm.hpp
+          test "$(git diff --name-only -- src | wc -l | tr -d ' ')" = 2
+          b() { cmake -B build -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DGGML_NATIVE=OFF -DSD_METAL=ON \
+                  -DGGML_METAL_EMBED_LIBRARY=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 > cfg_$1.log 2>&1 || { tail -60 cfg_$1.log; exit 1; }
+                cmake --build build --config Release -j 3 --target sd-cli > build_$1.log 2>&1 || { grep -E "error" -A5 build_$1.log | head -80; exit 1; }
+                grep -c warning build_$1.log || true; cp build/bin/sd-cli ../bins/$1/; }
+          b base
+          git apply ../h/ci_head_counted.diff
+          b head
+          shasum -a 256 ../bins/base/sd-cli ../bins/head/sd-cli; cp cfg_*.log build_*.log ../res/
+      - name: Models
+        run: |
+          set -eux
+          python - <<'E'
+          import os
+          from huggingface_hub import hf_hub_download as g
+          F = [("unsloth/FLUX.2-klein-4B-GGUF", "flux-2-klein-4b-Q4_K_M.gguf", None), ("unsloth/Qwen3-4B-GGUF", "Qwen3-4B-Q4_K_M.gguf", None), ("unsloth/FLUX.2-VAE", "split_files/vae/flux2-vae.safetensors", None)]
+          if os.environ["SMOKE"] != "1": F.append(("MiniMaxAI/MiniMax-H3-Image", "vae/diffusion_pytorch_model.safetensors", "h3_vae.safetensors"))
+          for r, f, n in F: os.symlink(os.path.realpath(g(r, f)), "models/" + (n or os.path.basename(f)))
+          E
+          python h/h3_trunc.py unsloth/MiniMax-H3-GGUF qwen3vl_32b_minimax_h3-Q2_K_M.gguf 2 models/h3te_2layers.gguf
+          [ "$SMOKE" = 1 ] || python h/h3_trunc.py unsloth/MiniMax-H3-Image-GGUF minimax_h3_image_pruned-Q4_K_M.gguf 4 models/h3_4blocks.gguf
+          ls -laL models
+      - run: python -u h/mac_metal.py bins models res
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: metal, path: res, retention-days: 5}
+  arm:
+    needs: plan
+    if: contains(needs.plan.outputs.only, 'arm')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04-arm, model: klein4b}
+          - {os: ubuntu-24.04-arm, model: zimage}
+          - {os: windows-11-arm, model: klein4b}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 340
+    env: {SMOKE: "${{ needs.plan.outputs.smoke }}", MODEL: "${{ matrix.model }}", PYTHONUTF8: '1'}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build libopenblas-dev pkg-config
+          lscpu; free -g; df -h .
+      - if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+        with: {arch: arm64}
+      - shell: bash
+        run: |
+          python -m pip install -q huggingface_hub hf_xet numpy pillow psutil ninja || python -m pip install -q huggingface_hub numpy pillow psutil ninja
+          mkdir -p j && cd j && python -u ../h/arm_job.py 2>&1 | tee run.log; exit ${PIPESTATUS[0]}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: arm-${{ matrix.os }}-${{ matrix.model }}
+          path: |
+            j/art
+            j/run.log
+          retention-days: 5
