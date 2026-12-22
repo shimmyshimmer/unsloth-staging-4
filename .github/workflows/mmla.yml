@@ -6,13 +6,64 @@ on:
 permissions:
   contents: read
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs: {gate: "${{ steps.s.outputs.gate }}", render: "${{ steps.s.outputs.render }}"}
+    steps:
+      - uses: actions/checkout@v4
+      - id: s
+        run: cat run_mmla >> "$GITHUB_OUTPUT"
   gate:
+    needs: plan
+    if: needs.plan.outputs.gate == '1'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with: {path: h}
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq gcc-14 g++-14 qemu-user
       - run: bash h/mmla_gate.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with: {name: mmla-gate, path: art, retention-days: 5}
+  render:
+    needs: plan
+    if: needs.plan.outputs.render != '[]'
+    strategy:
+      fail-fast: false
+      matrix: {include: "${{ fromJSON(needs.plan.outputs.render) }}"}
+    name: render ${{ matrix.os }} ${{ matrix.kind }} ${{ matrix.th }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 340
+    env: {KIND: "${{ matrix.kind }}", THREADS: "${{ matrix.th }}", PYTHONUTF8: '1'}
+    steps:
+      - shell: bash
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - if: runner.os == 'Linux'
+        run: |
+          lscpu; free -g; df -h .
+          sudo apt-get update -qq && sudo apt-get install -y -qq gcc-14 g++-14 linux-tools-common linux-tools-azure || true
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          P=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-azure*tools*/perf 2>/dev/null | head -1); echo "PERF=${P:-perf}" >> "$GITHUB_ENV"; "${P:-perf}" --version || true
+      - if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+        with: {arch: arm64}
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: Get-CimInstance Win32_Processor | Format-List Name,NumberOfCores,MaxClockSpeed,Caption
+      - shell: bash
+        run: |
+          python -m pip install -q huggingface_hub hf_xet ninja || python -m pip install -q huggingface_hub ninja
+          mkdir -p j && cd j && python -u ../h/mmla_job.py 2>&1 | tee run.log; exit ${PIPESTATUS[0]}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mmla-${{ matrix.os }}-${{ matrix.kind }}-${{ matrix.th }}
+          path: |
+            j/art
+            j/run.log
+          retention-days: 5

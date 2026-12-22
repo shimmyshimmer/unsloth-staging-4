@@ -1,1 +1,2 @@
-1
+gate=1
+render=[{"os": "ubuntu-24.04-arm", "kind": "speed", "th": "4"}, {"os": "ubuntu-24.04-arm", "kind": "speed", "th": "3"}, {"os": "ubuntu-24.04-arm", "kind": "quality", "th": "4"}, {"os": "ubuntu-24.04-arm", "kind": "other", "th": "4"}, {"os": "windows-11-arm", "kind": "speed", "th": "4"}, {"os": "windows-11-arm", "kind": "speed", "th": "3"}, {"os": "ubuntu-latest", "kind": "x86", "th": "4"}]

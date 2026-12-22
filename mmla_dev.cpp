@@ -228,18 +228,34 @@ template <typename T> void f_pack(const T * s, size_t stride, int64_t rows, int6
     }
 }
 void kernel_f32(const float * a, const float * b, int64_t kc, float * out) {
-    float32x4_t c[12][2];
-    for (auto & x : c) { x[0] = x[1] = vdupq_n_f32(0.0f); }
-#if defined(__GNUC__)
-#pragma GCC unroll 1
-#endif
+    float32x4_t p0 = vdupq_n_f32(0.0f), q0 = p0, p1 = vdupq_n_f32(0.0f), q1 = p1, p2 = vdupq_n_f32(0.0f), q2 = p2, p3 = vdupq_n_f32(0.0f), q3 = p3, p4 = vdupq_n_f32(0.0f), q4 = p4, p5 = vdupq_n_f32(0.0f), q5 = p5, p6 = vdupq_n_f32(0.0f), q6 = p6, p7 = vdupq_n_f32(0.0f), q7 = p7, p8 = vdupq_n_f32(0.0f), q8 = p8, p9 = vdupq_n_f32(0.0f), q9 = p9, p10 = vdupq_n_f32(0.0f), q10 = p10, p11 = vdupq_n_f32(0.0f), q11 = p11;
     for (int64_t k = 0; k < kc; ++k, a += 8, b += 12) {
         const float32x4_t a0 = vld1q_f32(a), a1 = vld1q_f32(a + 4), b0 = vld1q_f32(b), b1 = vld1q_f32(b + 4), b2 = vld1q_f32(b + 8);
-#define F(j, bb, l) c[j][0] = vfmaq_laneq_f32(c[j][0], a0, bb, l); c[j][1] = vfmaq_laneq_f32(c[j][1], a1, bb, l);
-        F(0, b0, 0) F(1, b0, 1) F(2, b0, 2) F(3, b0, 3) F(4, b1, 0) F(5, b1, 1) F(6, b1, 2) F(7, b1, 3) F(8, b2, 0) F(9, b2, 1) F(10, b2, 2) F(11, b2, 3)
-#undef F
+        p0 = vfmaq_laneq_f32(p0, a0, b0, 0); q0 = vfmaq_laneq_f32(q0, a1, b0, 0);
+        p1 = vfmaq_laneq_f32(p1, a0, b0, 1); q1 = vfmaq_laneq_f32(q1, a1, b0, 1);
+        p2 = vfmaq_laneq_f32(p2, a0, b0, 2); q2 = vfmaq_laneq_f32(q2, a1, b0, 2);
+        p3 = vfmaq_laneq_f32(p3, a0, b0, 3); q3 = vfmaq_laneq_f32(q3, a1, b0, 3);
+        p4 = vfmaq_laneq_f32(p4, a0, b1, 0); q4 = vfmaq_laneq_f32(q4, a1, b1, 0);
+        p5 = vfmaq_laneq_f32(p5, a0, b1, 1); q5 = vfmaq_laneq_f32(q5, a1, b1, 1);
+        p6 = vfmaq_laneq_f32(p6, a0, b1, 2); q6 = vfmaq_laneq_f32(q6, a1, b1, 2);
+        p7 = vfmaq_laneq_f32(p7, a0, b1, 3); q7 = vfmaq_laneq_f32(q7, a1, b1, 3);
+        p8 = vfmaq_laneq_f32(p8, a0, b2, 0); q8 = vfmaq_laneq_f32(q8, a1, b2, 0);
+        p9 = vfmaq_laneq_f32(p9, a0, b2, 1); q9 = vfmaq_laneq_f32(q9, a1, b2, 1);
+        p10 = vfmaq_laneq_f32(p10, a0, b2, 2); q10 = vfmaq_laneq_f32(q10, a1, b2, 2);
+        p11 = vfmaq_laneq_f32(p11, a0, b2, 3); q11 = vfmaq_laneq_f32(q11, a1, b2, 3);
     }
-    for (int j = 0; j < 12; ++j) { vst1q_f32(out + 8*j, c[j][0]); vst1q_f32(out + 8*j + 4, c[j][1]); }
+    vst1q_f32(out + 0, p0); vst1q_f32(out + 4, q0);
+    vst1q_f32(out + 8, p1); vst1q_f32(out + 12, q1);
+    vst1q_f32(out + 16, p2); vst1q_f32(out + 20, q2);
+    vst1q_f32(out + 24, p3); vst1q_f32(out + 28, q3);
+    vst1q_f32(out + 32, p4); vst1q_f32(out + 36, q4);
+    vst1q_f32(out + 40, p5); vst1q_f32(out + 44, q5);
+    vst1q_f32(out + 48, p6); vst1q_f32(out + 52, q6);
+    vst1q_f32(out + 56, p7); vst1q_f32(out + 60, q7);
+    vst1q_f32(out + 64, p8); vst1q_f32(out + 68, q8);
+    vst1q_f32(out + 72, p9); vst1q_f32(out + 76, q9);
+    vst1q_f32(out + 80, p10); vst1q_f32(out + 84, q10);
+    vst1q_f32(out + 88, p11); vst1q_f32(out + 92, q11);
 }
 
 // Packed activations: k blocks of k_kc, in each block the panels of 8 rows, in each panel hi, then lo in mode 2
