@@ -1,0 +1,253 @@
+"""Old sd.cpp pin against new pin through Studio's own backend (router -> installer -> sd-server), one machine, A B B A.
+A = BASE_SHA of unslothai/unsloth, B = the same tree + head.diff (empty = rehearsal, old against old).
+usage: pinab.py setup|run|one ...     env: ACC=cpu|vulkan|cuda|mps  CELLS=a,b  ORDER=ABBA  BASE_SHA=...  BUDGET_MIN=n  W=workdir"""
+import base64, hashlib, io, json, logging, os, platform, re, shutil, subprocess, sys, threading, time, traceback
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent; HERE = HERE if (HERE / "ref.png").exists() else Path(os.environ.get("SHIP") or os.getcwd()).resolve(); W = Path(os.environ.get("W") or "pinab_work").resolve(); ART = Path(os.environ.get("ART") or "artifacts").resolve()
+ACC = os.environ.get("ACC", "cpu"); WIN, MAC = os.name == "nt", sys.platform == "darwin"; T0 = time.time()
+BASE_SHA = os.environ.get("BASE_SHA", "9ced23eb3b"); BUDGET = float(os.environ.get("BUDGET_MIN", "300")) * 60
+FOX = "a red fox sitting in fresh snow at dawn, detailed fur, soft golden light, 35mm photo"
+NOOK = "a cozy reading nook with a green armchair, a tall bookshelf and a window with rain, warm lamp light"
+MARKET = "a busy night market street in the rain, neon signs, reflections on wet pavement, people with umbrellas"
+BR = r"a wooden shop sign that says OPEN \(24h\) and \[WELCOME\], photo"
+PLAIN = [dict(prompt=FOX, seed=42), dict(prompt=NOOK, seed=43), dict(prompt=MARKET, seed=44)]
+C = {
+    "zimage": dict(repo="unsloth/Z-Image-Turbo-GGUF", gguf="z-image-turbo-Q4_K_M.gguf", steps=8, guidance=0.0, px=512, gens=PLAIN),
+    "brackets": dict(repo="unsloth/Z-Image-Turbo-GGUF", gguf="z-image-turbo-Q4_K_M.gguf", steps=4, guidance=0.0, px=512, once=True,
+                     gens=[dict(prompt=BR, seed=42), dict(prompt="Poster title DAYBREAK in gold letters", seed=42)]),
+    "klein3": dict(repo="unsloth/flux-3-image-klein-GGUF", gguf="flux-3-image-klein-Q4_K_M.gguf", steps=16, guidance=1.0, px=512, gens=PLAIN),
+    "klein3_edit": dict(repo="unsloth/flux-3-image-klein-GGUF", gguf="flux-3-image-klein-Q4_K_M.gguf", steps=8, guidance=1.0, px=512, ref=True, once=True,
+                        gens=[dict(prompt="make it night, with a full moon", seed=42), dict(prompt="turn it into a watercolor painting", seed=43)]),
+    "klein3base": dict(repo="unsloth/flux-3-image-klein-base-GGUF", gguf="flux-3-image-klein-base-Q4_K_M.gguf", steps=8, guidance=4.0, px=512, gens=PLAIN),
+    "klein3base_edit": dict(repo="unsloth/flux-3-image-klein-base-GGUF", gguf="flux-3-image-klein-base-Q4_K_M.gguf", steps=8, guidance=4.0, px=512, ref=True, once=True,
+                            gens=[dict(prompt="make it night, with a full moon", seed=42), dict(prompt="turn it into a watercolor painting", seed=43)]),
+    "klein4b": dict(repo="unsloth/FLUX.2-klein-4B-GGUF", gguf="flux-2-klein-4b-Q4_K_M.gguf", steps=4, guidance=1.0, px=512, gens=PLAIN),
+    "h3img": dict(repo="unsloth/MiniMax-H3-Image-GGUF", gguf="minimax_h3_image_pruned-Q4_K_M.gguf", steps=6, guidance=1.0, px=512, gens=PLAIN[:2]),
+    "h3img_q8": dict(repo="unsloth/MiniMax-H3-Image-GGUF", gguf="minimax_h3_image_pruned-Q8_0.gguf", steps=6, guidance=1.0, px=1024, gens=PLAIN[:2]),
+    "h3img_edit": dict(repo="unsloth/MiniMax-H3-Image-GGUF", gguf="minimax_h3_image_pruned-Q4_K_M.gguf", steps=6, guidance=1.0, px=512, ref=True,
+                       gens=[dict(prompt="Keep the animal of <Picture 1> and make it night, with a full moon", seed=42), dict(prompt="Turn <Picture 1> into a watercolor painting", seed=43)]),
+    "moss": dict(repo="unsloth/MOSS-Image-SFT-GGUF", gguf="MOSS-Image-SFT-Q4_K_M.gguf", steps=25, guidance=2.5, px=1024, gens=PLAIN),
+    "krea2": dict(repo=os.environ.get("KREA_REPO", "vantagewithai/Krea-2-Turbo-GGUF"), gguf=os.environ.get("KREA_GGUF", "krea2_turbo-Q4_K_M.gguf"), steps=8, guidance=0.0, px=1024, gens=PLAIN[:2]),
+    "krea2_lora": dict(repo=os.environ.get("KREA_REPO", "vantagewithai/Krea-2-Turbo-GGUF"), gguf=os.environ.get("KREA_GGUF", "krea2_turbo-Q4_K_M.gguf"), steps=8, guidance=0.0, px=1024, lora="krea/Krea-2-LoRA-softwatercolor", gens=PLAIN[:2]),
+}
+for kv in filter(None, os.environ.get("SET", "").split(";")):   # SET="klein3.steps=4;zimage.px=1024"
+    k, v = kv.split("="); c, f = k.split("."); C[c][f] = type(C[c].get(f, 1))(float(v)) if f != "ngens" else int(v)
+for c in C.values():
+    if c.get("ngens"): c["gens"] = c["gens"][:c["ngens"]]
+NOSECRET = {k: v for k, v in os.environ.items() if not any(s in k.upper() for s in ("TOKEN", "SECRET", "PASSWORD", "API_KEY"))}
+
+
+def log(*a): print(f"[{time.time()-T0:7.0f}s]", *a, flush=True)
+
+
+def sh(cmd, name=None, check=True, env=None, cwd=None):
+    p = subprocess.run([str(x) for x in cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", env=env, cwd=cwd)
+    if name: ART.mkdir(parents=True, exist_ok=True); (ART / name).write_text(p.stdout[-40000:], encoding="utf-8")
+    if check and p.returncode: raise RuntimeError(f"rc={p.returncode}: {cmd}\n{p.stdout[-3000:]}")
+    return p.stdout
+
+
+def vpy(): return W / "venv" / ("Scripts/python.exe" if WIN else "bin/python")
+
+
+def setup():
+    W.mkdir(parents=True, exist_ok=True); ART.mkdir(parents=True, exist_ok=True)
+    for arm in "AB":
+        r = W / f"tree_{arm}"
+        if (r / "studio/backend").exists(): continue
+        r.mkdir(parents=True); sh(["git", "init", "-q", r])
+        sh(["git", "-C", r, "config", "core.autocrlf", "false"]); sh(["git", "-C", r, "sparse-checkout", "set", "--no-cone", "/studio/backend/", "/studio/*.py", "/scripts/", "!/studio/backend/tests/"])
+        sh(["git", "-C", r, "fetch", "-q", "--depth", "1", "--filter=blob:none", "https://github.com/unslothai/unsloth", BASE_SHA]); sh(["git", "-C", r, "checkout", "-q", "FETCH_HEAD"])
+        d = HERE / "head.diff"
+        if arm == "B" and d.exists() and d.stat().st_size: sh(["git", "-C", r, "apply", "--whitespace=nowarn", d])
+    if not vpy().exists():
+        uv = shutil.which("uv")
+        if not uv: sh([sys.executable, "-m", "pip", "install", "-q", "uv"], check=False); uv = shutil.which("uv")
+        u = [uv] if uv else [sys.executable, "-m", "uv"]
+        sys_site = os.environ.get("SYS_SITE") == "1"   # Kaggle / Colab GPU images: keep their torch, it matches the driver
+        sh([*u, "venv", "-q", *(["--system-site-packages", "--python", sys.executable] if sys_site else ["--python", os.environ.get("PY", "3.12")]), W / "venv"], "venv.log")
+        pip = [*u, "pip", "install", "-q", "--python", vpy()]
+        if not sys_site: sh([*pip, "torch==2.14.1", "torchvision", *([] if MAC else ["--index-url", "https://download.pytorch.org/whl/cpu"])], "pip_torch.log")
+        r = W / "tree_A/studio/backend/requirements"
+        for n, a in (("no-torch-runtime.txt", []), ("extras-no-deps.txt", ["--no-deps"]), ("studio.txt", []), ("diffusers-pin.txt", [])):
+            sh([*pip, *a, "-r", r / n], f"pip_{n}.log", check=n == "studio.txt" or n == "diffusers-pin.txt")
+        sh([*pip, "pillow", "psutil", "numpy", "gguf", "tiktoken", "sentencepiece", "safetensors", "huggingface_hub", "hf_xet"], "pip_more.log", check=False)
+    log("SETUP", sh([vpy(), "-c", "import torch,sys;print(sys.version.split()[0],torch.__version__,torch.cuda.is_available(),torch.backends.mps.is_available())"]).strip()[-200:])
+
+
+def smi():
+    try: return [int(x) for x in subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=20).stdout.split()]
+    except Exception: return []  # noqa: BLE001
+
+
+def amd():
+    import glob
+    t = 0
+    for d in glob.glob("/sys/class/drm/card*/device"):
+        for n in ("mem_info_vram_used", "mem_info_gtt_used"):
+            try: t += int(Path(d, n).read_text())
+            except (OSError, ValueError): pass
+    return t
+
+
+def footprint(pid):
+    import ctypes
+    class RU(ctypes.Structure): _fields_ = [("uuid", ctypes.c_uint8 * 16)] + [(f"f{i}", ctypes.c_uint64) for i in range(40)]
+    r = RU(); return r.f28 if ctypes.CDLL("/usr/lib/libproc.dylib").proc_pid_rusage(pid, 4, ctypes.byref(r)) == 0 else 0
+
+
+class Mem(threading.Thread):
+    """peaks of the sd-server process and of the card, sampled every 0.2 s"""
+    def __init__(self):
+        super().__init__(daemon=True); self.pk = {}; self.argv = {}; self.stop = False; self.gpu0, self.amd0 = smi() if ACC == "cuda" else [], amd()
+
+    def up(self, k, v): self.pk[k] = max(self.pk.get(k, 0), v)
+
+    def run(self):
+        import psutil
+        me = psutil.Process(); n = 0
+        while not self.stop:
+            n += 1
+            for p in me.children(recursive=True):
+                try:
+                    if not p.name().startswith("sd-"): continue
+                    if p.pid not in self.argv: self.argv[p.pid] = p.cmdline()
+                    m = p.memory_info(); self.up("rss_mb", (getattr(m, "peak_wset", 0) or m.rss) >> 20)
+                    if WIN: self.up("anon_mb", m.private >> 20)
+                    elif MAC: self.up("anon_mb", footprint(p.pid) >> 20)
+                    else:
+                        s = Path(f"/proc/{p.pid}/status").read_text(); self.up("anon_mb", sum(int(x) for x in re.findall(r"(?:RssAnon|RssShmem):\s+(\d+)", s)) >> 10)
+                except Exception: pass  # noqa: BLE001
+            if ACC == "cuda" and n % 3 == 0:
+                for i, (a, b) in enumerate(zip(smi(), self.gpu0)): self.up(f"gpu{i}_mb", a - b)
+            if ACC == "vulkan" and not WIN: self.up("gpu_mb", (amd() - self.amd0) >> 20)
+            time.sleep(.2)
+
+
+def one(arm, cell, tag):
+    c = C[cell]; out = ART / "runs"; out.mkdir(parents=True, exist_ok=True); rec = dict(arm=arm, cell=cell, tag=tag, gens=[]); tree = W / f"tree_{arm}"
+    os.chdir(tree / "studio/backend"); sys.path.insert(0, os.getcwd()); lines = []
+
+    class H(logging.Handler):
+        def emit(self, r):
+            try: m = r.getMessage()
+            except Exception: return  # noqa: BLE001
+            lines.append((time.time(), m))
+    for n in ("core.inference.sd_cpp_server", "core.inference.sd_cpp_backend", "core.inference.sd_cpp_engine", "core.inference.diffusion_engine_router"):
+        l = logging.getLogger(n); l.setLevel(logging.DEBUG); l.addHandler(H())
+    mem = Mem(); mem.start()
+    try:
+        from core.inference import diffusion_engine_router as R, sd_cpp_args as SA
+        from core.inference.diffusion_families import detect_family
+        assert Path(R.__file__).is_relative_to(tree), R.__file__
+        fam = detect_family(c["repo"]); t = time.time(); eng = R.select_and_activate_engine(fam, model_kind="gguf", gguf_filename=c["gguf"]); rec["select_s"] = round(time.time() - t, 2)
+        rec.update(family=fam.name, engine=R.active_engine_name(), fallback=R._fallback_reason); assert rec["engine"] == "sd_cpp", rec["fallback"]
+        kw = dict(loras=[(c["lora"], 1.0)]) if c.get("lora") else {}
+        t = time.time(); R.begin_load_on(eng, lambda: eng.begin_load(c["repo"], gguf_filename=c["gguf"], model_kind="gguf", local_files_only=tag != "warm", **kw))
+        while True:
+            st = eng.status(); pr = eng.load_progress()
+            if st.get("loaded") or pr.get("error"): break
+            if time.time() - t > 5400: raise TimeoutError("load")
+            time.sleep(.1)
+        rec["load_s"] = round(time.time() - t, 2)
+        if not st.get("loaded"): raise RuntimeError(f"load failed: {pr.get('error')}")
+        b = eng._native_binary(eng._state); rec["tag_installed"] = SA._installed_sd_cpp_tag(str(b)); rec["status"] = {k: v for k, v in st.items() if isinstance(v, (str, int, float, bool))}
+        k = {}
+        if c.get("ref"):
+            f = HERE / "ref.png"
+            k = dict(workflow="reference", reference_images=[base64.b64encode(f.read_bytes()).decode()])
+        for i, g in enumerate(c["gens"][:1] if tag == "warm" else c["gens"]):
+            n0 = len(lines); t = time.time()
+            r = eng.generate(width=c["px"], height=c["px"], steps=2 if tag == "warm" else c["steps"], guidance=c["guidance"], **k, **kw, **g); w = time.time() - t
+            im = r["images"][0]
+            if isinstance(im, str): im = base64.b64decode(im.split(",", 1)[-1])
+            if isinstance(im, (bytes, bytearray)):
+                from PIL import Image
+                im = Image.open(io.BytesIO(im))
+            im = im.convert("RGB"); im.save(out / f"{cell}_{tag}{arm}_{i}.png"); x = "\n".join(m for _, m in lines[n0:])
+
+            def tk(p): v = [float(a) / (1000 if u == "ms" else 1) for a, u in re.findall(p, x)]; return round(sum(v), 2) if v else None
+            rec["gens"].append(dict(i=i, seed=g["seed"], wall_s=round(w, 2), sampling_s=tk(r"sampling completed, taking ([0-9.]+) ?(m?s)"), te_s=tk(r"get_learned_condition completed, taking ([0-9.]+) ?(m?s)"),
+                                    decode_s=tk(r"decode_first_stage completed, taking ([0-9.]+) ?(m?s)"), encode_s=tk(r"encode_first_stage completed, taking ([0-9.]+) ?(m?s)"), sha=hashlib.sha256(im.tobytes()).hexdigest()[:16]))
+        rec["lora_lines"] = [m[:200] for _, m in lines if re.search(r"lora", m, re.I)][-4:]
+        rec["devs"] = [m[:200] for _, m in lines if re.search(r"libggml-cpu-|ggml-cpu-\w+\.dll|ggml_vulkan: \d|CUDA\d|MTL0|system_info|backend from", m)][:8]
+        eng.unload()
+    except Exception: rec["error"] = traceback.format_exc()[-2500:]  # noqa: BLE001
+    mem.stop = True; time.sleep(.3); rec["peak"] = mem.pk; rec["argv"] = [" ".join(Path(a).name if ("/" in a or "\\" in a) else a for a in v) for v in mem.argv.values() if len(v) > 4][-2:]
+    (out / f"{cell}_{tag}{arm}.log").write_text("\n".join(f"{t-T0:.2f} {m}" for t, m in lines)[-60000:], encoding="utf-8")
+    with open(ART / "results.jsonl", "a", encoding="utf-8") as f: f.write(json.dumps(rec) + "\n")
+    print("REC", json.dumps(rec), flush=True); os._exit(1 if "error" in rec else 0)
+
+
+def cuda_env(e):
+    s = sh([vpy(), "-c", "import site,glob,torch,os\nd=set()\nfor p in site.getsitepackages()+[os.path.dirname(os.path.dirname(torch.__file__))]:\n  for q in ('nvidia/*/lib','nvidia/cu*/lib'):\n"
+            "    for x in glob.glob(os.path.join(p,q)):\n      if glob.glob(x+'/libcudart.so*') or glob.glob(x+'/libcublas*.so*'): d.add(x)\nprint(':'.join(sorted(d)))"]).strip().splitlines()
+    e["LD_LIBRARY_PATH"] = ":".join(filter(None, [s[-1] if s else "", "/usr/local/cuda/lib64", e.get("LD_LIBRARY_PATH", "")]))
+
+
+def host():
+    c = ["systeminfo"] if WIN else ["bash", "-c", "sysctl hw.model hw.memsize hw.ncpu machdep.cpu.brand_string; sw_vers"] if MAC else ["bash", "-c", "lscpu | head -30; free -g | head -2; nproc; df -h . | tail -1; nvidia-smi -L 2>/dev/null"]
+    s = sh(c, "host.txt", check=False); log(s[:1500])
+
+
+def run():
+    host(); setup(); order = os.environ.get("ORDER", "ABBA"); cells = os.environ.get("CELLS", "zimage").split(","); bad = 0
+    assert (HERE / "ref.png").exists(), f"no ref.png in {HERE}"
+    for cell in cells:
+        base = dict(NOSECRET, SHIP=str(HERE), PYTHONUTF8="1", UNSLOTH_IS_PRESENT="1", HF_HOME=str(W / "hf"), HF_HUB_DISABLE_TELEMETRY="1", HF_HUB_DISABLE_PROGRESS_BARS="1", W=str(W), ART=str(ART), UNSLOTH_DISABLE_AUTO_UPDATES="1")
+        if os.environ.get("ENGINE"): base["UNSLOTH_DIFFUSION_ENGINE"] = os.environ["ENGINE"]
+        if ACC == "cuda": cuda_env(base)
+
+        def go(arm, tag):
+            e = dict(base, UNSLOTH_STUDIO_HOME=str(W / f"home_{arm}")); t = time.time()
+            p = subprocess.run([str(vpy()), "-u", str(Path(__file__).resolve()), "one", arm, cell, tag], env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+            m = re.findall(r"^REC (.*)$", p.stdout, re.M); r = json.loads(m[-1]) if m else {"error": p.stdout[-3000:]}
+            log(cell, tag, arm, f"rc={p.returncode} {time.time()-t:.0f}s", json.dumps({k: r.get(k) for k in ("tag_installed", "load_s", "gens", "peak", "argv", "error")})[:1800])
+            return p.returncode
+        # warm runs: install the build, download, fill the page cache and any shader cache; never counted
+        rcs = [go(a, "warm") for a in "AB"]; bad += sum(map(bool, rcs))
+        if all(rcs): log("SKIP", cell, "both warm runs failed"); continue
+        for i, a in enumerate(order[:2] if C[cell].get("once") else order):
+            if time.time() - T0 > BUDGET: log("BUDGET reached: not run", cell, order[i:]); bad += 1; break
+            bad += bool(go(a, f"r{i}"))
+        if os.environ.get("FREE") == "1":
+            nxt = {C[x]["repo"] for x in cells[cells.index(cell) + 1:]}
+            if C[cell]["repo"] not in nxt:
+                d = W / "hf/hub" / ("models--" + C[cell]["repo"].replace("/", "--")); shutil.rmtree(d, ignore_errors=True)
+    report(); log("ALLDONE bad =", bad); return 1 if bad else 0
+
+
+def report():
+    import statistics as st
+    rows = [json.loads(x) for x in open(ART / "results.jsonl", encoding="utf-8")]
+    try: (ART / "psnr.json").write_text(sh([vpy(), Path(__file__).resolve(), "psnr"]).strip().splitlines()[-1])
+    except Exception as e: log("psnr failed", str(e)[-500:])  # noqa: BLE001
+    for cell in dict.fromkeys(r["cell"] for r in rows):
+        R = {a: [r for r in rows if r["cell"] == cell and r["arm"] == a and r["tag"] != "warm" and "error" not in r] for a in "AB"}
+        def f(a, g): v = [x for x in (g(r) for r in R[a]) if x is not None]; return v
+        for name, g in (("load", lambda r: r["load_s"]), ("first", lambda r: r["gens"][0]["wall_s"]), ("later", lambda r: st.mean(x["wall_s"] for x in r["gens"][1:]) if r["gens"][1:] else None),
+                        ("sampling", lambda r: sum(x["sampling_s"] or 0 for x in r["gens"])), ("decode", lambda r: sum(x["decode_s"] or 0 for x in r["gens"])), ("te", lambda r: sum(x["te_s"] or 0 for x in r["gens"])), ("encode", lambda r: sum(x["encode_s"] or 0 for x in r["gens"])),
+                        *((k, (lambda r, k=k: r["peak"].get(k))) for k in ("anon_mb", "rss_mb", "gpu_mb", "gpu0_mb", "gpu1_mb"))):
+            a, b = f("A", g), f("B", g)
+            if a and b and (max(a) or max(b)): print(f"TABLE {cell:12s} {name:9s} A {a} B {b} B/A {st.mean(b)/st.mean(a) if st.mean(a) else 0:.3f}", flush=True)
+    print("PSNR", (ART / "psnr.json").read_text() if (ART / "psnr.json").exists() else None, flush=True)
+
+
+def psnr():
+    import numpy as np
+    from PIL import Image
+    o = {}
+    for q in sorted((ART / "runs").glob("*_r*.png")):
+        cell, t, i = re.fullmatch(r"(.+)_(r\d[AB])_(\d)", q.stem).groups(); k = f"{cell}_{i}"; a = np.asarray(Image.open(q)).astype(float)
+        if k not in o: o[k] = {"ref": t}; o[k + "_"] = a; continue
+        m = ((a - o[k + "_"]) ** 2).mean(); o[k][t] = 99.0 if m == 0 else round(float(10 * np.log10(65025 / m)), 2)
+    print(json.dumps({k: v for k, v in o.items() if not k.endswith("_")}))
+
+
+if __name__ == "__main__":
+    m = sys.argv[1] if len(sys.argv) > 1 else "run"
+    if m == "one": one(*sys.argv[2:5])
+    elif m == "setup": setup()
+    elif m == "psnr": psnr()
+    else: sys.exit(run())

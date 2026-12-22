@@ -1,0 +1,39 @@
+name: sdcpp pin old against new
+on:
+  push:
+    branches: ['sdcpp-pin-dec22']
+    paths: ['run_pin', '.github/workflows/pin.yml']
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs: {m: "${{ steps.s.outputs.m }}"}
+    steps:
+      - uses: actions/checkout@v4
+      - id: s
+        run: echo "m=$(python3 -c 'import json;print(json.dumps([dict(x.split("=",1) for x in l.strip().split("|")) for l in open("run_pin") if l.strip()]))')" >> "$GITHUB_OUTPUT"
+  pin:
+    needs: plan
+    strategy: {fail-fast: false, matrix: {x: "${{ fromJson(needs.plan.outputs.m) }}"}}
+    name: "${{ matrix.x.os }} ${{ matrix.x.CELLS }}"
+    runs-on: ${{ matrix.x.os }}
+    timeout-minutes: 345
+    env: {ACC: "${{ matrix.x.ACC }}", CELLS: "${{ matrix.x.CELLS }}", SET: "${{ matrix.x.SET }}", ENGINE: "${{ matrix.x.ENGINE }}", BUDGET_MIN: '300', PYTHONUTF8: '1', FREE: '1'}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - shell: bash
+        run: |
+          python -m pip install -q uv; export PY="$(python -c 'import sys;print(sys.executable)')"
+          mkdir -p j && cd j && export W="$PWD/work" ART="$PWD/art"; python -u ../h/pinab.py run 2>&1 | tee run.log; exit ${PIPESTATUS[0]}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: "pin-${{ matrix.x.os }}-${{ strategy.job-index }}"
+          path: |
+            j/art
+            j/run.log
+          retention-days: 5
