@@ -1,0 +1,1 @@
+tests/test_diffusion_gguf_dense_cache.py tests/test_diffusion_vae_oom.py tests/test_diffusion_vae_oom_faults.py tests/test_gpu_arbiter.py tests/test_gpu_residency_cache_credit.py tests/test_gpu_residency_coexistence.py tests/test_media_keepwarm.py tests/test_video_vae_seamfree_hv15_price.py tests/test_video_vae_seamfree_tiles.py tests/test_diffusion_mps_gguf_te_release.py
