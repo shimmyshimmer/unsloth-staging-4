@@ -19,6 +19,10 @@ C = {
     "klein3": dict(repo="unsloth/flux-3-image-klein-GGUF", gguf="flux-3-image-klein-Q4_K_M.gguf", steps=16, guidance=1.0, px=512, gens=PLAIN),
     "klein3_edit": dict(repo="unsloth/flux-3-image-klein-GGUF", gguf="flux-3-image-klein-Q4_K_M.gguf", steps=8, guidance=1.0, px=512, ref=True, once=True,
                         gens=[dict(prompt="make it night, with a full moon", seed=42), dict(prompt="turn it into a watercolor painting", seed=43)]),
+    # CPU: the BF16 file as the yardstick for a Q4_K picture that changes, and Q8_0, which must not change
+    "klein3_bf16": dict(repo="unsloth/flux-3-image-klein-GGUF", gguf="flux-3-image-klein-BF16.gguf", steps=16, guidance=1.0, px=512, once=True, gens=PLAIN),
+    "klein3_q8": dict(repo="unsloth/flux-3-image-klein-GGUF", gguf="flux-3-image-klein-Q8_0.gguf", steps=16, guidance=1.0, px=512, once=True, gens=PLAIN[:1]),
+    "zimage_bf16": dict(repo="unsloth/Z-Image-Turbo-GGUF", gguf="z-image-turbo-BF16.gguf", steps=8, guidance=0.0, px=512, once=True, gens=PLAIN),
     "klein3base": dict(repo="unsloth/flux-3-image-klein-base-GGUF", gguf="flux-3-image-klein-base-Q4_K_M.gguf", steps=8, guidance=4.0, px=512, gens=PLAIN),
     "klein3base_edit": dict(repo="unsloth/flux-3-image-klein-base-GGUF", gguf="flux-3-image-klein-base-Q4_K_M.gguf", steps=8, guidance=4.0, px=512, ref=True,
                             gens=[dict(prompt="make it night, with a full moon", seed=42), dict(prompt="turn it into a watercolor painting", seed=43)]),
@@ -170,7 +174,7 @@ def one(arm, cell, tag):
         if c.get("ref"):
             f = HERE / "ref.png"
             k = dict(workflow="edit" if getattr(fam, "reference_edit", False) else "reference", init_image=base64.b64encode(f.read_bytes()).decode())
-        for i, g in enumerate(c["gens"][:1] if tag == "warm" else c["gens"]):
+        for i, g in enumerate(c["gens"][:1] if tag[0] in "wk" else c["gens"]):
             n0 = len(lines); t = time.time()
             r = eng.generate(width=c["px"], height=c["px"], steps=2 if tag == "warm" else c["steps"], guidance=c["guidance"], **k, **kw, **g); w = time.time() - t
             im = r["images"][0]
@@ -183,12 +187,14 @@ def one(arm, cell, tag):
             def tk(p): v = [float(a) / (1000 if u == "ms" else 1) for a, u in re.findall(p, x)]; return round(sum(v), 2) if v else None
             rec["gens"].append(dict(i=i, seed=g["seed"], wall_s=round(w, 2), sampling_s=tk(r"sampling completed, taking ([0-9.]+) ?(m?s)"), te_s=tk(r"get_learned_condition completed, taking ([0-9.]+) ?(m?s)"),
                                     decode_s=tk(r"decode_first_stage completed, taking ([0-9.]+) ?(m?s)"), encode_s=tk(r"encode_first_stage completed, taking ([0-9.]+) ?(m?s)"), sha=hashlib.sha256(im.tobytes()).hexdigest()[:16]))
+        import collections   # weights the build repacked, by kernel: no q4_K here means the tiled Q4_K kernel ran
+        rec["repack"] = dict(collections.Counter(k for _, m in lines for k in re.findall(r"repack tensor \S+ with (\w+)", m)))
         rec["lora_lines"] = [m[:200] for _, m in lines if re.search(r"lora", m, re.I)][-4:]
         rec["devs"] = [m[:200] for _, m in lines if re.search(r"libggml-cpu-|ggml-cpu-\w+\.dll|ggml_vulkan: \d|CUDA\d|MTL0|system_info|backend from", m)][:8]
         eng.unload()
     except Exception: rec["error"] = traceback.format_exc()[-2500:]  # noqa: BLE001
     mem.stop = True; time.sleep(.3); rec["peak"] = mem.pk; rec["argv"] = [" ".join(Path(a).name if ("/" in a or "\\" in a) else a for a in v) for v in mem.argv.values() if len(v) > 4][-2:]
-    (out / f"{cell}_{tag}{arm}.log").write_text("\n".join(f"{t-T0:.2f} {m}" for t, m in lines)[-60000:], encoding="utf-8")
+    (out / f"{cell}_{tag}{arm}.log").write_text("\n".join(f"{t-T0:.2f} {m}" for t, m in lines if "repack tensor" not in m)[-60000:], encoding="utf-8")
     with open(ART / "results.jsonl", "a", encoding="utf-8") as f: f.write(json.dumps(rec) + "\n")
     print("REC", json.dumps(rec), flush=True); os._exit(1 if "error" in rec else 0)
 
@@ -213,8 +219,8 @@ def run():
         if ACC == "cuda": cuda_env(base)
         if ACC == "cpu": base["GGML_VK_VISIBLE_DEVICES"] = ""   # an AMD host with a CPU torch would take the Vulkan build
 
-        def go(arm, tag):
-            e = dict(base, UNSLOTH_STUDIO_HOME=str(W / f"home_{arm}")); t = time.time()
+        def go(arm, tag, extra={}):
+            e = dict(base, UNSLOTH_STUDIO_HOME=str(W / f"home_{arm}"), **extra); t = time.time()
             p = subprocess.run([str(vpy()), "-u", str(Path(__file__).resolve()), "one", arm, cell, tag], env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
             m = re.findall(r"^REC (.*)$", p.stdout, re.M); r = json.loads(m[-1]) if m else {"error": p.stdout[-3000:]}
             log(cell, tag, arm, f"rc={p.returncode} {time.time()-t:.0f}s", json.dumps({k: r.get(k) for k in ("tag_installed", "load_s", "gens", "peak", "argv", "error")})[:1800])
@@ -238,7 +244,7 @@ def report():
     try: (ART / "psnr.json").write_text(sh([vpy(), Path(__file__).resolve(), "psnr"]).strip().splitlines()[-1])
     except Exception as e: log("psnr failed", str(e)[-500:])  # noqa: BLE001
     for cell in dict.fromkeys(r["cell"] for r in rows):
-        R = {a: [r for r in rows if r["cell"] == cell and r["arm"] == a and r["tag"] != "warm" and "error" not in r] for a in "AB"}
+        R = {a: [r for r in rows if r["cell"] == cell and r["arm"] == a and r["tag"][0] == "r" and "error" not in r] for a in "AB"}
         def f(a, g): v = [x for x in (g(r) for r in R[a]) if x is not None]; return v
         for name, g in (("load", lambda r: r["load_s"]), ("first", lambda r: r["gens"][0]["wall_s"]), ("later", lambda r: st.mean(x["wall_s"] for x in r["gens"][1:]) if r["gens"][1:] else None),
                         ("sampling", lambda r: sum(x["sampling_s"] or 0 for x in r["gens"])), ("decode", lambda r: sum(x["decode_s"] or 0 for x in r["gens"])), ("te", lambda r: sum(x["te_s"] or 0 for x in r["gens"])), ("encode", lambda r: sum(x["encode_s"] or 0 for x in r["gens"])),
@@ -252,8 +258,10 @@ def psnr():
     import numpy as np
     from PIL import Image
     o = {}
-    for q in sorted((ART / "runs").glob("*_r*.png")):
-        cell, t, i = re.fullmatch(r"(.+)_(r\d[AB])_(\d)", q.stem).groups(); k = f"{cell}_{i}"; a = np.asarray(Image.open(q)).astype(float)
+    for q in sorted((ART / "runs").glob("*_[rk]*.png"), key=lambda q: (q.stem.rsplit("_", 2)[0], q.stem.rsplit("_", 2)[2], q.stem.rsplit("_", 2)[1].replace("k", "z"))):
+        cell, t, i = re.fullmatch(r"(.+)_([rk]\d[AB])_(\d)", q.stem).groups() if re.fullmatch(r"(.+)_([rk]\d[AB])_(\d)", q.stem) else (None,) * 3
+        if cell is None: continue
+        k = f"{cell}_{i}"; a = np.asarray(Image.open(q)).astype(float)
         if k not in o: o[k] = {"ref": t}; o[k + "_"] = a; continue
         m = ((a - o[k + "_"]) ** 2).mean(); o[k][t] = 99.0 if m == 0 else round(float(10 * np.log10(65025 / m)), 2)
     print(json.dumps({k: v for k, v in o.items() if not k.endswith("_")}))
