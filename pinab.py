@@ -65,6 +65,13 @@ def setup():
         sh(["git", "-C", r, "config", "core.autocrlf", "false"]); sh(["git", "-C", r, "sparse-checkout", "set", "--no-cone", "/studio/backend/", "/studio/*.py", "/scripts/", "!/studio/backend/tests/"])
         sh(["git", "-C", r, "fetch", "-q", "--depth", "1", "--filter=blob:none", "https://github.com/unslothai/unsloth", BASE_SHA]); sh(["git", "-C", r, "checkout", "-q", "FETCH_HEAD"])
         d = HERE / "head.diff"
+        if arm == "B" and os.environ.get("LATE_TAG"):   # the card came before the release: wait for it, then make the same code change here
+            import urllib.request
+            tag = os.environ["LATE_TAG"]; u = f"https://github.com/unslothai/stable-diffusion.cpp/releases/download/{tag}/sd-prebuilt-sha256.json"
+            for i in range(170):
+                try: urllib.request.urlopen(u, timeout=60).read(); break
+                except Exception as e: i % 10 or log("waiting for", tag, str(e)[:60]); time.sleep(60)  # noqa: BLE001
+            log(sh([sys.executable, HERE / "bump.py", r, tag, "--code-only"]).strip()[-300:]); continue
         if arm == "B" and d.exists() and d.stat().st_size: sh(["git", "-C", r, "apply", "--whitespace=nowarn", "--exclude=studio/backend/tests/*", d])
     if not vpy().exists():
         uv = shutil.which("uv")
