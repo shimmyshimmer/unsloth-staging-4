@@ -112,7 +112,7 @@ def run(arm, coexist):
         return E
 
     def gen(detailer=True, seed=7, steps=2):
-        served.clear(); r = asyncio.run(routes._generate_diffusion_image_core(DiffusionGenerateRequest(prompt="portrait of a person", seed=seed, steps=steps, width=256, height=256, guidance=0.0, detailer=DiffusionDetailerSpec() if detailer else None)))
+        served.clear(); r = asyncio.run(routes._generate_diffusion_image_core(DiffusionGenerateRequest(prompt="portrait of a person", seed=seed, steps=steps, width=256, height=256, guidance=0.0, detailer=DiffusionDetailerSpec(guide_size=256, max_size=256) if detailer else None)))
         im = r.images[0]; ident = getattr(im, "id", None); meta = ""
         for f in glob.glob(os.environ["UNSLOTH_STUDIO_HOME"] + f"/**/{ident}*.png", recursive=True): i = Image.open(f); i.load(); meta = " ".join(str(v) for v in i.info.values()); png = i.convert("RGB")
         return dict(detailer=im.detailer, served=list(served), meta=meta, png=png)
@@ -130,12 +130,12 @@ def run(arm, coexist):
         R["resident"] = E.routing_status()["resident"]
         if coexist == "1":   # both engines resident: a mask request while MLX renders
             check("both_resident", len(R["resident"]) == 2, R["resident"]); b = io.BytesIO(); Image.new("RGB", (256, 256), "gray").save(b, "PNG"); url = "data:image/png;base64," + base64.b64encode(b.getvalue()).decode()
-            box = {}; th = threading.Thread(target=lambda: box.update(r=gen(False, 9, 30))); seg_log.clear(); th.start(); t0 = time.time()
+            box = {}; th = threading.Thread(target=lambda: box.update(r=gen(False, 9, 8 if DRY else 40))); seg_log.clear(); th.start(); t0 = time.time()
             while not rendering[0] and time.time() - t0 < 60: time.sleep(.01)
             time.sleep(.3); live = rendering[0]
             try: seg.segment_image(url, "face"); ans = "ran"
             except seg.SegmenterBusyError as e: ans = f"busy: {e}"
-            still = rendering[0]; th.join(300); R["segment_during_render"] = dict(answer=ans, rendering=(live, still), log=list(seg_log), served=box["r"]["served"])
+            still = rendering[0]; th.join(900); R["segment_during_render"] = dict(answer=ans, rendering=(live, still), log=list(seg_log), served=box["r"]["served"])
             ok = live and box["r"]["served"][0][0] == "mlx"
             check("segmenter_busy_during_mlx_render" if HEAD else "base_segmenter_ran_beside_the_render", ok and (ans.startswith("busy") and not seg_log if HEAD else ans == "ran" and seg_log[0]["beside"]), R["segment_during_render"])
             seg.segment_image(url, "face"); check("segmenter_works_when_idle", len(seg_log) == (1 if HEAD else 2))

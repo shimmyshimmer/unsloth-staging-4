@@ -38,7 +38,6 @@ jobs:
         if: always()
         with: {name: "det-${{ runner.os }}", path: res, retention-days: 5}
   mac:
-    needs: linux
     runs-on: macos-15
     timeout-minutes: 90
     env: {BASE: be336d59e93d5a5b41604e3dae814f683ff6d109, UNSLOTH_DIFFUSION_HOST_RAM_CHECK: '0', HF_HUB_DISABLE_TELEMETRY: '1', PYTHONUTF8: '1'}
