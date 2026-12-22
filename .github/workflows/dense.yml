@@ -44,7 +44,7 @@ jobs:
         if: '!cancelled()'
         run: |
           export WORKSPACE=$PWD UNSLOTH_STUDIO_HOME=$PWD/home_c HF_HUB_OFFLINE=1 DRY_CPU=1 UNSLOTH_DIFFUSION_CPU_GGUF_DIFFUSERS_FALLBACK=1; set +e; rc=0
-          c() { echo "=== $1 $2"; v/bin/python -u h/m1_dense.py cell $1 res/w $2 > res/cell_$1_$2.log 2>&1; r=$?; grep -E '^(CHECK|CLIP|CELL|Traceback|[A-Za-z.]*Error)' res/cell_$1_$2.log | cut -c1-900; echo "rc=$r"; [ $r = 0 ] || tail -25 res/cell_$1_$2.log | cut -c1-300; }
+          c() { echo "=== $1 $2"; v/bin/python -u h/m1_dense.py cell $1 res/w $2 > res/cell_$1_$2.log 2>&1; r=$?; grep -E '^(CHECK|CLIP|CELL)' res/cell_$1_$2.log | cut -c1-900; echo "rc=$r"; [ $r = 0 ] || grep -v -E '^(CHECK|CLIP|CELL)' res/cell_$1_$2.log | tail -14 | cut -c1-300; }
           c base off
           for x in off on_keep guard_mid guard_idle second_image second_chat; do c head $x; done
           v/bin/python h/m1_dense.py report res/w 2>&1 | tee res/report.txt; exit ${PIPESTATUS[0]}
@@ -99,7 +99,7 @@ jobs:
         if: '!cancelled()'
         run: |
           export WORKSPACE=$PWD UNSLOTH_STUDIO_HOME=$PWD/home_c HF_HUB_OFFLINE=1; set +e; rc=0
-          c() { echo "=== $1 $2"; v/bin/python -u h/m1_dense.py cell $1 res/w $2 > res/cell_$1_$2.log 2>&1; r=$?; grep -E '^(CHECK|CLIP|CELL|Traceback|[A-Za-z.]*Error)' res/cell_$1_$2.log | cut -c1-900; echo "rc=$r"; [ $r = 0 ] || tail -25 res/cell_$1_$2.log | cut -c1-300; }
+          c() { echo "=== $1 $2"; v/bin/python -u h/m1_dense.py cell $1 res/w $2 > res/cell_$1_$2.log 2>&1; r=$?; grep -E '^(CHECK|CLIP|CELL)' res/cell_$1_$2.log | cut -c1-900; echo "rc=$r"; [ $r = 0 ] || grep -v -E '^(CHECK|CLIP|CELL)' res/cell_$1_$2.log | tail -14 | cut -c1-300; }
           c base off
           for x in $(cat h/run_dense); do c head $x; done
           v/bin/python h/m1_dense.py report res/w 2>&1 | tee res/report.txt; exit ${PIPESTATUS[0]}

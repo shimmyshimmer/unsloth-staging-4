@@ -12,7 +12,7 @@ CELLS = ["off", "on_keep", "guard_mid", "guard_idle", "second_image", "second_ch
 def tiny(name, big=False):
     sys.path.insert(0, str(SRC / ".github/scripts/diffusion_mini"))
     from studio_regress.dmini import families, tiny as t  # noqa: F401
-    if big: t.FAMILIES[name].components["transformer"].overrides.update(num_attention_heads=8, num_layers=12, ffn_dim=4096)
+    if big: t.FAMILIES[name].components["transformer"].overrides.update(num_attention_heads=24, num_layers=3, ffn_dim=3072)
     from studio_regress.dmini import ci_shard
     assert ci_shard.fetch_configs([name]) == 0
     return Path(t.build(name))
@@ -166,7 +166,7 @@ def cell(name):
 
 def body(L, name):
     t = L.t; dc = L.dc; L.load(); r = L.rec
-    L.check("on_mps", (DRY or r["device"].startswith("mps")) and r["gguf_layers"] > 100, (r["device"], r["gguf_layers"]))
+    L.check("on_mps", (DRY or r["device"].startswith("mps")) and r["gguf_layers"] >= 30, (r["device"], r["gguf_layers"]))
     if name in ("off", "default"):
         for s in (1, 1, 2): L.clip(s)
         L.check("nothing_kept", all(not any(c["kept_at_step_mib"]) for c in r["clips"])); L.check("repeatable", r["clips"][0]["sha"] == r["clips"][1]["sha"]); return L.unload()
