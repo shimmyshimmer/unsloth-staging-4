@@ -47,6 +47,8 @@ FP16_CARD_HOSTED_INT8_VARIANT_BASES: dict[str, dict[str, str]] = {
 FP16_CARD_HOSTED_INT8_AUTO_FAMILIES = frozenset({"moss-image"})
 # Measured host RAM peak (VmHWM, MiB, T4 51 GB host); a host below it plus the small-host reserve keeps the per-row build.
 FP16_CARD_HOSTED_INT8_AUTO_HOST_PEAK_MIB: dict[str, int] = {"moss-image": 30000}
+# Measured on a 12.7 GB T4: 2.6 s/step with the small-host placement, 13.5 without.
+SMALL_HOST_FIRST_BASES = frozenset({"qwen/qwen-image-2.1"})
 _TAG = "diffusion.fp16_hosted_int8"
 
 
@@ -315,6 +317,26 @@ def small_host_hosted_int8_reason(
         )
     except Exception:  # noqa: BLE001 - unanswerable keeps the old route
         return None
+
+
+def small_host_route_first(
+    fam: Any,
+    target: Any,
+    *,
+    base: Optional[str],
+    cache_dir: Optional[str] = None,
+    has_lora: bool = False,
+) -> bool:
+    try:
+        from .diffusion_families import canonical_base
+        if canonical_base(str(base or "").strip()).lower() not in SMALL_HOST_FIRST_BASES:
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    reason = small_host_hosted_int8_reason(
+        fam, target, base = base, cache_dir = cache_dir, has_lora = has_lora
+    )
+    return reason is not None
 
 
 def fp16_card_hosted_int8_planned_scheme(
