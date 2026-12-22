@@ -49,4 +49,8 @@ for job in (["klein4b"] if SMOKE else os.environ.get("JOBS", "klein4b h3img4").s
         print("COMPARE", job, json.dumps(s, indent=1), flush=True); (O / f"compare_{job}.json").write_text(json.dumps(s, indent=1))
         h = next(r for r in R if r["tag"] == "head0"); bad += int(not (h["kernels"].get("copy") or h["kernels"].get("im2col"))) + int(not any(k.startswith("rope") for k in h["kernels"]))
     bad += sum(r["rc"] != 0 or not r["metal"] or not r["png"] for r in R)
+if "h3img4" in os.environ.get("JOBS", "") and (O / "h3img4_base0.png").exists():   # PR 143 path: the H3 VAE encodes one picture (img2img); reported, not fatal
+    JOBS["h3i2i"] = JOBS["h3img4"]; ini = ("-i", str(O / "h3img4_base0.png"), "--strength", "0.7")
+    for x in (("base", "base0", None), ("head", "head0", None), ("head", "head_off", KS), ("head", "head_136only", {"GGML_METAL_FUSION_DISABLE": "1"}), ("base", "base_3dconv", {"SD_VAE_FRAME_COLLAPSE": "0"})): run("h3i2i", x[0], x[1], x[2], ini)
+    print("COMPARE h3i2i", json.dumps({f"{a}|{b}": cmp("h3i2i", a, b) for a, b in (("base0", "head0"), ("base0", "head_off"), ("base0", "head_136only"), ("head0", "head_136only"), ("base0", "base_3dconv"))}, indent=1), flush=True)
 print("DONE bad =", bad); sys.exit(1 if bad else 0)

@@ -1,0 +1,705 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d8f0a79..1ea7993 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -411,7 +411,7 @@ set(SD_BACKEND_REGISTRATIONS)
+ if (SD_METAL AND NOT SD_USE_UPSTREAM_GGML)
+     add_subdirectory(src/core/metal)
+     target_link_libraries(${SD_LIB} PRIVATE "-framework Foundation" "-framework Metal")
+-    list(APPEND SD_BACKEND_REGISTRATIONS sd_ggml_register_metal_i8)
++    list(APPEND SD_BACKEND_REGISTRATIONS sd_ggml_register_metal_i8 sd_ggml_register_metal_im2col sd_ggml_register_metal_copy)
+ endif()
+ if (NOT SD_USE_UPSTREAM_GGML AND (SD_CUDA OR SD_HIPBLAS OR SD_MUSA))
+     if(SD_HIPBLAS)
+diff --git a/cmake/backend_extensions.h.in b/cmake/backend_extensions.h.in
+index 602c3b4..c0b7d26 100644
+--- a/cmake/backend_extensions.h.in
++++ b/cmake/backend_extensions.h.in
+@@ -4,6 +4,8 @@
+ #include "core/cuda/registration.h"
+ 
+ void sd_ggml_register_metal_i8(ggml_backend_dev_t device);
++void sd_ggml_register_metal_im2col(ggml_backend_dev_t device);
++void sd_ggml_register_metal_copy(ggml_backend_dev_t device);
+ 
+ void sd_ggml_register_vulkan_rope(ggml_backend_dev_t device);
+ void sd_ggml_register_vulkan_i8(ggml_backend_dev_t device);
+diff --git a/docs/build.md b/docs/build.md
+index 575436a..fcfdea2 100644
+--- a/docs/build.md
++++ b/docs/build.md
+@@ -189,6 +189,11 @@ cmake .. -DSD_METAL=ON
+ cmake --build . --config Release
+ ```
+ 
++The Metal backend uses its own kernels for IM2COL, which the VAE convolutions
++use, and for large F32 and F16 copies (CONT and casts) in place of ggml's
++Metal kernels. They produce the same values. Set `SD_METAL_IM2COL_DISABLE=1`
++or `SD_METAL_COPY_DISABLE=1` to use ggml's kernels for comparison.
++
+ ## Build with Vulkan
+ 
+ Install Vulkan SDK from https://www.lunarg.com/vulkan-sdk/.
+diff --git a/src/core/metal/CMakeLists.txt b/src/core/metal/CMakeLists.txt
+index 9ff35d8..92fc5d1 100644
+--- a/src/core/metal/CMakeLists.txt
++++ b/src/core/metal/CMakeLists.txt
+@@ -1,8 +1,12 @@
+-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS int8.metal int8_mpp.metal)
++set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS int8.metal int8_mpp.metal im2col.metal copy.metal)
+ file(READ "${CMAKE_CURRENT_SOURCE_DIR}/int8.metal" SD_METAL_I8_SOURCE)
+ file(READ "${CMAKE_CURRENT_SOURCE_DIR}/int8_mpp.metal" SD_METAL_I8_MPP_SOURCE)
++file(READ "${CMAKE_CURRENT_SOURCE_DIR}/im2col.metal" SD_METAL_IM2COL_SOURCE)
++file(READ "${CMAKE_CURRENT_SOURCE_DIR}/copy.metal" SD_METAL_COPY_SOURCE)
+ configure_file(int8_source.h.in "${CMAKE_CURRENT_BINARY_DIR}/int8_source.h" @ONLY)
+-target_sources(${SD_LIB} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/int8.mm")
++configure_file(im2col_source.h.in "${CMAKE_CURRENT_BINARY_DIR}/im2col_source.h" @ONLY)
++configure_file(copy_source.h.in "${CMAKE_CURRENT_BINARY_DIR}/copy_source.h" @ONLY)
++target_sources(${SD_LIB} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/int8.mm" "${CMAKE_CURRENT_SOURCE_DIR}/im2col.mm" "${CMAKE_CURRENT_SOURCE_DIR}/copy.mm")
+ target_compile_options(${SD_LIB} PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fno-objc-arc>")
+ target_include_directories(${SD_LIB} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+ set_target_properties(${SD_LIB} PROPERTIES OBJCXX_STANDARD 17 OBJCXX_STANDARD_REQUIRED ON)
+diff --git a/src/core/metal/copy.metal b/src/core/metal/copy.metal
+new file mode 100644
+index 0000000..7659853
+--- /dev/null
++++ b/src/core/metal/copy.metal
+@@ -0,0 +1,105 @@
++#include <metal_stdlib>
++using namespace metal;
++
++// Same layout as SDMetalCopyArgs in copy.mm. The destination is contiguous and holds the source's elements in
++// order; ne is the source shape and nb its strides in bytes. The transpose kernel tiles source dim 0 against
++// dim k and walks dims p and q through the grid; ds* are the destination's element strides of those dims.
++struct SDMetalCopyArgs {
++    int64_t ne[4];
++    int64_t nb[4];
++    int64_t nbk, nbp, nbq;
++    int64_t dsk, dsp, dsq;
++    int32_t nek, nep;
++    int32_t pad[2];
++};
++
++// ggml's kernel_cpy gives each thread one element and recomputes its 4-D position with 64-bit divisions,
++// which keeps large copies far below memory bandwidth.
++template <typename T0, typename T1>
++kernel void sd_copy_linear(
++    constant SDMetalCopyArgs& args [[buffer(0)]],
++    device const char* src [[buffer(1)]],
++    device char* dst [[buffer(2)]],
++    uint tgpig [[threadgroup_position_in_grid]],
++    uint tpitg [[thread_index_in_threadgroup]],
++    uint ntg [[threads_per_threadgroup]]) {
++    device const T0* s = (device const T0*)src;
++    device T1* d       = (device T1*)dst;
++    const int64_t base = int64_t(tgpig) * ntg * 4 + tpitg;
++    for (int j = 0; j < 4; ++j) {
++        const int64_t i = base + j * int64_t(ntg);
++        if (i < args.ne[0]) {
++            d[i] = T1(s[i]);
++        }
++    }
++}
++
++// Rows that are contiguous in the source.
++template <typename T0, typename T1>
++kernel void sd_copy_rows(
++    constant SDMetalCopyArgs& args [[buffer(0)]],
++    device const char* src [[buffer(1)]],
++    device char* dst [[buffer(2)]],
++    uint3 tgpig [[threadgroup_position_in_grid]],
++    uint tpitg [[thread_index_in_threadgroup]],
++    uint3 ntg [[threads_per_threadgroup]]) {
++    const int64_t i0 = int64_t(tgpig.x) * ntg.x + tpitg;
++    if (i0 >= args.ne[0]) {
++        return;
++    }
++    const uint i1      = tgpig.y;
++    const uint i2      = tgpig.z % uint(args.ne[2]);
++    const uint i3      = tgpig.z / uint(args.ne[2]);
++    device const T0* s = (device const T0*)(src + i1 * args.nb[1] + i2 * args.nb[2] + i3 * args.nb[3]);
++    device T1* d       = (device T1*)dst + ((int64_t(i3) * args.ne[2] + i2) * args.ne[1] + i1) * args.ne[0];
++    d[i0]              = T1(s[i0]);
++}
++
++// Permuted copies: 32 x 32 tiles staged through threadgroup memory, read along the source's dim k and written
++// along the destination's dim 0, so both sides stay coalesced. Threadgroups are 32 x 8 threads.
++template <typename T0, typename T1>
++kernel void sd_copy_transpose(
++    constant SDMetalCopyArgs& args [[buffer(0)]],
++    device const char* src [[buffer(1)]],
++    device char* dst [[buffer(2)]],
++    threadgroup T0* tile [[threadgroup(0)]],
++    uint3 tgpig [[threadgroup_position_in_grid]],
++    uint3 tpitg [[thread_position_in_threadgroup]]) {
++    const int64_t x0 = int64_t(tgpig.x) * 32;
++    const int64_t y0 = int64_t(tgpig.y) * 32;
++    const uint ip    = tgpig.z % uint(args.nep);
++    const uint iq    = tgpig.z / uint(args.nep);
++    const uint tx    = tpitg.x;
++    const uint ty    = tpitg.y;
++
++    device const char* s = src + ip * args.nbp + iq * args.nbq;
++    for (uint r = 0; r < 32; r += 8) {
++        const int64_t i0 = x0 + ty + r;
++        const int64_t ik = y0 + tx;
++        if (i0 < args.ne[0] && ik < args.nek) {
++            tile[(ty + r) * 33 + tx] = *(device const T0*)(s + i0 * args.nb[0] + ik * args.nbk);
++        }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    device T1* d = (device T1*)dst + ip * args.dsp + iq * args.dsq;
++    for (uint r = 0; r < 32; r += 8) {
++        const int64_t i0 = x0 + tx;
++        const int64_t ik = y0 + ty + r;
++        if (i0 < args.ne[0] && ik < args.nek) {
++            d[i0 + ik * args.dsk] = T1(tile[tx * 33 + ty + r]);
++        }
++    }
++}
++
++#define SD_COPY_KERNELS(N0, T0, N1, T1)                                                           \
++    template [[host_name("sd_copy_linear_" N0 "_" N1)]] kernel void sd_copy_linear<T0, T1>(       \
++        constant SDMetalCopyArgs&, device const char*, device char*, uint, uint, uint);           \
++    template [[host_name("sd_copy_rows_" N0 "_" N1)]] kernel void sd_copy_rows<T0, T1>(           \
++        constant SDMetalCopyArgs&, device const char*, device char*, uint3, uint, uint3);         \
++    template [[host_name("sd_copy_transpose_" N0 "_" N1)]] kernel void sd_copy_transpose<T0, T1>( \
++        constant SDMetalCopyArgs&, device const char*, device char*, threadgroup T0*, uint3, uint3);
++
++SD_COPY_KERNELS("f32", float, "f32", float)
++SD_COPY_KERNELS("f32", float, "f16", half)
++SD_COPY_KERNELS("f16", half, "f16", half)
++SD_COPY_KERNELS("f16", half, "f32", float)
+diff --git a/src/core/metal/copy.mm b/src/core/metal/copy.mm
+new file mode 100644
+index 0000000..25fc909
+--- /dev/null
++++ b/src/core/metal/copy.mm
+@@ -0,0 +1,240 @@
++#include "copy_source.h"
++#include "core/ggml_extensions.h"
++#include "ggml-ext-metal.h"
++
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++
++#include <algorithm>
++#include <climits>
++#include <cstdlib>
++#include <memory>
++#include <vector>
++
++namespace sd_metal_copy {
++
++    struct SDMetalCopyArgs {
++        int64_t ne[4];
++        int64_t nb[4];
++        int64_t nbk, nbp, nbq;
++        int64_t dsk, dsp, dsq;
++        int32_t nek, nep;
++        int32_t pad[2];
++    };
++    static_assert(sizeof(SDMetalCopyArgs) == 128, "copy argument layout mismatch");
++
++    enum Kind { LINEAR,
++                ROWS,
++                TRANSPOSE,
++                KINDS };
++
++    struct Kernels {
++        // [kind][source is F16][destination is F16]
++        id<MTLComputePipelineState> pipelines[KINDS][2][2] = {};
++        ggml_ext_metal_buffer_fn buffer                    = nullptr;
++        ggml_ext_metal_submit_fn submit                    = nullptr;
++
++        ~Kernels() {
++            for (auto& kind : pipelines)
++                for (auto& source : kind)
++                    for (auto& pipeline : source)
++                        [pipeline release];
++        }
++    };
++
++    struct Execution {
++        ggml_tensor* node;
++        Kernels* kernels;
++    };
++
++    static constexpr int64_t min_elements = 1 << 16;
++
++    static bool float_type(ggml_type type) {
++        return type == GGML_TYPE_F32 || type == GGML_TYPE_F16;
++    }
++
++    // Source dims tiled against dim 0 by the transpose kernel: the one with the smallest stride, then the rest.
++    static void transpose_dims(const ggml_tensor* src, int& k, int& p, int& q) {
++        k = 1;
++        for (int d = 2; d < 4; ++d)
++            if (src->ne[d] > 1 && (src->ne[k] == 1 || src->nb[d] < src->nb[k]))
++                k = d;
++        p = k == 1 ? 2 : 1;
++        q = k == 3 ? 2 : 3;
++    }
++
++    static Kind kind_of(const ggml_tensor* src) {
++        if (ggml_is_contiguous(src))
++            return LINEAR;
++        return src->nb[0] == ggml_type_size(src->type) && src->ne[0] >= 32 ? ROWS : TRANSPOSE;
++    }
++
++    static bool supports(ggml_backend_dev_t, const ggml_tensor* node, void*) {
++        const auto* src = node->src[0];
++        if (!src || !float_type(src->type) || !float_type(node->type) || !ggml_is_contiguous(node) ||
++            ggml_nelements(src) != ggml_nelements(node))
++            return false;
++        for (int d = 0; d < 4; ++d)
++            if (src->nb[d] % ggml_type_size(src->type))
++                return false;
++        switch (kind_of(src)) {
++            case LINEAR:
++                return ggml_nelements(src) <= int64_t(UINT32_MAX) * 1024;
++            case ROWS:
++                return src->ne[0] <= UINT32_MAX && src->ne[1] <= UINT32_MAX && src->ne[2] * src->ne[3] <= UINT32_MAX;
++            case TRANSPOSE: {
++                int k, p, q;
++                transpose_dims(src, k, p, q);
++                return src->ne[k] <= INT_MAX && src->ne[p] <= INT_MAX && src->ne[p] * src->ne[q] <= UINT32_MAX &&
++                       (src->ne[0] + 31) / 32 <= UINT32_MAX;
++            }
++            default:
++                return false;
++        }
++    }
++
++    // Small copies stay on ggml's kernel, since each extension kernel splits the native graph around it, and so
++    // do narrow transposes, where a 32 x 32 tile leaves most of each SIMD group idle.
++    static bool preferred(ggml_backend_dev_t, const ggml_tensor* node, void*) {
++        const auto* src = node->src[0];
++        if (ggml_nelements(node) < min_elements)
++            return false;
++        if (kind_of(src) != TRANSPOSE)
++            return true;
++        int k, p, q;
++        transpose_dims(src, k, p, q);
++        return src->ne[0] >= 16 && src->ne[k] >= 16;
++    }
++
++    static bool bind_tensor(Kernels* kernels, const ggml_tensor* tensor, ggml_ext_metal_buffer& result) {
++        auto buffer = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
++        if (!buffer || !tensor->data)
++            return false;
++        const size_t offset = uintptr_t(tensor->data) - uintptr_t(ggml_backend_buffer_get_base(buffer));
++        return kernels->buffer(buffer, offset, ggml_nbytes(tensor), &result);
++    }
++
++    static ggml_status encode(void* command_buffer, void* user_data) {
++        auto& e          = *static_cast<Execution*>(user_data);
++        const auto* node = e.node;
++        const auto* src  = node->src[0];
++        ggml_ext_metal_buffer bsrc, bdst;
++        if (!bind_tensor(e.kernels, src, bsrc) || !bind_tensor(e.kernels, node, bdst))
++            return GGML_STATUS_FAILED;
++
++        SDMetalCopyArgs args = {};
++        for (int d = 0; d < 4; ++d) {
++            args.ne[d] = src->ne[d];
++            args.nb[d] = int64_t(src->nb[d]);
++        }
++        const Kind kind                      = kind_of(src);
++        id<MTLComputePipelineState> pipeline = e.kernels->pipelines[kind][src->type == GGML_TYPE_F16][node->type == GGML_TYPE_F16];
++        id<MTLCommandBuffer> command         = (id<MTLCommandBuffer>)command_buffer;
++        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
++        [encoder setComputePipelineState:pipeline];
++        [encoder setBuffer:(id<MTLBuffer>)bsrc.buffer offset:bsrc.offset atIndex:1];
++        [encoder setBuffer:(id<MTLBuffer>)bdst.buffer offset:bdst.offset atIndex:2];
++        const NSUInteger max_threads = pipeline.maxTotalThreadsPerThreadgroup;
++        if (kind == LINEAR) {
++            args.ne[0]               = ggml_nelements(src);
++            const NSUInteger threads = std::min<NSUInteger>(256, max_threads);
++            [encoder setBytes:&args length:sizeof(args) atIndex:0];
++            [encoder dispatchThreadgroups:MTLSizeMake((args.ne[0] + threads * 4 - 1) / (threads * 4), 1, 1)
++                    threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
++        } else if (kind == ROWS) {
++            const NSUInteger threads = std::min<NSUInteger>(std::min<NSUInteger>(256, max_threads), (src->ne[0] + 31) / 32 * 32);
++            [encoder setBytes:&args length:sizeof(args) atIndex:0];
++            [encoder dispatchThreadgroups:MTLSizeMake((src->ne[0] + threads - 1) / threads, src->ne[1], src->ne[2] * src->ne[3])
++                    threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
++        } else {
++            int k, p, q;
++            transpose_dims(src, k, p, q);
++            int64_t ds[4] = {1, src->ne[0], src->ne[0] * src->ne[1], src->ne[0] * src->ne[1] * src->ne[2]};
++            args.nbk      = args.nb[k];
++            args.nbp      = args.nb[p];
++            args.nbq      = args.nb[q];
++            args.dsk      = ds[k];
++            args.dsp      = ds[p];
++            args.dsq      = ds[q];
++            args.nek      = int32_t(src->ne[k]);
++            args.nep      = int32_t(src->ne[p]);
++            [encoder setBytes:&args length:sizeof(args) atIndex:0];
++            [encoder setThreadgroupMemoryLength:32 * 33 * ggml_type_size(src->type) atIndex:0];
++            [encoder dispatchThreadgroups:MTLSizeMake((src->ne[0] + 31) / 32, (src->ne[k] + 31) / 32, src->ne[p] * src->ne[q])
++                    threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
++        }
++        [encoder endEncoding];
++        return GGML_STATUS_SUCCESS;
++    }
++
++    static ggml_status execute(const ggml_ext_execution_context* context, ggml_tensor* const* nodes, int, void*, void* user_data) {
++        Execution e = {nodes[0], static_cast<Kernels*>(user_data)};
++        return e.kernels->submit(context->backend, encode, &e);
++    }
++
++}
++
++void sd_ggml_register_metal_copy(ggml_backend_dev_t device) {
++    using namespace sd_metal_copy;
++    auto reg        = ggml_backend_dev_backend_reg(device);
++    auto get_device = reinterpret_cast<ggml_ext_metal_device_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_metal_device_v1"));
++    auto get_buffer = reinterpret_cast<ggml_ext_metal_buffer_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_metal_buffer_v1"));
++    auto submit     = reinterpret_cast<ggml_ext_metal_submit_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_metal_submit_v1"));
++    if (!get_device || !get_buffer || !submit)
++        return;
++    if (std::getenv("SD_METAL_COPY_DISABLE"))
++        return;
++    @autoreleasepool {
++        id<MTLDevice> metal = (id<MTLDevice>)get_device(device);
++        if (!metal)
++            return;
++        auto kernels               = std::make_unique<Kernels>();
++        kernels->buffer            = get_buffer;
++        kernels->submit            = submit;
++        NSError* error             = nil;
++        MTLCompileOptions* options = [MTLCompileOptions new];
++        id<MTLLibrary> library     = [metal newLibraryWithSource:[NSString stringWithUTF8String:sd_metal_copy_source] options:options error:&error];
++        [options release];
++        if (!library) {
++            NSLog(@"sd.cpp Metal copy compilation failed: %@", error);
++            return;
++        }
++        static const char* kinds[KINDS] = {"linear", "rows", "transpose"};
++        static const char* types[2]     = {"f32", "f16"};
++        bool complete                   = true;
++        for (int kind = 0; kind < KINDS; ++kind) {
++            for (int s = 0; s < 2; ++s) {
++                for (int d = 0; d < 2; ++d) {
++                    NSString* name                 = [NSString stringWithFormat:@"sd_copy_%s_%s_%s", kinds[kind], types[s], types[d]];
++                    id<MTLFunction> function       = [library newFunctionWithName:name];
++                    kernels->pipelines[kind][s][d] = function ? [metal newComputePipelineStateWithFunction:function error:&error] : nil;
++                    // The transpose kernel always runs 32 x 8 threads per threadgroup, and the LINEAR bound in
++                    // supports() assumes 256 threads per threadgroup; leave copies to ggml on a GPU that allows fewer.
++                    complete = complete && kernels->pipelines[kind][s][d] &&
++                               kernels->pipelines[kind][s][d].maxTotalThreadsPerThreadgroup >= 256;
++                    [function release];
++                }
++            }
++        }
++        [library release];
++        if (!complete) {
++            NSLog(@"sd.cpp Metal copy pipeline unavailable: %@", error);
++            return;
++        }
++        ggml_ext_kernel_desc desc = {};
++        desc.abi_version          = GGML_EXT_ABI_VERSION;
++        desc.name                 = "sd.cont.metal.v1";
++        desc.op                   = GGML_OP_CONT;
++        desc.priority             = 100;
++        desc.supports             = supports;
++        desc.preferred            = preferred;
++        desc.execute              = execute;
++        desc.user_data            = kernels.get();
++        GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
++        desc.name = "sd.cpy.metal.v1";
++        desc.op   = GGML_OP_CPY;
++        GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
++        static std::vector<std::unique_ptr<Kernels>> registrations;
++        registrations.push_back(std::move(kernels));
++    }
++}
+diff --git a/src/core/metal/copy_source.h.in b/src/core/metal/copy_source.h.in
+new file mode 100644
+index 0000000..8ee13da
+--- /dev/null
++++ b/src/core/metal/copy_source.h.in
+@@ -0,0 +1,6 @@
++#ifndef __SD_CORE_METAL_COPY_SOURCE_H__
++#define __SD_CORE_METAL_COPY_SOURCE_H__
++
++static const char sd_metal_copy_source[] = R"SD_METAL(@SD_METAL_COPY_SOURCE@)SD_METAL";
++
++#endif
+diff --git a/src/core/metal/im2col.metal b/src/core/metal/im2col.metal
+new file mode 100644
+index 0000000..619543c
+--- /dev/null
++++ b/src/core/metal/im2col.metal
+@@ -0,0 +1,68 @@
++#include <metal_stdlib>
++using namespace metal;
++
++// Same layout as SDMetalIm2colArgs in im2col.mm. nb2 and nb3 are the channel and batch strides of the F32
++// input in bytes, and row = OW * IC is the number of threads for one output row.
++struct SDMetalIm2colArgs {
++    uint64_t nb2, nb3;
++    int32_t IW, IH, IC;
++    int32_t OW, OH;
++    int32_t KW, KH;
++    int32_t s0, s1, p0, p1, d0, d1;
++    uint32_t row;
++};
++
++// GGML_OP_IM2COL for 2D convolutions. ggml's kernel_im2col gives each (channel, output pixel) its own
++// threadgroup of KH * KW threads when the batch is 1, which leaves most of each SIMD group idle. Here
++// one thread copies the KH x KW window of one channel for one output pixel, and consecutive threads
++// take consecutive channels, then pixels, so together they write the output in order.
++// The values and the zero padding are the same as kernel_im2col's.
++template <typename T>
++kernel void sd_im2col(
++    constant SDMetalIm2colArgs& args [[buffer(0)]],
++    device const char* src [[buffer(1)]],
++    device T* dst [[buffer(2)]],
++    uint3 tgpig [[threadgroup_position_in_grid]],
++    uint tpitg [[thread_index_in_threadgroup]],
++    uint3 ntg [[threads_per_threadgroup]]) {
++    const uint u = tgpig.x * ntg.x + tpitg;
++    if (u >= args.row) {
++        return;
++    }
++    const int ow = int(u / uint(args.IC));
++    const int ic = int(u - uint(ow) * uint(args.IC));
++    const int oh = int(tgpig.y);
++    const int n  = int(tgpig.z);
++
++    const int KHW             = args.KH * args.KW;
++    device T* out             = dst + (uint64_t(n * args.OH + oh) * args.row + u) * uint64_t(KHW);
++    device const float* plane = (device const float*)(src + uint64_t(n) * args.nb3 + uint64_t(ic) * args.nb2);
++
++    for (int kh = 0; kh < args.KH; ++kh) {
++        const int ih      = oh * args.s1 + kh * args.d1 - args.p1;
++        const bool row_ok = ih >= 0 && ih < args.IH;
++        for (int kw = 0; kw < args.KW; ++kw) {
++            const int iw = ow * args.s0 + kw * args.d0 - args.p0;
++            float value  = 0.0f;
++            if (row_ok && iw >= 0 && iw < args.IW) {
++                value = plane[int64_t(ih) * args.IW + iw];
++            }
++            out[kh * args.KW + kw] = T(value);
++        }
++    }
++}
++
++template [[host_name("sd_im2col_f32")]] kernel void sd_im2col<float>(
++    constant SDMetalIm2colArgs&,
++    device const char*,
++    device float*,
++    uint3,
++    uint,
++    uint3);
++template [[host_name("sd_im2col_f16")]] kernel void sd_im2col<half>(
++    constant SDMetalIm2colArgs&,
++    device const char*,
++    device half*,
++    uint3,
++    uint,
++    uint3);
+diff --git a/src/core/metal/im2col.mm b/src/core/metal/im2col.mm
+new file mode 100644
+index 0000000..bfa7f32
+--- /dev/null
++++ b/src/core/metal/im2col.mm
+@@ -0,0 +1,183 @@
++#include "core/ggml_extensions.h"
++#include "ggml-ext-metal.h"
++#include "im2col_source.h"
++
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++
++#include <algorithm>
++#include <climits>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <vector>
++
++namespace sd_metal_im2col {
++
++    struct SDMetalIm2colArgs {
++        uint64_t nb2, nb3;
++        int32_t IW, IH, IC;
++        int32_t OW, OH;
++        int32_t KW, KH;
++        int32_t s0, s1, p0, p1, d0, d1;
++        uint32_t row;
++    };
++    static_assert(sizeof(SDMetalIm2colArgs) == 72, "im2col argument layout mismatch");
++
++    struct Kernels {
++        id<MTLComputePipelineState> f32 = nil;
++        id<MTLComputePipelineState> f16 = nil;
++        ggml_ext_metal_buffer_fn buffer = nullptr;
++        ggml_ext_metal_submit_fn submit = nullptr;
++
++        ~Kernels() {
++            [f32 release];
++            [f16 release];
++        }
++    };
++
++    struct Execution {
++        ggml_tensor* node;
++        Kernels* kernels;
++    };
++
++    static int32_t param(const ggml_tensor* node, int i) {
++        int32_t value;
++        std::memcpy(&value, node->op_params + i, sizeof(value));
++        return value;
++    }
++
++    static bool supports(ggml_backend_dev_t, const ggml_tensor* node, void*) {
++        const auto* kernel = node->src[0];
++        const auto* input  = node->src[1];
++        if (!kernel || !input || param(node, 6) != 1 || input->type != GGML_TYPE_F32 ||
++            (node->type != GGML_TYPE_F32 && node->type != GGML_TYPE_F16) || !ggml_is_contiguous(node))
++            return false;
++        // kernel_im2col reads rows as contiguous floats; only the channel and batch strides are free.
++        if (input->nb[0] != sizeof(float) || input->nb[1] != input->ne[0] * sizeof(float) ||
++            input->nb[2] % sizeof(float) || input->nb[3] % sizeof(float))
++            return false;
++        const int64_t IC = input->ne[2], OW = node->ne[1], OH = node->ne[2], N = input->ne[3];
++        return node->ne[0] == IC * kernel->ne[0] * kernel->ne[1] && node->ne[3] == N && input->ne[0] <= INT_MAX &&
++               input->ne[1] <= INT_MAX && IC <= INT_MAX && OW <= INT_MAX && OH <= INT_MAX && N <= INT_MAX && OW * IC <= UINT32_MAX - 1024 &&
++               OH * N <= INT_MAX;
++    }
++
++    static constexpr int64_t min_elements = 1 << 16;
++
++    // Only consulted when ggml's own Metal IM2COL supports the node. The fork's ggml patch 0019 gives ggml a coalesced
++    // kernel for KH * KW <= 4, and every extension node splits the native graph, so those and small outputs stay on
++    // ggml (as small copies do in copy.mm). Both write the same values.
++    static bool preferred(ggml_backend_dev_t, const ggml_tensor* node, void*) {
++        const auto* kernel = node->src[0];
++        return kernel->ne[0] * kernel->ne[1] > 4 && ggml_nelements(node) >= min_elements;
++    }
++
++    static bool bind_tensor(Kernels* kernels, const ggml_tensor* tensor, ggml_ext_metal_buffer& result) {
++        auto buffer = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
++        if (!buffer || !tensor->data)
++            return false;
++        const size_t offset = uintptr_t(tensor->data) - uintptr_t(ggml_backend_buffer_get_base(buffer));
++        return kernels->buffer(buffer, offset, ggml_nbytes(tensor), &result);
++    }
++
++    static ggml_status encode(void* command_buffer, void* user_data) {
++        auto& e            = *static_cast<Execution*>(user_data);
++        const auto* node   = e.node;
++        const auto* kernel = node->src[0];
++        const auto* input  = node->src[1];
++        ggml_ext_metal_buffer src, dst;
++        if (!bind_tensor(e.kernels, input, src) || !bind_tensor(e.kernels, node, dst))
++            return GGML_STATUS_FAILED;
++
++        SDMetalIm2colArgs args = {};
++        args.nb2               = input->nb[2];
++        args.nb3               = input->nb[3];
++        args.IW                = int32_t(input->ne[0]);
++        args.IH                = int32_t(input->ne[1]);
++        args.IC                = int32_t(input->ne[2]);
++        args.OW                = int32_t(node->ne[1]);
++        args.OH                = int32_t(node->ne[2]);
++        args.KW                = int32_t(kernel->ne[0]);
++        args.KH                = int32_t(kernel->ne[1]);
++        args.s0                = param(node, 0);
++        args.s1                = param(node, 1);
++        args.p0                = param(node, 2);
++        args.p1                = param(node, 3);
++        args.d0                = param(node, 4);
++        args.d1                = param(node, 5);
++        args.row               = uint32_t(node->ne[1] * input->ne[2]);
++
++        id<MTLComputePipelineState> pipeline = node->type == GGML_TYPE_F16 ? e.kernels->f16 : e.kernels->f32;
++        const NSUInteger threads             = std::min<NSUInteger>(256, pipeline.maxTotalThreadsPerThreadgroup);
++        id<MTLCommandBuffer> command         = (id<MTLCommandBuffer>)command_buffer;
++        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
++        [encoder setComputePipelineState:pipeline];
++        [encoder setBytes:&args length:sizeof(args) atIndex:0];
++        [encoder setBuffer:(id<MTLBuffer>)src.buffer offset:src.offset atIndex:1];
++        [encoder setBuffer:(id<MTLBuffer>)dst.buffer offset:dst.offset atIndex:2];
++        [encoder dispatchThreadgroups:MTLSizeMake((args.row + threads - 1) / threads, node->ne[2], node->ne[3])
++                threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
++        [encoder endEncoding];
++        return GGML_STATUS_SUCCESS;
++    }
++
++    static ggml_status execute(const ggml_ext_execution_context* context, ggml_tensor* const* nodes, int, void*, void* user_data) {
++        Execution e = {nodes[0], static_cast<Kernels*>(user_data)};
++        return e.kernels->submit(context->backend, encode, &e);
++    }
++
++}
++
++void sd_ggml_register_metal_im2col(ggml_backend_dev_t device) {
++    using namespace sd_metal_im2col;
++    auto reg        = ggml_backend_dev_backend_reg(device);
++    auto get_device = reinterpret_cast<ggml_ext_metal_device_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_metal_device_v1"));
++    auto get_buffer = reinterpret_cast<ggml_ext_metal_buffer_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_metal_buffer_v1"));
++    auto submit     = reinterpret_cast<ggml_ext_metal_submit_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_metal_submit_v1"));
++    if (!get_device || !get_buffer || !submit)
++        return;
++    if (std::getenv("SD_METAL_IM2COL_DISABLE"))
++        return;
++    @autoreleasepool {
++        id<MTLDevice> metal = (id<MTLDevice>)get_device(device);
++        if (!metal)
++            return;
++        auto kernels               = std::make_unique<Kernels>();
++        kernels->buffer            = get_buffer;
++        kernels->submit            = submit;
++        NSError* error             = nil;
++        MTLCompileOptions* options = [MTLCompileOptions new];
++        id<MTLLibrary> library     = [metal newLibraryWithSource:[NSString stringWithUTF8String:sd_metal_im2col_source] options:options error:&error];
++        [options release];
++        if (!library) {
++            NSLog(@"sd.cpp Metal im2col compilation failed: %@", error);
++            return;
++        }
++        auto pipeline = [&](NSString* name) {
++            id<MTLFunction> function           = [library newFunctionWithName:name];
++            id<MTLComputePipelineState> result = function ? [metal newComputePipelineStateWithFunction:function error:&error] : nil;
++            [function release];
++            return result;
++        };
++        kernels->f32 = pipeline(@"sd_im2col_f32");
++        kernels->f16 = pipeline(@"sd_im2col_f16");
++        [library release];
++        if (!kernels->f32 || !kernels->f16) {
++            NSLog(@"sd.cpp Metal im2col pipeline unavailable: %@", error);
++            return;
++        }
++        ggml_ext_kernel_desc desc = {};
++        desc.abi_version          = GGML_EXT_ABI_VERSION;
++        desc.name                 = "sd.im2col.metal.v1";
++        desc.op                   = GGML_OP_IM2COL;
++        desc.priority             = 100;
++        desc.supports             = supports;
++        desc.preferred            = preferred;
++        desc.execute              = execute;
++        desc.user_data            = kernels.get();
++        GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
++        static std::vector<std::unique_ptr<Kernels>> registrations;
++        registrations.push_back(std::move(kernels));
++    }
++}
+diff --git a/src/core/metal/im2col_source.h.in b/src/core/metal/im2col_source.h.in
+new file mode 100644
+index 0000000..1c4556f
+--- /dev/null
++++ b/src/core/metal/im2col_source.h.in
+@@ -0,0 +1,6 @@
++#ifndef __SD_CORE_METAL_IM2COL_SOURCE_H__
++#define __SD_CORE_METAL_IM2COL_SOURCE_H__
++
++static const char sd_metal_im2col_source[] = R"SD_METAL(@SD_METAL_IM2COL_SOURCE@)SD_METAL";
++
++#endif
