@@ -5,13 +5,16 @@ from pathlib import Path
 
 GIB = 2**30; MODE, SRC = sys.argv[1], Path(sys.argv[2]).resolve(); OUT = Path(sys.argv[3] if len(sys.argv) > 3 else sys.argv[2]).resolve()
 FAMN = "wan2.2-ti2v-5b"; GEN = dict(width=256, height=256, num_frames=5, steps=6, guidance=1.0)
-CELLS = ["off", "default", "on", "on_keep", "guard_mid", "guard_idle", "guard_host", "second_image", "second_chat", "oom"]
+DRY = os.environ.get("DRY_CPU") == "1"   # logic only on a Linux CPU: the video load is told the device is mps
+CELLS = ["off", "on_keep", "guard_mid", "guard_idle", "second_image", "second_chat"] if DRY else ["off", "default", "on", "on_keep", "guard_mid", "guard_idle", "guard_host", "second_image", "second_chat", "oom"]
 
 
 def tiny(name, big=False):
     sys.path.insert(0, str(SRC / ".github/scripts/diffusion_mini"))
     from studio_regress.dmini import families, tiny as t  # noqa: F401
     if big: t.FAMILIES[name].components["transformer"].overrides.update(num_attention_heads=8, num_layers=12, ffn_dim=4096)
+    from studio_regress.dmini import ci_shard
+    assert ci_shard.fetch_configs([name]) == 0
     return Path(t.build(name))
 
 
@@ -62,8 +65,8 @@ class Lab:
         self.name = name; self.rec = dict(cell=name, checks={}, releases=[], clips=[]); self.ballast = []; self.host = []; self.on_step = None; self.frames = None
         os.chdir(SRC / "studio/backend"); sys.path.insert(0, os.getcwd())
         import torch, core.inference.video as V
-        self.t, self.V = torch, V; assert Path(V.__file__).is_relative_to(SRC), V.__file__; assert torch.backends.mps.is_available(), "no MPS"
-        self.rec.update(torch=torch.__version__, recommended_gib=round(torch.mps.recommended_max_memory() / GIB, 2))
+        self.t, self.V = torch, V; assert Path(V.__file__).is_relative_to(SRC), V.__file__; assert DRY or torch.backends.mps.is_available(), "no MPS"
+        self.rec.update(torch=torch.__version__, recommended_gib=0 if DRY else round(torch.mps.recommended_max_memory() / GIB, 2))
         orig = V.VideoBackend._encode_mp4
 
         def grab(frames, *a, **k): self.frames = frames; return orig(frames, *a, **k)
@@ -84,9 +87,12 @@ class Lab:
                 if n: self.rec["releases"].append(dict(reason=reason, kept_mib=round(n / 2**20, 1), driver_drop_mib=round(b["driver"] - a["driver"], 1), current_drop_mib=round(b["current"] - a["current"], 1), before=b, after=a, **k))
                 return n
             dc.release_kept = rel
+        if DRY and self.dc:
+            inst = V._install_video_gguf_dense_cache; V._install_video_gguf_dense_cache = lambda views, device, **k: inst(views, "mps", **k)
         self.eng = V.get_video_backend()
 
     def mem(self):
+        if DRY: return dict(current=0, driver=0, footprint=0)
         self.t.mps.synchronize(); m = self.t.mps
         return dict(current=round(m.current_allocated_memory() / 2**20, 1), driver=round(m.driver_allocated_memory() / 2**20, 1), footprint=round(footprint() / 2**20, 1))
 
@@ -127,6 +133,7 @@ class Lab:
                  counts={k: v - c0.get(k, 0) for k, v in self.dc.COUNTS.items()} if self.dc else {}, mem=self.mem()); self.rec["clips"].append(r); print("CLIP", self.name, json.dumps(r), flush=True); return r
 
     def press(self, left_gib):
+        if DRY: self.real_free = self.dc.free_bytes; self.dc.free_bytes = lambda *a, **k: int(left_gib * GIB); return 0
         n = 0
         while self.dc.free_bytes("mps", shared=False) > left_gib * GIB and n < 40: self.ballast.append(self.t.zeros(128 * 2**20, dtype=self.t.uint8, device="mps")); self.t.mps.synchronize(); n += 1
         return n
@@ -136,11 +143,14 @@ class Lab:
         while psutil.virtual_memory().available > left_gib * GIB and len(self.host) < 48: self.host.append(np.random.default_rng(len(self.host)).integers(0, 2**63, 16 * 2**20, dtype=np.int64))
         return len(self.host)
 
-    def free(self): self.ballast.clear(); self.host.clear(); gc.collect(); self.t.mps.empty_cache()
+    def free(self):
+        self.ballast.clear(); self.host.clear(); gc.collect()
+        if DRY: self.dc.free_bytes = self.real_free
+        else: self.t.mps.empty_cache()
 
     def unload(self):
         dit = self.dit; self.rec["mem_before_unload"] = self.mem(); self.rec["kept_before_unload"] = self.kept(); self.eng.unload(); gc.collect(); self.rec["mem_after_unload_ref_held"] = self.mem()
-        self.check("unload_nothing_kept", self.kept(dit) == 0); del dit; self.pipe = self.dit = None; gc.collect(); self.t.mps.empty_cache(); self.rec["mem_after_unload"] = self.mem()
+        self.check("unload_nothing_kept", self.kept(dit) == 0); del dit; self.pipe = self.dit = None; gc.collect(); DRY or self.t.mps.empty_cache(); self.rec["mem_after_unload"] = self.mem()
 
 
 def cell(name):
@@ -156,7 +166,7 @@ def cell(name):
 
 def body(L, name):
     t = L.t; dc = L.dc; L.load(); r = L.rec
-    L.check("on_mps", r["device"].startswith("mps") and r["gguf_layers"] > 100, (r["device"], r["gguf_layers"]))
+    L.check("on_mps", (DRY or r["device"].startswith("mps")) and r["gguf_layers"] > 100, (r["device"], r["gguf_layers"]))
     if name in ("off", "default"):
         for s in (1, 1, 2): L.clip(s)
         L.check("nothing_kept", all(not any(c["kept_at_step_mib"]) for c in r["clips"])); L.check("repeatable", r["clips"][0]["sha"] == r["clips"][1]["sha"]); return L.unload()
