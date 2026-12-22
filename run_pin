@@ -1,2 +1,5 @@
+os=ubuntu-24.04-arm|ACC=cpu|CELLS=klein4b,brackets|SET=klein4b.ngens=2;klein4b.steps=2;brackets.steps=2
+os=windows-11-arm|ACC=cpu|CELLS=klein4b|SET=klein4b.ngens=2;klein4b.steps=2
+os=macos-15|ACC=mps|ENGINE=sd_cpp|CELLS=klein4b|SET=klein4b.ngens=2
+os=windows-2022|ACC=cpu|CELLS=zimage|SET=zimage.ngens=2;zimage.steps=2
 os=ubuntu-24.04|ACC=cpu|CELLS=klein3,brackets|SET=klein3.ngens=2;klein3.steps=3;brackets.steps=2
-os=ubuntu-24.04|ACC=cpu|CELLS=klein3|SET=klein3.ngens=2;klein3.steps=3

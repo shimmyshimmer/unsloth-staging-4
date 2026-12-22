@@ -6,7 +6,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent; HERE = HERE if (HERE / "ref.png").exists() else Path(os.environ.get("SHIP") or os.getcwd()).resolve(); W = Path(os.environ.get("W") or "pinab_work").resolve(); ART = Path(os.environ.get("ART") or "artifacts").resolve()
 ACC = os.environ.get("ACC", "cpu"); WIN, MAC = os.name == "nt", sys.platform == "darwin"; T0 = time.time()
-BASE_SHA = os.environ.get("BASE_SHA", "9ced23eb3b"); BUDGET = float(os.environ.get("BUDGET_MIN", "300")) * 60
+BASE_SHA = os.environ.get("BASE_SHA", "9ced23eb3b6f1baf7a4caaea49296e99bb330eb8"); BUDGET = float(os.environ.get("BUDGET_MIN", "300")) * 60
 FOX = "a red fox sitting in fresh snow at dawn, detailed fur, soft golden light, 35mm photo"
 NOOK = "a cozy reading nook with a green armchair, a tall bookshelf and a window with rain, warm lamp light"
 MARKET = "a busy night market street in the rain, neon signs, reflections on wet pavement, people with umbrellas"
@@ -20,7 +20,7 @@ C = {
     "klein3_edit": dict(repo="unsloth/flux-3-image-klein-GGUF", gguf="flux-3-image-klein-Q4_K_M.gguf", steps=8, guidance=1.0, px=512, ref=True, once=True,
                         gens=[dict(prompt="make it night, with a full moon", seed=42), dict(prompt="turn it into a watercolor painting", seed=43)]),
     "klein3base": dict(repo="unsloth/flux-3-image-klein-base-GGUF", gguf="flux-3-image-klein-base-Q4_K_M.gguf", steps=8, guidance=4.0, px=512, gens=PLAIN),
-    "klein3base_edit": dict(repo="unsloth/flux-3-image-klein-base-GGUF", gguf="flux-3-image-klein-base-Q4_K_M.gguf", steps=8, guidance=4.0, px=512, ref=True, once=True,
+    "klein3base_edit": dict(repo="unsloth/flux-3-image-klein-base-GGUF", gguf="flux-3-image-klein-base-Q4_K_M.gguf", steps=8, guidance=4.0, px=512, ref=True,
                             gens=[dict(prompt="make it night, with a full moon", seed=42), dict(prompt="turn it into a watercolor painting", seed=43)]),
     "klein4b": dict(repo="unsloth/FLUX.2-klein-4B-GGUF", gguf="flux-2-klein-4b-Q4_K_M.gguf", steps=4, guidance=1.0, px=512, gens=PLAIN),
     "h3img": dict(repo="unsloth/MiniMax-H3-Image-GGUF", gguf="minimax_h3_image_pruned-Q4_K_M.gguf", steps=6, guidance=1.0, px=512, gens=PLAIN[:2]),
