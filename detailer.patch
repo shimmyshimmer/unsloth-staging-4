@@ -1,0 +1,248 @@
+diff --git a/studio/backend/core/inference/diffusion_detailer.py b/studio/backend/core/inference/diffusion_detailer.py
+index 77ea02a169..c234b56782 100644
+--- a/studio/backend/core/inference/diffusion_detailer.py
++++ b/studio/backend/core/inference/diffusion_detailer.py
+@@ -614,7 +614,12 @@ BUILD_KEYS = (
+ 
+ def same_build(render: dict, inpaint: dict) -> bool:
+     """Keys missing from either result are not compared."""
++    # One load of the Mac's routed engine renders on MLX and inpaints on diffusers; each names its own Auto precision.
++    routed = render.get("routed_load")
++    one_load = routed is not None and routed == inpaint.get("routed_load")
+     for key in BUILD_KEYS:
++        if one_load and key in ("transformer_quant", "text_encoder_quant"):
++            continue
+         if key in render and key in inpaint:
+             a, b = render[key], inpaint[key]
+             if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+diff --git a/studio/backend/core/inference/mlx_diffusion_routing.py b/studio/backend/core/inference/mlx_diffusion_routing.py
+index 5bb0c21d05..1de337d32f 100644
+--- a/studio/backend/core/inference/mlx_diffusion_routing.py
++++ b/studio/backend/core/inference/mlx_diffusion_routing.py
+@@ -445,6 +445,12 @@ class RoutedMlxEngine:
+     def _load_token(self) -> int:
+         return self._logical_load
+ 
++    @property
++    def _generate_lock(self) -> Any:
++        # What Find, the Detailer and the prompt enhancer hold to keep renders off the GPU. An engine's own lock is
++        # free while the other engine renders or loads.
++        return self._route_lock
++
+     @property
+     def is_loaded(self) -> bool:
+         return self._state is not None
+@@ -678,6 +684,7 @@ class RoutedMlxEngine:
+         with generation_lock(self._route_lock):
+             with self._lock:
+                 epoch = self._epoch
++                load = self._logical_load
+             mlx, diffusers = self._mlx(), self._diffusers()
+             mlx_params = frozenset(_parameters(mlx.generate))
+             family = self._family()
+@@ -750,6 +757,7 @@ class RoutedMlxEngine:
+                     self._serving = None
+             out = dict(result)
+             out["engine"] = route.engine
++            out["routed_load"] = load
+             with self._lock:
+                 self._last = {"served_by": route.engine, "reason": route.reason}
+             return out
+diff --git a/studio/backend/tests/test_diffusion_detailer.py b/studio/backend/tests/test_diffusion_detailer.py
+index 71366d5e00..77d0187df6 100644
+--- a/studio/backend/tests/test_diffusion_detailer.py
++++ b/studio/backend/tests/test_diffusion_detailer.py
+@@ -370,6 +370,17 @@ def test_same_build_compares_every_build_field():
+         )
+ 
+ 
++def test_same_build_skips_engine_precision_tags_only_within_one_routed_load():
++    mlx = {"repo_id": "r", "gguf_filename": "a", "text_encoder_quant": "mlx_int8", "routed_load": 3}
++    crop = {**mlx, "text_encoder_quant": None}
++    assert det.same_build(mlx, crop)
++    assert not det.same_build(mlx, {**crop, "routed_load": 4})
++    assert not det.same_build(mlx, {**crop, "gguf_filename": "b"})
++    # The same file reloaded on the plain diffusers engine at a picked precision.
++    direct = {k: v for k, v in crop.items() if k != "routed_load"}
++    assert not det.same_build(mlx, {**direct, "transformer_quant": "int8"})
++
++
+ def test_detection_holds_the_engine_generation_slot(monkeypatch):
+     import threading
+ 
+diff --git a/studio/backend/tests/test_mlx_diffusion_routing.py b/studio/backend/tests/test_mlx_diffusion_routing.py
+index 206e103b66..491f2635b1 100644
+--- a/studio/backend/tests/test_mlx_diffusion_routing.py
++++ b/studio/backend/tests/test_mlx_diffusion_routing.py
+@@ -33,11 +33,14 @@ class _Engine:
+         self.base = base
+         self._state: Any = None
+         self._load_error: Optional[str] = None
+-        self._loading = False
++        self._loading: Any = None
+         self.load_kwargs: Optional[dict] = None
+         self.fail_next_load: Optional[str] = None
+         self.hang_load = False
+         self.cancelled = threading.Event()
++        self._generate_lock = threading.Lock()
++        self.rendering = threading.Event()
++        self.hold_render: Optional[threading.Event] = None
+         # Each engine's own load epoch, as the real engines keep one (bumped by begin_load / unload).
+         self._load_token = 0
+ 
+@@ -80,7 +83,7 @@ class _Engine:
+         self.log.append((self.name, "unload"))
+         self._load_token += 1
+         self._state = None
+-        self._loading = False
++        self._loading = None
+         return self.status()
+ 
+     def status(self) -> dict:
+@@ -112,8 +115,22 @@ class _Engine:
+             self._state.repo_id, self.base, "z-image"
+         ):
+             raise DiffusionModelReplacedError(expected_load, expected_load)
+-        self.log.append((self.name, "generate"))
+-        return {"images": [f"{self.name}-image"], "seed": kwargs.get("seed"), "kwargs": kwargs}
++        with self._generate_lock:
++            self.rendering.set()
++            if self.hold_render is not None:
++                assert self.hold_render.wait(5)
++            self.log.append((self.name, "generate"))
++        return {
++            "images": [f"{self.name}-image"],
++            "seed": kwargs.get("seed"),
++            "kwargs": kwargs,
++            # The tags the real engines write for one Auto load.
++            "repo_id": self._state.repo_id,
++            "model_kind": "gguf",
++            "gguf_filename": self.load_kwargs.get("gguf_filename"),
++            "transformer_quant": None,
++            "text_encoder_quant": "mlx_int8" if self.name == "mlx" else None,
++        }
+ 
+ 
+ class _Mlx(_Engine):
+@@ -759,7 +776,7 @@ def test_a_cancel_is_honoured_even_when_the_fallback_turns_ready(rig):
+     while rig.engine._fallback_cancel is None and time.time() < deadline:
+         time.sleep(0.005)
+     rig.engine._fallback_cancel.set()
+-    rig.diffusers._loading = False
++    rig.diffusers._loading = None
+     rig.diffusers._state = SimpleNamespace(
+         family = _FAM,
+         repo_id = "unsloth/Z-Image-Turbo-GGUF",
+@@ -1502,3 +1519,112 @@ def test_stopped_ticket_cannot_wait_for_or_start_an_mlx_fallback(rig, monkeypatc
+     assert not rig.engine._route_lock.locked()
+     assert not rig.log
+     assert _txt2img(rig.engine)["engine"] == "mlx"
++
++
++def _detail(
++    rig,
++    monkeypatch,
++    between = lambda: None,
++) -> dict:
++    """A txt2img render, one detected face, ``between``, then the Detailer's crop inpaint."""
++    import numpy as np
++    from PIL import Image
++
++    from core.inference import diffusion_detailer as det
++
++    def _detect(
++        images,
++        settings,
++        stop = None,
++    ):
++        between()
++        plane = np.zeros((256, 256), dtype = bool)
++        plane[80:176, 88:168] = True
++        face = det.Detection("face", 0.9, (80.0, 72.0, 176.0, 184.0), mask = plane)
++        return [[face] for _ in images], {"model": "sam3.1", "device": "mps"}
++
++    monkeypatch.setattr(det, "detect", _detect)
++    taken = {"steps", "guidance", "batch_size"}
++
++    def _generate(**kwargs):
++        out = rig.engine.generate(**{k: v for k, v in kwargs.items() if k not in taken})
++        return {**out, "images": [Image.new("RGB", (kwargs["width"], kwargs["height"]), "green")]}
++
++    result = _generate(prompt = "a face", width = 256, height = 256, seed = 1)
++    det.detail_result(
++        _generate,
++        result,
++        det.DetailerSettings(),
++        prompt_for = lambda _i: "a face",
++        negative_prompt = None,
++        steps = 4,
++        guidance = 0.0,
++        generate_kwargs = {},
++    )
++    return result["detailer"][0]
++
++
++@pytest.mark.parametrize("coexist", [True, False])
++def test_the_detailer_keeps_a_crop_the_other_engine_inpainted(rig, monkeypatch, coexist):
++    rig.fit["coexist"] = coexist
++    record = _detail(rig, monkeypatch)
++    assert [e for e in rig.log if e[1] == "generate"] == [
++        ("mlx", "generate"),
++        ("diffusers", "generate"),
++    ]
++    assert "error" not in record and len(record["detections"]) == 1
++
++
++@pytest.mark.parametrize(
++    "swap",
++    [
++        {"gguf_filename": "z-image-turbo-Q8_0.gguf"},
++        {"gguf_filename": "z-image-turbo-Q4_0.gguf", "loras": [("style", 1.0)]},
++    ],
++)
++def test_the_detailer_still_refuses_a_model_swapped_in_the_middle(rig, monkeypatch, swap):
++    record = _detail(
++        rig, monkeypatch, lambda: rig.engine.begin_load("unsloth/Z-Image-Turbo-GGUF", **swap)
++    )
++    assert ("diffusers", "generate") in rig.log
++    assert record["error"] == "the model changed"
++
++
++def test_the_segmenter_is_busy_while_either_engine_renders_or_loads(rig, monkeypatch):
++    from core.inference import diffusion_engine_router as router
++    from core.inference import diffusion_segment as seg
++
++    monkeypatch.setattr(router, "get_active_diffusion_engine", lambda: rig.engine)
++    rig.fit["coexist"] = True
++
++    def _while(run, started) -> tuple:
++        worker = threading.Thread(target = run)
++        worker.start()
++        deadline = time.monotonic() + 5
++        while not started() and time.monotonic() < deadline:
++            time.sleep(0.005)
++        got = seg._take_render_slot()
++        if got[0] is not None:
++            got[0].release()
++        return got, worker
++
++    # The first inpaint loads diffusers while MLX, still the resident engine, is idle.
++    rig.diffusers.hang_load = True
++    got, worker = _while(lambda: _img2img(rig.engine), lambda: ("diffusers", "load") in rig.log)
++    rig.diffusers.hang_load = False
++    rig.diffusers.begin_load(**rig.engine._diffusers_load_kwargs())
++    rig.diffusers._loading = None
++    worker.join(5)
++    assert got == (None, "generating")
++
++    # Both resident: a plain render runs on MLX while diffusers, now the primary engine, is idle.
++    rig.mlx.rendering.clear()
++    rig.mlx.hold_render = threading.Event()
++    got, worker = _while(lambda: _txt2img(rig.engine), rig.mlx.rendering.is_set)
++    rig.mlx.hold_render.set()
++    worker.join(5)
++    assert got == (None, "generating")
++
++    slot, why = seg._take_render_slot()
++    assert slot is not None and why == ""
++    slot.release()

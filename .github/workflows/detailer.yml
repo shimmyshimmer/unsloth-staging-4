@@ -1,0 +1,77 @@
+name: detailer on mlx
+on:
+  push:
+    branches: ['mac-arm-ci-dec21']
+    paths: ['run_detailer', '.github/workflows/detailer.yml']
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env: {BASE: be336d59e93d5a5b41604e3dae814f683ff6d109, UNSLOTH_DIFFUSION_HOST_RAM_CHECK: '0', HF_HUB_DISABLE_TELEMETRY: '1', PYTHONUTF8: '1', DRY_CPU: '1', UNSLOTH_DIFFUSION_CPU_GGUF_DIFFUSERS_FALLBACK: '1'}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: |
+          set -eux
+          mkdir -p base res && cd base && git init -q && git fetch -q --depth 1 https://github.com/unslothai/unsloth $BASE && git checkout -q FETCH_HEAD && cd ..
+          cp -R base head && git -C head apply ../h/detailer.patch && git -C head status -s
+          python -m pip install -q uv && uv venv -q v --python "$(command -v python)" && export VIRTUAL_ENV=$PWD/v
+          uv pip install -q torch==2.14.1 torchvision --index-url https://download.pytorch.org/whl/cpu
+          r=head/studio/backend/requirements
+          uv pip install -q -r $r/no-torch-runtime.txt; uv pip install -q --no-deps -r $r/extras-no-deps.txt; uv pip install -q -r $r/studio.txt; uv pip install -q -r $r/diffusers-pin.txt
+          spec="$(v/bin/python -c 'import sys; sys.path.insert(0, "head/studio"); from install_python_stack import _select_torchao_spec as s; import torch; print(s(torch.__version__))' || echo torchao)"
+          uv pip install -q --no-deps "$spec"; uv pip install -q psutil imageio imageio-ffmpeg av tiktoken sentencepiece pytest pytest-asyncio gguf
+          uv pip install -q "mlx[cpu]>=0.32.0,<0.34.0" "pillow>=12.3.0,<13" "piexif>=1.1.3,<2" "platformdirs>=4,<5" "toml>=0.10.2,<1"; uv pip install -q --no-deps mflux==0.24.0
+          v/bin/python -c 'import torch, mlx.core as mx, importlib.metadata as m; print(torch.__version__, torch.backends.mps.is_available(), mx.default_device(), m.version("mlx"), m.version("mflux"), mx.sum(mx.random.normal((512,512))@mx.random.normal((512,512))).item())' | tee res/host.txt
+      - name: Model
+        run: UNSLOTH_STUDIO_HOME=$PWD/home_b WORKSPACE=$PWD v/bin/python -u h/detailer_mac.py build head $PWD/w
+      - name: Arms
+        run: |
+          export WORKSPACE=$PWD HF_HUB_OFFLINE=1; rc=0; set +e
+          for x in "base 1" "head 1" "head 0" "base 0"; do set -- $x; v/bin/python -u h/detailer_mac.py run $1 $PWD/w $1 $2 > res/$1_$2.log 2>&1; r=$?; [ $r = 0 ] || rc=1; echo "=== $x rc=$r"; grep -E '^(CHECK|CELL)' res/$1_$2.log | cut -c1-900; [ $r = 0 ] || grep -v -E '^(CHECK|CELL)' res/$1_$2.log | tail -30 | cut -c1-260; done
+          cp w/det_*.json res/; exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "det-${{ runner.os }}", path: res, retention-days: 5}
+  mac:
+    needs: linux
+    runs-on: macos-15
+    timeout-minutes: 90
+    env: {BASE: be336d59e93d5a5b41604e3dae814f683ff6d109, UNSLOTH_DIFFUSION_HOST_RAM_CHECK: '0', HF_HUB_DISABLE_TELEMETRY: '1', PYTHONUTF8: '1'}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: |
+          set -eux
+          mkdir -p base res && cd base && git init -q && git fetch -q --depth 1 https://github.com/unslothai/unsloth $BASE && git checkout -q FETCH_HEAD && cd ..
+          cp -R base head && git -C head apply ../h/detailer.patch && git -C head status -s
+          python -m pip install -q uv && uv venv -q v --python "$(command -v python)" && export VIRTUAL_ENV=$PWD/v
+          uv pip install -q torch==2.14.1 torchvision
+          r=head/studio/backend/requirements
+          uv pip install -q -r $r/no-torch-runtime.txt; uv pip install -q --no-deps -r $r/extras-no-deps.txt; uv pip install -q -r $r/studio.txt; uv pip install -q -r $r/diffusers-pin.txt
+          spec="$(v/bin/python -c 'import sys; sys.path.insert(0, "head/studio"); from install_python_stack import _select_torchao_spec as s; import torch; print(s(torch.__version__))' || echo torchao)"
+          uv pip install -q --no-deps "$spec"; uv pip install -q psutil imageio imageio-ffmpeg av tiktoken sentencepiece pytest pytest-asyncio gguf
+          uv pip install -q "mlx>=0.32.0,<0.34.0" "pillow>=12.3.0,<13" "piexif>=1.1.3,<2" "platformdirs>=4,<5" "toml>=0.10.2,<1"; uv pip install -q --no-deps mflux==0.24.0
+          v/bin/python -c 'import torch, mlx.core as mx, importlib.metadata as m; print(torch.__version__, torch.backends.mps.is_available(), mx.default_device(), m.version("mlx"), m.version("mflux"), mx.sum(mx.random.normal((512,512))@mx.random.normal((512,512))).item())' | tee res/host.txt
+      - name: Tests (this patch's test files on the base code, then on the patch)
+        run: |
+          export UNSLOTH_STUDIO_HOME=$PWD/home_t UNSLOTH_IS_PRESENT=1; P=$PWD/v/bin/python; T="tests/test_mlx_diffusion_routing.py tests/test_diffusion_detailer.py"
+          cp -R base based; for t in $T; do cp head/studio/backend/$t based/studio/backend/$t; done
+          (cd based/studio/backend && $P -m pytest -q $T) 2>&1 | grep -E '^FAILED|passed|failed' | cut -c1-220 | tee res/tests_base.txt
+          (cd head/studio/backend && $P -m pytest -q $T tests/test_diffusion_segment.py tests/test_mlx_diffusion_backend.py tests/test_generation_lock.py) > res/tests_head.txt 2>&1; r=$?; tail -5 res/tests_head.txt; exit $r
+      - name: Model
+        run: UNSLOTH_STUDIO_HOME=$PWD/home_b WORKSPACE=$PWD v/bin/python -u h/detailer_mac.py build head $PWD/w
+      - name: Arms
+        run: |
+          export WORKSPACE=$PWD HF_HUB_OFFLINE=1; rc=0; set +e
+          for x in "base 1" "head 1" "head 0" "base 0"; do set -- $x; v/bin/python -u h/detailer_mac.py run $1 $PWD/w $1 $2 > res/$1_$2.log 2>&1; r=$?; [ $r = 0 ] || rc=1; echo "=== $x rc=$r"; grep -E '^(CHECK|CELL)' res/$1_$2.log | cut -c1-900; [ $r = 0 ] || grep -v -E '^(CHECK|CELL)' res/$1_$2.log | tail -30 | cut -c1-260; done
+          cp w/det_*.json res/; exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "det-${{ runner.os }}", path: res, retention-days: 5}
