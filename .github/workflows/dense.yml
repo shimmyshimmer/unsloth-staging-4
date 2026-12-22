@@ -5,9 +5,9 @@ on:
     paths: ['run_dense', '.github/workflows/dense.yml']
 permissions:
   contents: read
+  actions: read
 jobs:
   mps:
-    if: ${{ !cancelled() && (needs.linux.result == 'success') }}
     strategy: {fail-fast: false, matrix: {os: [macos-15, macos-26]}}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
@@ -47,7 +47,7 @@ jobs:
           (cd head/studio/backend && $P -m pytest -q $(cat ../../../h/tests.txt)) > res/tests_head.txt 2>&1; echo "head rc=$?" | tee -a res/tests_head.txt; tail -40 res/tests_head.txt
           grep -q "head rc=0" res/tests_head.txt
       - uses: actions/download-artifact@v4
-        with: {name: model}
+        with: {name: model, run-id: 51017516799, github-token: "${{ github.token }}"}
       - run: mkdir -p res/w && tar -C res/w -xf model.tar && ls -la res/w
       - name: Cells
         if: '!cancelled()'
@@ -62,4 +62,4 @@ jobs:
         if: always()
       - uses: actions/upload-artifact@v4
         if: always()
-        with: {name: dense, path: res, retention-days: 5}
+        with: {name: "dense-${{ matrix.os }}", path: res, retention-days: 5}
