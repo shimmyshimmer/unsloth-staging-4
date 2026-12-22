@@ -1,0 +1,75 @@
+name: ccache install check
+on:
+  push:
+    branches:
+    - sdcpp-ci-unzip
+jobs:
+  before:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+    - name: ccache
+      uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03
+      with:
+        key: ccq
+        restore-keys: ccq
+        append-timestamp: false
+        variant: ccache
+        max-size: 3G
+        save: false
+    - &id001
+      name: Configure ccache
+      run: ccache --set-config=depend_mode=true
+    - &id002
+      name: Check
+      run: (Get-Command ccache).Source; ccache --version | Select-Object -First 1; ccache -p | Select-String depend_mode; if ($LASTEXITCODE -ne 0) { exit 1 }; exit 0
+  after:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+    - name: Install ccache
+      run: '$ErrorActionPreference = ''Stop''
+
+        $name = ''ccache-4.13.3-windows-x86_64''
+
+        $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+
+        curl.exe -fsSL --retry 3 -o $zip "https://github.com/ccache/ccache/releases/download/v4.13.3/$name.zip"
+
+        if ($LASTEXITCODE -ne 0) { throw "download failed: $name" }
+
+        $sha = (Get-FileHash -Algorithm SHA256 $zip).Hash
+
+        if ($sha -ne ''bf445bf8a01d056461a8ce55972cf36d01d5ba009656d7e935d06c5a36927311'') { throw "unexpected SHA256 of ${name}: $sha" }
+
+        & "$env:SystemRoot\System32\tar.exe" -xf $zip -C $env:RUNNER_TEMP
+
+        if ($LASTEXITCODE -ne 0) { throw "extract failed: $name" }
+
+        $dir = Join-Path $env:RUNNER_TEMP $name
+
+        & "$dir\ccache.exe" --version
+
+        if ($LASTEXITCODE -ne 0) { throw ''ccache does not start'' }
+
+        $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+        '
+    - name: ccache
+      uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03
+      with:
+        install: detect
+        key: ccq
+        restore-keys: ccq
+        append-timestamp: false
+        variant: ccache
+        max-size: 3G
+        save: false
+    - *id001
+    - *id002
