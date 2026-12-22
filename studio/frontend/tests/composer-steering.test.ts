@@ -60,6 +60,19 @@ const names = [
   "advancePromptQueue",
   "handlePromptQueueRunFailed",
   "retainPendingPromptQueueItemsAfterFailure",
+  "holdPromptQueueRun",
+  "unpausePromptQueueRun",
+  "restorePromptQueue",
+  "promptQueueFollowUpIndex",
+  "holdPausedPromptQueueItems",
+  "promptQueueRunIsHeld",
+  "isPromptQueueItemOnHold",
+  "canEditPromptQueueItem",
+  "canRemovePromptQueueItem",
+  "removePromptQueueItem",
+  "clearPromptQueue",
+  "setPromptQueueItemEditDraft",
+  "handleQueuedPromptAppendFailure",
 ];
 const declarations = names
   .map((name) => {
@@ -78,7 +91,13 @@ const js = ts.transpileModule(declarations, {
 }).outputText;
 
 type Target = ReturnType<typeof makeTarget>;
-type Item = { id: string; prompt: string; target: Target; dispatched: boolean };
+type Item = {
+  id: string;
+  prompt: string;
+  target: Target;
+  dispatched: boolean;
+  held?: boolean;
+};
 type Run = {
   id: string;
   items: Item[];
@@ -121,6 +140,7 @@ function world() {
   let modelLoading = false;
   let dispatchRetries = 0;
   let targetPolls = 0;
+  const errors: string[] = [];
   let indexing: () => Promise<boolean> = async () => false;
   const noop = () => undefined;
   const deps = {
@@ -154,7 +174,8 @@ function world() {
     PROMPT_QUEUE_DISPATCH_RETRY_MS: 500,
     PROMPT_QUEUE_INDEXING_RETRY_MS: 1,
     deletePromptQueueRun: (run: Run) => runs.delete(run.id),
-    toast: { info: noop },
+    PROMPT_QUEUE_MAX_DISPATCH_RETRIES: 5,
+    toast: { info: noop, error: (title: string) => errors.push(title) },
     translate: enText,
     discardQueuedChatRunSettingsForThread: noop,
     targetHasIndexingDocuments: () => indexing(),
@@ -166,13 +187,27 @@ function world() {
   };
   const engine = new Function(
     ...Object.keys(deps),
-    `${js}\nreturn {startPromptQueue, steerPromptQueueItem, dispatchQueuedPrompt, isPromptQueueRunReadyToDispatch, handlePromptQueueRunState, handlePromptQueueRunFailed, resumePromptQueueRun};`,
+    `${js}\nreturn {startPromptQueue, steerPromptQueueItem, dispatchQueuedPrompt, isPromptQueueRunReadyToDispatch, handlePromptQueueRunState, handlePromptQueueRunFailed, resumePromptQueueRun, pausePromptQueueRun, restorePromptQueue, promptQueueRunIsHeld, setPromptQueueItemEditDraft, handleQueuedPromptAppendFailure, clearPromptQueue};`,
   )(...Object.values(deps)) as {
     handlePromptQueueRunFailed: (
       threadId?: string,
       localOnly?: boolean,
     ) => void;
     resumePromptQueueRun: (threadIds?: string[]) => void;
+    pausePromptQueueRun: (threadIds?: string[]) => void;
+    restorePromptQueue: (
+      prompts: { prompt: string }[],
+      target: Target,
+      recapture: () => Promise<Target | null>,
+    ) => void;
+    promptQueueRunIsHeld: (run: Run) => boolean;
+    clearPromptQueue: (runId: string) => void;
+    setPromptQueueItemEditDraft: (id: string, draft: string | null) => boolean;
+    handleQueuedPromptAppendFailure: (
+      run: Run,
+      item: Item,
+      error: unknown,
+    ) => void;
     startPromptQueue: (
       items: string[],
       target: Target,
@@ -196,6 +231,7 @@ function world() {
     runs,
     appended,
     scopedCancels,
+    errors,
     setModelLoading: (loading: boolean) => {
       modelLoading = loading;
     },
@@ -351,7 +387,7 @@ test("row steer retains the selected item and history, cancelling its shared tar
   assert.equal(target.cancels, 1);
 });
 
-test("row steer resumes paused and waiting queues with the chosen prompt first", () => {
+test("row steer puts the chosen prompt first in paused and waiting queues", () => {
   for (const paused of [true, false]) {
     for (const selectedIndex of [0, 2]) {
       const w = world();
@@ -1278,4 +1314,126 @@ test("a normal queue waiting at index -1 still starts after the current response
   await w.dispatchQueuedPrompt(run, run.items[0]);
   assert.deepEqual(w.appended, ["next prompt"]);
   assert.equal(target.cancels, 0);
+});
+
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+const prompts = (run: Run) => run.items.map((item) => item.prompt);
+
+function idleQueue(...queued: string[]) {
+  const w = world();
+  const target = makeTarget("chat", false);
+  w.startPromptQueue(queued, target);
+  const run = w.run();
+  const drain = async () => {
+    const from = w.appended.length;
+    while (w.runs.has(run.id) && w.isPromptQueueRunReadyToDispatch(run)) {
+      await w.dispatchQueuedPrompt(run, run.items[run.index]);
+      w.handlePromptQueueRunState(run, { chat: true });
+      w.handlePromptQueueRunState(run, {});
+    }
+    return w.appended.slice(from);
+  };
+  const resume = async () => {
+    w.resumePromptQueueRun(["chat"]);
+    await settle();
+    return drain();
+  };
+  return { w, target, run, drain, resume, stop: () => w.pausePromptQueueRun(["chat"]) };
+}
+
+for (const [behavior, sent] of [["queue", ["new A", "new B"]], ["steer", ["new B", "new A"]]] as const) {
+  test(`${behavior} after Stop goes out while older prompts stay held`, async () => {
+    const { w, target, run, drain, resume, stop } = idleQueue("old A", "old B");
+    stop();
+    w.startPromptQueue(["new A"], target, false, behavior);
+    w.startPromptQueue(["new B"], target, false, behavior);
+    assert.deepEqual(await drain(), sent);
+    assert.equal(w.promptQueueRunIsHeld(run), true);
+    assert.deepEqual(await resume(), ["old A", "old B"]);
+  });
+}
+
+test("a failed prompt pauses the rest", async () => {
+  const { w, run, drain, resume } = idleQueue("fails", "next", "last");
+  await w.dispatchQueuedPrompt(run, run.items[0]);
+  w.handlePromptQueueRunFailed("chat");
+  assert.deepEqual(await drain(), []);
+  assert.deepEqual(await resume(), ["next", "last"]);
+});
+
+test("a prompt that cannot be sent is kept, paused", async (t) => {
+  t.mock.method(console, "error", () => undefined);
+  const { w, run, target, drain, resume } = idleQueue("first", "second");
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    run.items[0].dispatched = true;
+    w.handleQueuedPromptAppendFailure(run, run.items[0], new Error("offline"));
+  }
+  assert.deepEqual([await drain(), w.errors.length, target.permanentCancels], [[], 1, 0]);
+  assert.deepEqual(await resume(), ["first", "second"]);
+});
+
+test("a prompt waits for its open editor", async () => {
+  const { w, run, drain } = idleQueue("draft", "after");
+  const [item] = run.items;
+  w.setPromptQueueItemEditDraft(item.id, "draft");
+  await w.dispatchQueuedPrompt(run, item);
+  assert.deepEqual(await drain(), []);
+  assert.deepEqual(w.appended, []);
+  item.prompt = "edited";
+  w.setPromptQueueItemEditDraft(item.id, null);
+  assert.deepEqual(await drain(), ["edited", "after"]);
+  assert.equal(w.setPromptQueueItemEditDraft(item.id, "late"), false);
+});
+
+test("a restored queue joins held, and Resume recaptures its settings", async () => {
+  const { w, run, drain, resume } = idleQueue("typed since");
+  const atResume = makeTarget("chat", false);
+  w.restorePromptQueue([{ prompt: "A" }, { prompt: "B" }], makeTarget("chat", false), async () => atResume);
+  assert.equal(w.runs.size, 1);
+  assert.deepEqual(await drain(), ["typed since"]);
+  assert.deepEqual(await resume(), ["A", "B"]);
+  assert.ok(run.items.slice(1).every((item) => item.target === atResume));
+});
+
+test("a queue restored on its own waits for Resume", () => {
+  const w = world();
+  w.restorePromptQueue([{ prompt: "A" }], makeTarget("chat", false), async () => null);
+  assert.equal(w.promptQueueRunIsHeld(w.run()), true);
+});
+
+test("Clear all keeps only the prompt being answered", async () => {
+  const { w, run, target } = idleQueue("answering", "second", "third");
+  await w.dispatchQueuedPrompt(run, run.items[0]);
+  w.clearPromptQueue(run.id);
+  assert.deepEqual(prompts(run), ["answering"]);
+  assert.equal(target.cancels + target.permanentCancels, 0);
+  const waiting = idleQueue("first", "second");
+  waiting.w.clearPromptQueue(waiting.run.id);
+  assert.deepEqual([waiting.w.runs.size, waiting.w.dispatchRetries()], [0, 0]);
+});
+
+test("Send now sends one prompt and leaves the others paused", async () => {
+  const { w, run, drain, resume, stop } = idleQueue("A", "B", "C");
+  stop();
+  w.steerPromptQueueItem(run.items[1].id);
+  assert.deepEqual(await drain(), ["B"]);
+  assert.deepEqual(await resume(), ["A", "C"]);
+});
+
+test("Send now on a restored prompt recaptures, and still sends if that fails", async () => {
+  const w = world();
+  const [atLoad, fresh] = [makeTarget("chat", false), makeTarget("chat", false)];
+  const captures = [fresh, null];
+  w.restorePromptQueue([{ prompt: "A" }, { prompt: "B" }], atLoad, async () => captures.shift()!);
+  const run = w.run();
+  for (const [index, target] of [[1, fresh], [1, atLoad]] as const) {
+    const item = run.items[index];
+    w.steerPromptQueueItem(item.id);
+    await settle();
+    assert.deepEqual([run.items[run.index], item.target], [item, target]);
+    await w.dispatchQueuedPrompt(run, item);
+    w.handlePromptQueueRunState(run, { chat: true });
+    w.handlePromptQueueRunState(run, {});
+  }
+  assert.deepEqual(w.appended, ["B", "A"]);
 });

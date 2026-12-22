@@ -329,6 +329,7 @@ export { cloudCompactionTrigger } from "./utils/auto-compaction";
 export { SectionNameDialog } from "./components/section-name-dialog";
 export { removeCustomSectionWithUndo } from "./stores/remove-custom-section";
 export {
+  dropSavedPromptQueueMarks,
   usePromptQueueUI,
   type PromptQueueUIEntry,
   type PromptQueueUIItem,
@@ -367,6 +368,12 @@ export {
   promptQueueActiveItemChanged,
   reorderPromptQueueItems,
 } from "./utils/prompt-queue-reorder";
+export {
+  claimPromptQueue,
+  findSavedPromptQueues,
+  forgetPromptQueues,
+  savePromptQueues,
+} from "./utils/prompt-queue-storage";
 export {
   PROMPT_QUEUE_DRAG_TYPE,
   hasPendingPromptQueueStart,
