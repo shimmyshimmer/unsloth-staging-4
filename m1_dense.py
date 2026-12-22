@@ -6,7 +6,7 @@ from pathlib import Path
 GIB = 2**30; MODE, SRC = sys.argv[1], Path(sys.argv[2]).resolve(); OUT = Path(sys.argv[3] if len(sys.argv) > 3 else sys.argv[2]).resolve()
 FAMN = "wan2.2-ti2v-5b"; GEN = dict(width=256, height=256, num_frames=5, steps=6, guidance=1.0)
 DRY = os.environ.get("DRY_CPU") == "1"   # logic only on a Linux CPU: the video load is told the device is mps
-CELLS = ["off", "on_keep", "guard_mid", "guard_idle", "second_image", "second_chat"] if DRY else ["off", "default", "on", "on_keep", "guard_mid", "guard_idle", "guard_host", "second_image", "second_chat", "oom"]
+CELLS = ["off", "on_keep", "guard_mid", "guard_idle", "second_image_fit", "second_chat_fit"] if DRY else ["off", "default", "on", "on_keep", "guard_mid", "guard_idle", "guard_host", "second_image", "second_image_fit", "second_chat", "second_chat_fit", "oom"]
 
 
 def tiny(name, big=False):
@@ -185,21 +185,32 @@ def body(L, name):
         from core.inference import media_keepwarm as mk
         asyncio.run(mk.idle_unload_step()); L.check("stays_when_roomy", L.kept() > 300); r["ballast_chunks"] = L.press(.2) if name == "guard_idle" else L.press_host(.3); r["free_gib_pressed"] = round(dc.free_bytes("mps", shared=False) / GIB, 3)
         asyncio.run(mk.idle_unload_step()); L.check("released_idle", L.kept() == 0, r["free_gib_pressed"]); L.free(); b = L.clip(1); L.check("refilled", b["kept_at_step_mib"][-1] > 300, b["kept_at_step_mib"]); L.check("same_clip", a["sha"] == b["sha"])
-    elif name in ("second_image", "second_chat"):
+    elif name.startswith("second_"):
         from core.inference import gpu_arbiter as arb, gpu_residency as gr
         from core.inference.diffusion import get_diffusion_backend
+        fit = gr.can_load_alongside; r["fit"] = []   # _fit: the answer "it fits" is forced; without it Studio's own reading decides
+
+        def fits(owner, need):
+            x = fit(owner, need); r["fit"].append((owner, L.kept(), bool(x[0]), {k: v for k, v in (x[1] or {}).items() if isinstance(v, (int, float, str, bool))})); return (True, x[1]) if name.endswith("_fit") else x
+        gr.can_load_alongside = fits
         arb.acquire_for(arb.VIDEO, lambda: None, need_mib={0: 900}, policy="fit"); L.check("registered", arb.VIDEO in arb.residents())
-        if name == "second_image":
+        if "image" in name:
             img = get_diffusion_backend(); m0 = L.mem()
             arb.acquire_for(arb.DIFFUSION, lambda: img.begin_load(str(OUT / "zimage"), local_files_only=True, allow_oversized_load=True), need_mib={0: 300}, policy="fit"); L.check("released_for_image_load", L.kept() == 0 and any("is loading" in x["reason"] for x in r["releases"]))
-            L.wait(img); res = img.generate(prompt="a green bird", seed=3, width=256, height=256, steps=2, guidance=0.0); L.check("image_rendered", bool(res.get("images"))); L.check("video_still_loaded", L.eng._state is not None and arb.VIDEO in arb.residents())
-            r["mem_image_loaded"] = (m0, L.mem()); b = L.clip(1); L.check("refills_after_idle_release", b["kept_at_step_mib"][-1] > 300); L.check("same_clip", a["sha"] == b["sha"]); img.unload()
+            L.wait(img); res = img.generate(prompt="a green bird", seed=3, width=256, height=256, steps=2, guidance=0.0); L.check("image_rendered", bool(res.get("images"))); r["video_kept"] = L.eng._state is not None and arb.VIDEO in arb.residents()
+            r["mem_image_loaded"] = (m0, L.mem()); L.check("fit_check_saw_no_kept_weights", r["fit"] and all(x[1] == 0 for x in r["fit"]), r["fit"])
+            if not r["video_kept"]:   # Studio judged that both do not fit and unloaded the video: allowed without _fit, and nothing may stay kept
+                L.check("evicted_not_forced", not name.endswith("_fit")); L.check("nothing_left_kept", L.kept() == 0); img.unload(); return
+            b = L.clip(1); L.check("refills_after_idle_release", b["kept_at_step_mib"][-1] > 300); L.check("same_clip", a["sha"] == b["sha"]); img.unload()
         else:
             box = {}
 
             def go(i):
                 if i == 3: th = threading.Thread(target=lambda: box.update(x=arb.acquire_for(arb.CHAT, lambda: None, need_mib=gr.ChatNeed({0: 256}), policy="fit"))); th.start(); th.join(60); box["done"] = not th.is_alive()
-            c = L.clip(1, on_step=go); L.check("chat_acquired_during_render", box.get("done")); L.check("released_for_chat", any("chat is loading" in x["reason"] and x.get("refill") is False for x in r["releases"]), [x["reason"] for x in r["releases"]])
+            try: c = L.clip(1, on_step=go)
+            except RuntimeError as e:   # no room: the running clip is cancelled for the chat model, as before this change
+                r["clip_cancelled"] = str(e); L.check("cancel_not_forced", not name.endswith("_fit") and not all(x[2] for x in r["fit"])); L.check("nothing_left_kept", L.kept() == 0); return
+            L.check("chat_acquired_during_render", box.get("done")); L.check("released_for_chat", any("chat is loading" in x["reason"] and x.get("refill") is False for x in r["releases"]), [x["reason"] for x in r["releases"]])
             L.check("rest_of_clip_without_cache", c["kept_after_mib"] == 0); L.check("same_clip", a["sha"] == c["sha"])
     elif name == "oom":
         import core.inference.diffusion_vae_oom as vo  # noqa: F401
