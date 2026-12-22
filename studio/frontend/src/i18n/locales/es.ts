@@ -8102,6 +8102,8 @@ export const es = {
     previous: "Anterior",
     next: "Siguiente",
     scrollToBottom: "Ir al final",
+    newRepliesOne: "1 respuesta nueva",
+    newRepliesMany: "{count} respuestas nuevas",
     cancelled: "Cancelado.",
     continuingAutomatically: "Continuando automáticamente.",
     forkedFrom: "Bifurcado de {title}",
