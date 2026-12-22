@@ -159,8 +159,21 @@ def run(arm, coexist):
             def other(k=k):
                 try: load(**k); swapped.append("loaded")
                 except Exception as e: swapped.append(f"{type(e).__name__}: {e}"[:200])  # noqa: BLE001
-            hook[0] = lambda: (lambda th: (th.start(), th.join(400)))(threading.Thread(target=other)); s = gen(seed=11); d = s["detailer"] or {}
+            found = det.detect
+
+            def then_swap(*a, **kw):   # the whole swap happens between the detection and the crop
+                out = found(*a, **kw); det.detect = found; th = threading.Thread(target=other); th.start(); th.join(400); return out
+            det.detect = then_swap; s = gen(seed=11); d = s["detailer"] or {}
             check(f"swap_refused_{name}", swapped == ["loaded"] and bool(d.get("error")) and "ADetailer model" not in s["meta"], (d.get("error"), swapped, s["served"], type(router.get_active_diffusion_engine()).__name__))
+        load(); during = []; ths = []
+
+        def load_during():   # a load sent while SAM 3 is on the GPU must wait for it
+            def go():
+                load(gg="z-image-turbo-Q8_0.gguf"); during.append("loaded")
+            ths.append(threading.Thread(target=go)); ths[0].start(); ths[0].join(12); during.append("sam3 done")
+        hook[0] = load_during; s = gen(seed=12); ths[0].join(400); d = s["detailer"] or {}
+        check("a_load_waits_for_sam3", during == ["sam3 done", "loaded"] and bool(d.get("error")), (during, d.get("error")))
+        z = gen(seed=13); check("renders_after_the_swap", z["served"][0][0] == "mlx" and bool((z["detailer"] or {}).get("detections")) == HEAD, (z["served"], z["detailer"]))
     except Exception as e:  # noqa: BLE001
         R["error"] = f"{type(e).__name__}: {e}"[:900]; print(traceback.format_exc()[-3500:], flush=True)
     print("CELL", json.dumps(R, default=str), flush=True); (OUT / f"det_{arm}_{coexist}.json").write_text(json.dumps(R, indent=1, default=str)); sys.stdout.flush(); os._exit(1 if R.get("error") or not all(R["checks"].values()) else 0)
