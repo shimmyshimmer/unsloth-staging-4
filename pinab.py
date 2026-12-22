@@ -253,6 +253,7 @@ def run():
         base = dict(NOSECRET, SHIP=str(HERE), PYTHONUTF8="1", UNSLOTH_IS_PRESENT="1", HF_HOME=str(W / "hf"), HF_HUB_DISABLE_TELEMETRY="1", HF_HUB_DISABLE_PROGRESS_BARS="1", W=str(W), ART=str(ART), UNSLOTH_DISABLE_AUTO_UPDATES="1")
         if os.environ.get("ENGINE"): base["UNSLOTH_DIFFUSION_ENGINE"] = os.environ["ENGINE"]
         if ACC == "cuda": cuda_env(base)
+        if ACC == "mps": base["UNSLOTH_DIFFUSION_SD_CPP_MPS"] = "1"   # else Studio runs sd.cpp on the Mac's CPU
         if ACC == "cpu": base["GGML_VK_VISIBLE_DEVICES"] = ""   # an AMD host with a CPU torch would take the Vulkan build
 
         def go(arm, tag, extra={}):
