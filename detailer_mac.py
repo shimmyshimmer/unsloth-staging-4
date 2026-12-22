@@ -77,7 +77,7 @@ def run(arm, coexist):
     import mlx.core as mx
     from models.inference import DiffusionDetailerSpec, DiffusionGenerateRequest, DiffusionLoadRequest
     from routes import inference as routes
-    R = dict(arm=arm, coexist=coexist, checks={}, mlx_device=str(mx.default_device()), torch=torch.__version__); served = []; seg_log = []; hook = [None]; rendering = [0]
+    R = dict(arm=arm, coexist=coexist, checks={}, mlx_device=str(mx.default_device()), torch=torch.__version__); served = []; seg_log = []; hook = [None]; rendering = [0]; linger = [0]; finding = threading.Event()
 
     def check(k, ok, note=""): R["checks"][k] = bool(ok); print("CHECK", arm, coexist, k, bool(ok), str(note)[:700], flush=True)
 
@@ -85,6 +85,10 @@ def run(arm, coexist):
         def segment(self, image, prompt, **k):
             x = torch.rand(512, 512, device="cpu" if DRY else "mps"); beside = rendering[0]
             for _ in range(20): x = torch.tanh(x @ x)
+            if linger[0]:   # keep the GPU busy, as a slow detection would, until another render has finished beside it or 8 s passed
+                finding.set(); n, t0 = len(served), time.time()
+                while len(served) == n and time.time() - t0 < 8: x = torch.tanh(x @ x); x.sum().item(); beside = max(beside, rendering[0])
+                seg_log.append(dict(finished_beside=[s[:3] for s in served[n:]], beside=beside, find_s=round(time.time() - t0, 2)))
             x.sum().item(); w, h = image.size; plane = torch.full((h, w), -5.0); plane[h // 4:3 * h // 4, w // 4:3 * w // 4] = 5.0
             seg_log.append(dict(beside=max(beside, rendering[0]), device=str(x.device)))
             if hook[0]: f, hook[0] = hook[0], None; f()
@@ -137,11 +141,26 @@ def run(arm, coexist):
             except seg.SegmenterBusyError as e: ans = f"busy: {e}"
             still = rendering[0]; th.join(900); R["segment_during_render"] = dict(answer=ans, rendering=(live, still), log=list(seg_log), served=box["r"]["served"])
             ok = live and box["r"]["served"][0][0] == "mlx"
-            check("segmenter_busy_during_mlx_render" if HEAD else "base_segmenter_ran_beside_the_render", ok and (ans.startswith("busy") and not seg_log if HEAD else ans == "ran" and seg_log[0]["beside"]), R["segment_during_render"])
-            seg.segment_image(url, "face"); check("segmenter_works_when_idle", len(seg_log) == (1 if HEAD else 2))
-        for name, k in (("other_gguf", dict(gg="z-image-turbo-Q8_0.gguf")), ("picked_precision", dict(text_encoder_quant="bf16"))):
-            load(); hook[0] = lambda k=k: (lambda th: (th.start(), th.join(400)))(threading.Thread(target=lambda: load(**k))); s = gen(seed=11); d = s["detailer"] or {}
-            check(f"swap_refused_{name}", bool(d.get("error")) and "ADetailer model" not in s["meta"], (d.get("error"), s["served"], type(router.get_active_diffusion_engine()).__name__))
+            check("segmenter_busy_during_mlx_render", ok and ans.startswith("busy") and not seg_log, R["segment_during_render"])
+            seg.segment_image(url, "face"); check("segmenter_works_when_idle", len(seg_log) == 1)
+            # Two Images-page runs in one event loop, as the server has them: the second is sent while the first one's Detailer looks for faces.
+            seg_log.clear(); served.clear(); finding.clear(); linger[0] = 1
+
+            async def two():
+                req = lambda seed, d: routes._generate_diffusion_image_core(DiffusionGenerateRequest(prompt="portrait of a person", seed=seed, steps=2, width=256, height=256, guidance=0.0, detailer=d), coalesce=True)  # noqa: E731
+                a = asyncio.create_task(req(21, DiffusionDetailerSpec(guide_size=256, max_size=256)))
+                while not finding.is_set() and not a.done(): await asyncio.sleep(.02)
+                return await asyncio.gather(a, req(22, None))
+            two_r = asyncio.run(two()); linger[0] = 0; f = seg_log[0]; R["second_render_during_detect"] = dict(find=f, order=[s[:3] for s in served], first=(two_r[0].images[0].detailer or {}).get("error"))
+            check("second_render_waits_for_sam3" if HEAD else "base_second_render_ran_beside_sam3", (not f["finished_beside"] and not f["beside"] and len(served) == 3) if HEAD else len(f["finished_beside"]) == 1 and f["finished_beside"][0][0] == "mlx", R["second_render_during_detect"])
+        for name, k in (("other_gguf", dict(gg="z-image-turbo-Q8_0.gguf")), ("picked_precision", dict(text_encoder_quant="none"))):
+            load(); swapped = []
+
+            def other(k=k):
+                try: load(**k); swapped.append("loaded")
+                except Exception as e: swapped.append(f"{type(e).__name__}: {e}"[:200])  # noqa: BLE001
+            hook[0] = lambda: (lambda th: (th.start(), th.join(400)))(threading.Thread(target=other)); s = gen(seed=11); d = s["detailer"] or {}
+            check(f"swap_refused_{name}", swapped == ["loaded"] and bool(d.get("error")) and "ADetailer model" not in s["meta"], (d.get("error"), swapped, s["served"], type(router.get_active_diffusion_engine()).__name__))
     except Exception as e:  # noqa: BLE001
         R["error"] = f"{type(e).__name__}: {e}"[:900]; print(traceback.format_exc()[-3500:], flush=True)
     print("CELL", json.dumps(R, default=str), flush=True); (OUT / f"det_{arm}_{coexist}.json").write_text(json.dumps(R, indent=1, default=str)); sys.stdout.flush(); os._exit(1 if R.get("error") or not all(R["checks"].values()) else 0)
