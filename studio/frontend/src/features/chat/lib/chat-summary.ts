@@ -90,10 +90,17 @@ export function isAttachmentCopy(file: ChatFile): boolean {
   return Boolean(file.sandbox?.name.startsWith(ATTACHMENTS_DIR));
 }
 
-export function summaryOutputs(files: readonly ChatFile[]): ChatFile[] {
+export function summaryOutputs(
+  files: readonly ChatFile[],
+  changed?: ReadonlySet<string>,
+): ChatFile[] {
   const kept = files.filter((file) => !isAttachmentCopy(file));
   const named = kept.filter((file) => file.messageId !== null).reverse();
-  const loose = kept.filter((file) => file.messageId === null);
+  const loose = kept.filter(
+    (file) =>
+      file.messageId === null &&
+      (!changed || changed.has(file.sandbox?.name ?? "")),
+  );
   return [...named, ...loose].sort(
     (a, b) => Number(a.kind === "code") - Number(b.kind === "code"),
   );
