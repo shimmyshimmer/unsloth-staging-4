@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+import asyncio
+import json
+import sys
+
+import pytest
+
+from core.inference.mcp_paste import parse_paste, program
+
+LINEAR = "https://mcp.linear.app/mcp"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason = "POSIX shell quoting")
+@pytest.mark.parametrize(
+    "text,name,url",
+    [
+        ('{"mcpServers": {"fs": {"command": "npx", "args": ["fs", "/a"]}}}', "fs", "npx fs /a"),
+        ('"wiki": {"url": "https://w.example/mcp"},', "wiki", "https://w.example/mcp"),
+        (
+            '```json\n{"command": "uvx", "args": ["mcp-server-git"]}\n```',
+            "git",
+            "uvx mcp-server-git",
+        ),
+        ('{ // one\n"servers": {"a": {"url": "https://a.example",},},}', "a", "https://a.example"),
+        ('[mcp_servers.docs]\nurl = "https://d.example/mcp"', "docs", "https://d.example/mcp"),
+        (LINEAR, "Linear", LINEAR),
+        ("$ npx @playwright/mcp@latest", "playwright", "npx @playwright/mcp@latest"),
+        ("claude mcp add notes -- npx -y notes-mcp", "notes", "npx -y notes-mcp"),
+        (f"claude mcp add --transport http linear {LINEAR}", "linear", LINEAR),
+    ],
+)
+def test_what_guides_offer_becomes_a_server(text, name, url):
+    entries, errors = parse_paste(text)
+    assert errors == [] and [(e.display_name, e.url) for e in entries] == [(name, url)]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason = "POSIX shell quoting")
+def test_variables_in_front_of_a_command_are_kept():
+    entry = parse_paste("API_KEY=abc DEBUG=1 npx -y thing")[0][0]
+    assert entry.headers == {"API_KEY": "abc", "DEBUG": "1"}
+    assert program(entry.url, True).startswith("npx ")
+
+
+@pytest.mark.parametrize("value", ["<your-token>", "YOUR_API_KEY", "${API_KEY}", ""])
+def test_a_placeholder_key_is_asked_for_instead_of_saved(value):
+    text = '{"s": {"url": "https://s.example", "headers": {"KEY": "%s", "Auth": "Bearer <token>"}}}'
+    for asked in (text, text.replace("<token>", "${input:token}")):
+        entry = parse_paste(asked % value, {"API_KEY": "<x>"})[0][0]
+        assert entry.headers == {"KEY": "", "Auth": "Bearer "}
+        assert sorted(entry.missing) == ["Auth", "KEY"]
+
+
+def test_unreadable_text_is_never_taken_for_a_command():
+    cut_off, unrelated, page = '{"mcpServers": {"a": ', '{"theme": "dark"}', '<div class="x">'
+    for text, error in ((cut_off, "cut off"), (unrelated, "no MCP servers"), (page, "not read")):
+        entries, errors = parse_paste(text)
+        assert entries == [] and error in errors[0]
+
+
+def test_tool_limits_in_a_config_survive_adding_it(tmp_path, monkeypatch):
+    from core.inference.mcp_client import allowed_tool_names, disabled_tool_names
+    from models.mcp_servers import McpPasteRequest, McpServerCreate
+    from routes import mcp_servers as routes_mcp
+    from storage import mcp_servers_db as db
+
+    monkeypatch.setattr(db, "studio_db_path", lambda: tmp_path / "studio.db")
+    monkeypatch.setattr(db, "_schema_ready", set())
+    text = '[mcp_servers.d]\nurl = "https://d.example"\nenabled_tools = ["a", "b"]\ndisabled_tools = ["b"]'
+    draft = routes_mcp.parse_pasted_text(McpPasteRequest(text = text), current_subject = "u").servers[0]
+    fields = draft.model_dump(include = {"url", "allowed_tools", "disabled_tools"})
+    saved = McpServerCreate(display_name = draft.name, **fields)
+    created = asyncio.run(routes_mcp.create_mcp_server(saved, current_subject = "u"))
+    row = db.get_server(created.id)
+    assert (allowed_tool_names(row), disabled_tool_names(row)) == ({"a", "b"}, {"b"})
+
+
+@pytest.mark.parametrize("written,kept", [("s3cret", "s3cret"), ("<your-secret>", None)])
+def test_a_client_secret_is_kept_or_asked_for(written, kept):
+    config = {
+        "s": {"url": "https://s.example", "oauth": {"clientId": "c", "clientSecret": written}}
+    }
+    entry = parse_paste(json.dumps(config))[0][0]
+    assert (entry.client_id, entry.client_secret, entry.requires_secret) == ("c", kept, True)
