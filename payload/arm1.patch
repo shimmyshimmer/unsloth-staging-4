@@ -1,0 +1,604 @@
+diff --git a/studio/backend/core/training/training.py b/studio/backend/core/training/training.py
+index e61bce6b969f9d4c915e59f19ee59930ee49ad35..d7ed92ad22bb6bdfd986d27b4336438fe01eaa75 100644
+--- a/studio/backend/core/training/training.py
++++ b/studio/backend/core/training/training.py
+@@ -580,6 +580,30 @@ def _resolve_model_snapshot(model_name: str, local_path: Optional[str]) -> Optio
+     return None
+ 
+ 
++def resolve_offline_model_snapshot(
++    model_name: str,
++    local_path: Optional[str],
++    load_in_4bit: bool,
++    *,
++    use_mirror: bool = True,
++) -> Optional[tuple[str, str]]:
++    """``(repo, snapshot)`` a start without the Hub trains from: the picked repo, or the repo Unsloth loads in its
++    place for this load mode when only that one is downloaded (``X`` in 4-bit is ``X-unsloth-bnb-4bit``)."""
++    repo_id = canonical_model_repo_id(model_name)
++    picked = _resolve_model_snapshot(model_name, local_path)
++    if use_mirror:
++        from utils.models.unsloth_mirror import cached_mirror_snapshot
++        from utils.utils import snapshot_is_loadable
++
++        # A 4-bit repo picked for a 16-bit run is loaded from its 16-bit repo.
++        other_mode = not load_in_4bit and repo_id.lower().endswith("-bnb-4bit")
++        if picked is None or other_mode or not snapshot_is_loadable(Path(picked), repo_id):
++            mirrored = cached_mirror_snapshot(repo_id, load_in_4bit)
++            if mirrored is not None:
++                return mirrored
++    return (repo_id, picked) if picked else None
++
++
+ def _apply_model_cache_pin(config: dict[str, Any], warnings: list[str]) -> None:
+     resume = bool(config.get("resume_from_checkpoint"))
+     model_name = config["model_name"]
+diff --git a/studio/backend/routes/models.py b/studio/backend/routes/models.py
+index ff50d7af8b28981fe35ea4517e1f32c429499e40..7b5d3716a637c22deaed5ba4df31214ccf908096 100644
+--- a/studio/backend/routes/models.py
++++ b/studio/backend/routes/models.py
+@@ -1768,7 +1768,8 @@ async def get_model_config(
+                 model_name = resolved
+ 
+             logger.info(f"Getting model config for: {model_name}")
+-            from utils.models.model_config import detect_audio_type_checked
++            from utils.models.model_config import _offline_metadata_repo, detect_audio_type_checked
++            from utils.utils import hf_env_offline
+ 
+             inspection_target = _model_config_inspection_target(
+                 model_name,
+@@ -1776,6 +1777,11 @@ async def get_model_config(
+                 local_path,
+                 hf_token,
+             )
++            offline_copy = False
++            if inspection_target == model_name and hf_env_offline():
++                # Only the copy Unsloth loads for this name is downloaded: describe the model from that one.
++                inspection_target = _offline_metadata_repo(model_name)
++                offline_copy = inspection_target != model_name
+             config_dict = load_model_defaults(model_name)
+             training_gguf_file, training_gguf_quant = _training_gguf_choice(
+                 model_name, prefer_local_cache, local_path
+@@ -1845,8 +1851,10 @@ async def get_model_config(
+                     config_read = True
+                     num_params = language_model_params(_cfg)
+                     quant = _cfg.get("quantization_config")
++                    # The picked name is not a 4-bit repo when only its copy is: both load modes stay open.
+                     bnb_4bit = (
+-                        isinstance(quant, dict)
++                        not offline_copy
++                        and isinstance(quant, dict)
+                         and quant.get("quant_method") == "bitsandbytes"
+                         and quant.get("load_in_4bit", quant.get("_load_in_4bit")) is True
+                     )
+@@ -1915,7 +1923,9 @@ async def get_model_config(
+                 model_size_bytes = (
+                     _get_snapshot_model_size_bytes(inspection_target)
+                     if selected_snapshot
+-                    else _get_model_size_bytes(model_name, hf_token)
++                    else _get_model_size_bytes(
++                        inspection_target if offline_copy else model_name, hf_token
++                    )
+                 ),
+                 bnb_4bit = bnb_4bit,
+                 training_gguf_file = training_gguf_file,
+diff --git a/studio/backend/routes/training.py b/studio/backend/routes/training.py
+index 107f7eb2e03882d41e4bd918c2be95a2b6ea26df..23603d3822bb1b0f2980366c8dd29a5bb20f6e1d 100644
+--- a/studio/backend/routes/training.py
++++ b/studio/backend/routes/training.py
+@@ -1107,6 +1107,46 @@ def _gguf_training_preflight(
+     return _ModelPreflightResult(model_name, model_local_path, None, gguf_file = gguf_file)
+ 
+ 
++def _loads_mapped_repo(request: TrainingStartRequest) -> bool:
++    """Embedding and decision runs load the picked repo itself, never the copy Unsloth maps a name to."""
++    return not (
++        getattr(request, "is_embedding", False)
++        or getattr(request, "is_decision", False)
++        or _is_decision_checkpoint(request)
++    )
++
++
++def _offline_model_snapshot(
++    request: TrainingStartRequest,
++    model_local_path: Optional[str],
++    *,
++    use_mirror: bool = True,
++) -> tuple[str, Optional[str]]:
++    from core.training.training import resolve_offline_model_snapshot
++    found = resolve_offline_model_snapshot(
++        request.model_name,
++        model_local_path,
++        request.load_in_4bit,
++        use_mirror = use_mirror and _loads_mapped_repo(request),
++    )
++    return found or (canonical_model_repo_id(request.model_name), None)
++
++
++def _missing_model_download(request: TrainingStartRequest) -> str:
++    """What an offline start lacks, by the repo that would be downloaded."""
++    from core.training.training import should_use_mlx_training_backend
++    from utils.models.unsloth_mirror import unsloth_public_mirror
++
++    name = canonical_model_repo_id(request.model_name)
++    mirror = None
++    if _loads_mapped_repo(request) and not should_use_mlx_training_backend():
++        mirror = unsloth_public_mirror(name, request.load_in_4bit)
++    if mirror is None:
++        return f"{name} is missing or incomplete"
++    kind = "4-bit" if request.load_in_4bit else "16-bit"
++    return f"{mirror}, the {kind} copy of {name} that Unsloth loads, is missing or incomplete"
++
++
+ def _reject_untrainable_model_request(
+     request: TrainingStartRequest,
+     actual_model_repo_id: Optional[str] = None,
+@@ -1166,6 +1206,7 @@ def _reject_untrainable_model_request(
+         )
+ 
+         snapshot = None
++        picked_repo = snapshot_repo = canonical_model_repo_id(request.model_name)
+         offline_mode = hf_env_offline()
+         if request.resume_from_checkpoint and request.model_snapshot_path:
+             snapshot = latest_snapshot_from_cache_path(
+@@ -1174,7 +1215,11 @@ def _reject_untrainable_model_request(
+                 canonical_model_repo_id(actual_model_repo_id or request.model_name),
+                 with_load_subdirs(request.model_name, ("config.json", "adapter_config.json")),
+             )
+-        elif request.model_known_cached or request.model_local_path or offline_mode:
++        elif offline_mode:
++            snapshot_repo, snapshot = _offline_model_snapshot(request, model_local_path)
++            if snapshot and (snapshot_repo != picked_repo or not model_local_path):
++                _authorize_cache_fallback(snapshot_repo)
++        elif request.model_known_cached or request.model_local_path:
+             from core.training.training import _resolve_model_snapshot
+             snapshot = _resolve_model_snapshot(
+                 request.model_name,
+@@ -1185,15 +1230,16 @@ def _reject_untrainable_model_request(
+         if snapshot:
+             path = Path(snapshot)
+             if offline_mode and not request.resume_from_checkpoint:
+-                cached_model_pin = (
+-                    canonical_model_repo_id(request.model_name),
+-                    snapshot,
+-                )
++                cached_model_pin = (snapshot_repo, snapshot)
+         from hub.utils.hf_cache_state import repo_cache_has_usable_snapshot
+         from utils.security import load_scan_target
+ 
++        # Access is asked for the repo whose files are read: the public copy, not the gated name it stands in for.
+         authorization_repo, _ = load_scan_target(
+-            canonical_model_repo_id(actual_model_repo_id or request.model_name), ()
++            snapshot_repo
++            if snapshot_repo != picked_repo
++            else canonical_model_repo_id(actual_model_repo_id or request.model_name),
++            (),
+         )
+ 
+         def has_cached_model():
+@@ -1206,11 +1252,11 @@ def _reject_untrainable_model_request(
+                 with_load_subdirs(request.model_name, ("config.json", "adapter_config.json")),
+             )
+ 
+-        def refuse_unauthorized_cache(is_cached):
++        def refuse_unauthorized_cache(is_cached, repo_id = authorization_repo):
+             # HF can reuse cached weights even when remote metadata/HEAD denies access.
+             if cached_read_refused(
+                 hf_token,
+-                repo_id = authorization_repo,
++                repo_id = repo_id,
+                 is_cached = is_cached,
+                 offline = offline_mode,
+             ):
+@@ -1252,8 +1298,9 @@ def _reject_untrainable_model_request(
+             "hf_model_not_cached_offline",
+             (
+                 "Offline mode is enabled, but the selected model is not available in the "
+-                "local cache. Disable offline mode to download it, or select an on-device "
+-                "model before starting training."
++                f"local cache: {_missing_model_download(request)}. Disable offline mode and "
++                "connect to the internet to download it, or select an on-device model before "
++                "starting training."
+             ),
+         )
+     metadata_error: Optional[HTTPException] = None
+@@ -1263,10 +1310,11 @@ def _reject_untrainable_model_request(
+             if _hub_unreachable():
+                 raise _hf_preflight_error(
+                     503,
+-                    "hf_model_metadata_unavailable",
++                    "hf_model_not_cached_offline",
+                     (
+-                        "Hugging Face model metadata is temporarily unavailable. "
+-                        "Retry before starting training."
++                        "Hugging Face cannot be reached, and the selected model is not on this "
++                        f"computer: {_missing_model_download(request)}. Connect to the internet to "
++                        "download it, or select an on-device model before starting training."
+                     ),
+                 )
+             # A decision checkpoint is checked at its subfolder below, whatever the repo root holds.
+@@ -1281,23 +1329,23 @@ def _reject_untrainable_model_request(
+             )
+         except HTTPException as error:
+             metadata_error = error
+-            from core.training.training import _resolve_model_snapshot
+-
+-            snapshot = _resolve_model_snapshot(
+-                request.model_name,
++            # Only a Hub that did not answer: a refused or unknown repo is never swapped for its public copy.
++            snapshot_repo, snapshot = _offline_model_snapshot(
++                request,
+                 model_local_path,
++                use_mirror = error.status_code == 429 or error.status_code >= 500,
+             )
+             if snapshot is None:
+                 raise
+             # The snapshot can land while the metadata probe is in flight.
+-            refuse_unauthorized_cache(lambda: True)
++            refuse_unauthorized_cache(
++                lambda: True,
++                authorization_repo if snapshot_repo == picked_repo else snapshot_repo,
++            )
+             # Independent axes: caller's HF token access vs managed-account grant.
+-            _authorize_cache_fallback(request.model_name)
++            _authorize_cache_fallback(snapshot_repo)
+             path = Path(snapshot)
+-            cached_model_pin = (
+-                canonical_model_repo_id(request.model_name),
+-                snapshot,
+-            )
++            cached_model_pin = (snapshot_repo, snapshot)
+         else:
+             if remote_format is None:
+                 if _is_decision_checkpoint(request) and not is_decision_model(
+diff --git a/studio/backend/tests/test_offline_mapped_repo.py b/studio/backend/tests/test_offline_mapped_repo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8616e9e891b5d0d899cf56de04a20cc4c67e6d9e
+--- /dev/null
++++ b/studio/backend/tests/test_offline_mapped_repo.py
+@@ -0,0 +1,266 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A model whose Unsloth copy (the repo the loader really reads) is downloaded starts without the Hub."""
++
++import asyncio
++import importlib.util
++import json
++from pathlib import Path
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import pytest
++from fastapi import HTTPException
++
++from hub.utils import hf_cache_state
++from models.training import TrainingStartRequest
++
++PLAIN = "unsloth/Qwen3-0.6B"
++BNB = "unsloth/Qwen3-0.6B-unsloth-bnb-4bit"
++VLM, VLM_BNB = "unsloth/Qwen2.5-VL-3B-Instruct", "unsloth/Qwen2.5-VL-3B-Instruct-unsloth-bnb-4bit"
++
++
++@pytest.fixture(autouse = True)
++def _offline_cuda_host(monkeypatch, tmp_path):
++    monkeypatch.setattr(hf_cache_state, "hf_cache_roots", lambda **kw: [tmp_path])
++    monkeypatch.setattr("utils.models.model_config.active_hf_hub_cache", lambda: str(tmp_path))
++    monkeypatch.setattr(
++        "core.training.training.should_use_mlx_training_backend", lambda **kw: False
++    )
++    monkeypatch.delenv("TRANSFORMERS_OFFLINE", raising = False)
++    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
++
++
++def _load_route_module(name):
++    path = Path(__file__).resolve().parent.parent / "routes" / "training.py"
++    spec = importlib.util.spec_from_file_location(name, path)
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    module._hub_unreachable = lambda: False
++    return module
++
++
++def _request(**overrides):
++    fields = {
++        "model_name": PLAIN,
++        "training_type": "LoRA/QLoRA",
++        "format_type": "alpaca",
++        "hf_dataset": "org/dataset",
++    }
++    return TrainingStartRequest(**{**fields, **overrides})
++
++
++async def _inline_to_thread(func, /, *args, **kwargs):
++    return func(*args, **kwargs)
++
++
++def _cache(
++    root,
++    repo,
++    *,
++    config = None,
++    weights = ("model.safetensors",),
++    index = None,
++):
++    repo_dir = root / ("models--" + repo.replace("/", "--"))
++    snapshot = repo_dir / "snapshots" / "rev"
++    snapshot.mkdir(parents = True)
++    (repo_dir / "refs").mkdir()
++    (repo_dir / "refs" / "main").write_text("rev")
++    (snapshot / "config.json").write_text(json.dumps(config or {"model_type": "qwen3"}))
++    for name in weights:
++        (snapshot / name).write_bytes(b"\x08\x00\x00\x00\x00\x00\x00\x00{}      ")
++    if index:
++        (snapshot / "model.safetensors.index.json").write_text(
++            json.dumps({"metadata": {}, "weight_map": {str(i): n for i, n in enumerate(index)}})
++        )
++    return str(snapshot.resolve())
++
++
++def _no_internet(route, monkeypatch):
++    monkeypatch.delenv("HF_HUB_OFFLINE")
++    route._hub_unreachable = lambda: True
++
++
++def _preflight(route, **overrides):
++    with patch.object(
++        route, "_remote_untrainable_model_format", side_effect = AssertionError("asked the Hub")
++    ):
++        return route._reject_untrainable_model_request(_request(**overrides))
++
++
++def _refusal(route, **overrides):
++    with pytest.raises(HTTPException) as info:
++        _preflight(route, **overrides)
++    return info.value
++
++
++@pytest.mark.parametrize("switch", ["HF_HUB_OFFLINE", "no internet"])
++@pytest.mark.parametrize("training_type", ["LoRA/QLoRA", "DPO", "ORPO", "KTO", "GRPO"])
++def test_a_plain_name_trains_from_its_downloaded_4bit_repo(
++    monkeypatch, tmp_path, switch, training_type
++):
++    route = _load_route_module("training_route_offline_mapped_4bit")
++    snapshot = _cache(tmp_path, BNB)
++    if switch != "HF_HUB_OFFLINE":
++        _no_internet(route, monkeypatch)
++    grpo = {"grpo": {"rewards": [{"type": "numeric_match"}]}} if training_type == "GRPO" else {}
++    result = _preflight(route, load_in_4bit = True, training_type = training_type, **grpo)
++    assert result.model_name == PLAIN
++    assert result.cached_model_pin == (BNB, snapshot)
++
++
++def test_leftover_metadata_of_the_picked_repo_does_not_hide_the_download(tmp_path):
++    route = _load_route_module("training_route_offline_mapped_leftover")
++    _cache(tmp_path, PLAIN, weights = ())
++    snapshot = _cache(tmp_path, BNB)
++    result = _preflight(route, model_name = PLAIN, load_in_4bit = True)
++    assert result.cached_model_pin == (BNB, snapshot)
++
++
++def test_the_picked_repo_wins_when_it_is_downloaded_itself(tmp_path):
++    route = _load_route_module("training_route_offline_mapped_picked")
++    snapshot = _cache(tmp_path, PLAIN)
++    _cache(tmp_path, BNB)
++    result = _preflight(route, model_name = PLAIN, load_in_4bit = True)
++    assert result.cached_model_pin == (PLAIN, snapshot)
++
++
++@pytest.mark.parametrize("switch", ["HF_HUB_OFFLINE", "no internet"])
++def test_a_16bit_run_never_takes_the_4bit_repo(monkeypatch, tmp_path, switch):
++    route = _load_route_module("training_route_offline_mapped_16bit")
++    _cache(tmp_path, BNB)
++    if switch != "HF_HUB_OFFLINE":
++        _no_internet(route, monkeypatch)
++    error = _refusal(route, model_name = PLAIN, load_in_4bit = False)
++    assert error.detail["code"] == "hf_model_not_cached_offline"
++    assert f"{PLAIN} is missing" in error.detail["message"]
++    assert "internet" in error.detail["message"]
++    snapshot = _cache(tmp_path, PLAIN)
++    for name in (PLAIN, BNB, "Qwen/Qwen3-0.6B", "unsloth/Qwen3-0.6B-FP8"):
++        result = _preflight(route, model_name = name, load_in_4bit = False)
++        assert result.cached_model_pin == (PLAIN, snapshot)
++
++
++@pytest.mark.parametrize("switch", ["HF_HUB_OFFLINE", "no internet"])
++@pytest.mark.parametrize("cached", ["nothing", "short a shard"])
++def test_a_model_that_is_not_downloaded_says_what_is_missing(monkeypatch, tmp_path, switch, cached):
++    route = _load_route_module("training_route_offline_mapped_missing")
++    if cached != "nothing":
++        shards = [f"model-0000{i}-of-00002.safetensors" for i in (1, 2)]
++        _cache(tmp_path, BNB, weights = shards[:1], index = shards)
++    if switch != "HF_HUB_OFFLINE":
++        _no_internet(route, monkeypatch)
++    error = _refusal(route, model_name = PLAIN, load_in_4bit = True)
++    assert error.status_code == (409 if switch == "HF_HUB_OFFLINE" else 503)
++    assert error.detail["code"] == "hf_model_not_cached_offline"
++    assert BNB in error.detail["message"] and "internet" in error.detail["message"]
++
++
++@pytest.mark.parametrize("status_code", [401, 403, 404, 422])
++def test_a_hub_that_refuses_the_repo_is_not_answered_from_its_copy(
++    monkeypatch, tmp_path, status_code
++):
++    monkeypatch.delenv("HF_HUB_OFFLINE")
++    route = _load_route_module("training_route_offline_mapped_refused")
++    _cache(tmp_path, BNB)
++    refused = HTTPException(status_code = status_code, detail = "refused")
++    with patch.object(route, "_remote_untrainable_model_format", side_effect = refused):
++        with pytest.raises(HTTPException) as info:
++            route._reject_untrainable_model_request(_request(model_name = PLAIN))
++    assert info.value is refused
++
++
++def test_access_is_asked_for_the_repo_that_is_read(tmp_path):
++    route = _load_route_module("training_route_offline_mapped_access")
++    _cache(tmp_path, BNB)
++    asked = []
++
++    def refuse(_token, *, repo_id, is_cached, **_kw):
++        asked.append(repo_id)
++        return is_cached()
++
++    with patch.object(route, "cached_read_refused", side_effect = refuse):
++        error = _refusal(route, model_name = PLAIN, load_in_4bit = True)
++    assert error.detail["code"] == "hf_model_access_denied"
++    assert asked == [BNB]
++
++
++def test_embedding_runs_never_take_the_copy(tmp_path):
++    route = _load_route_module("training_route_offline_mapped_embedding")
++    _cache(tmp_path, BNB)
++    error = _refusal(route, model_name = PLAIN, load_in_4bit = True, is_embedding = True)
++    assert f"{PLAIN} is missing" in error.detail["message"]
++
++
++def test_an_online_start_does_not_look_for_the_copy(monkeypatch, tmp_path):
++    monkeypatch.delenv("HF_HUB_OFFLINE")
++    route = _load_route_module("training_route_online_mapped")
++    _cache(tmp_path, BNB)
++    with (
++        patch.object(route, "_remote_untrainable_model_format", return_value = None) as probe,
++        patch(
++            "core.training.training._resolve_model_snapshot",
++            side_effect = AssertionError("searched the cache"),
++        ),
++    ):
++        result = route._reject_untrainable_model_request(_request(model_name = PLAIN))
++    assert result.cached_model_pin is None
++    probe.assert_called_once()
++
++
++def test_the_worker_loads_and_scans_the_downloaded_copy(tmp_path):
++    from core.training import worker
++    from core.training.training import _apply_cache_pins, _build_training_worker_config
++
++    route = _load_route_module("training_route_offline_mapped_worker")
++    snapshot = _cache(tmp_path, BNB)
++    captured: dict = {}
++    backend = SimpleNamespace(
++        current_job_id = None,
++        is_training_active = lambda: False,
++        start_training = lambda **kwargs: captured.update(kwargs) or True,
++    )
++    with (
++        patch.object(route, "get_training_backend", return_value = backend),
++        patch.object(route, "_preflight_hf_dataset_request", return_value = None),
++        patch.object(route, "load_model_defaults", return_value = {}),
++        patch.object(route.asyncio, "to_thread", _inline_to_thread),
++        patch("utils.transformers_version.latest_tier_active_for", return_value = False),
++        patch(
++            "core.inference.get_inference_backend",
++            return_value = SimpleNamespace(active_model_name = None),
++        ),
++        patch(
++            "core.export.get_export_backend",
++            return_value = SimpleNamespace(current_checkpoint = None),
++        ),
++    ):
++        response = asyncio.run(
++            route.start_training(_request(load_in_4bit = True), current_subject = "test-user")
++        )
++    assert response.status == "queued"
++    config = _build_training_worker_config(captured)
++    _apply_cache_pins(config)
++    assert worker._verify_config_pins(config, SimpleNamespace(put = pytest.fail)) is True
++    assert (config["model_name"], config["actual_model_repo_id"]) == (PLAIN, BNB)
++    assert config["model_snapshot_path"] == snapshot
++
++    # The malware check reads the copy's own files: a pickle there still stops the load.
++    assert worker._model_load_security_error(config, snapshot, None) is None
++    (Path(snapshot) / "model.safetensors").rename(Path(snapshot) / "pytorch_model.bin")
++    assert "pickle" in worker._model_load_security_error(config, snapshot, None)["error"]
++
++
++def test_a_vision_model_is_seen_as_one_from_its_copy(tmp_path):
++    from utils.models import model_config
++
++    vlm = {"model_type": "qwen2_5_vl", "vision_config": {"depth": 2}}
++    _cache(tmp_path, VLM_BNB, config = vlm)
++    with patch.object(model_config, "cache_reads_authorized", return_value = True):
++        assert model_config.is_vision_model(VLM) is True
++        # Online the picked repo itself answers.
++        assert model_config._offline_metadata_repo(VLM) == VLM_BNB
++        _cache(tmp_path, VLM, config = vlm)
++        assert model_config._offline_metadata_repo(VLM) == VLM
+diff --git a/studio/backend/utils/models/model_config.py b/studio/backend/utils/models/model_config.py
+index 340a07b69412be5c0786122864a93e8f7a6fd5cd..0b898fb82c2d198ae64a33e6d304f69d166010df 100644
+--- a/studio/backend/utils/models/model_config.py
++++ b/studio/backend/utils/models/model_config.py
+@@ -1055,6 +1055,22 @@ def _config_json_already_cached(model_name: str, revision: Optional[str] = None)
+         return True
+ 
+ 
++def _offline_metadata_repo(model_name: str) -> str:
++    """The repo whose config and tokenizer files describe ``model_name`` offline: itself, or the downloaded copy
++    Unsloth loads in its place (either load mode: both copies are the same architecture)."""
++    if is_local_path(model_name) or _config_json_already_cached(model_name):
++        return model_name
++    try:
++        from utils.models.unsloth_mirror import cached_mirror_snapshot
++        found = cached_mirror_snapshot(model_name, True) or cached_mirror_snapshot(
++            model_name, False
++        )
++    except Exception as exc:
++        logger.debug("Could not look for a downloaded copy of '%s': %s", model_name, exc)
++        return model_name
++    return found[0] if found else model_name
++
++
+ def _build_vision_check_inline_helpers() -> str:
+     vlm_types, vlm_classes, audio_types = _detection_sets()
+     return (
+@@ -1477,6 +1493,9 @@ def _is_vision_model_or_none(
+         resolved_name = model_name
+     # Key on effective offline (kwarg OR env) so an offline probe can't poison a later lookup.
+     effective_offline = bool(local_files_only or hf_env_offline())
++    if effective_offline and revision is None:
++        resolved_name = _offline_metadata_repo(resolved_name)
++        model_name = resolved_name
+     # Uncached, so use is_vision_model(); None marks a transient failure the caller must not cache, and the code-free raw-config reader runs first.
+     if _offline_cache_read_refused(hf_token, model_name, resolved_name, effective_offline):
+         return False
+@@ -1764,6 +1783,8 @@ def detect_audio_type_checked(
+ 
+     # Key on effective offline (kwarg OR env) so an offline negative can't poison a later probe.
+     effective_offline = bool(local_files_only or hf_env_offline())
++    if effective_offline and revision is None:
++        model_name = _offline_metadata_repo(model_name)
+     audio_cpp_type = _audio_cpp_repo_audio_type(str(model_name), hf_token, effective_offline)
+     if audio_cpp_type is not None:
+         return audio_cpp_type or None, True
+diff --git a/studio/backend/utils/models/unsloth_mirror.py b/studio/backend/utils/models/unsloth_mirror.py
+index c51a4b6263cf5b1b58c73667de13d5df74b18ef3..a6b2a4410f5d6fd406e9d521861b3e313e17ce5c 100644
+--- a/studio/backend/utils/models/unsloth_mirror.py
++++ b/studio/backend/utils/models/unsloth_mirror.py
+@@ -125,3 +125,28 @@ def unsloth_public_mirror(model_name: Optional[str], load_in_4bit: bool = True)
+     if not isinstance(mirror, str) or mirror.lower() == lower:
+         return None
+     return mirror
++
++
++def cached_mirror_snapshot(
++    model_name: Optional[str], load_in_4bit: bool = True
++) -> Optional[tuple[str, str]]:
++    """``(repo, snapshot folder)`` of the repo Unsloth loads in place of ``model_name`` when all of it is on disk.
++
++    Reads the disk only, never the Hub. None on Apple Silicon, where MLX loads the picked name itself."""
++    mirror = unsloth_public_mirror(model_name, load_in_4bit)
++    if mirror is None:
++        return None
++    from core.training.training import should_use_mlx_training_backend
++
++    if should_use_mlx_training_backend():
++        return None
++    from hub.utils.hf_cache_state import iter_repo_cache_dirs, latest_snapshot_from_cache_path
++    from utils.utils import snapshot_is_loadable
++
++    for repo_dir in iter_repo_cache_dirs("model", mirror):
++        snapshot = latest_snapshot_from_cache_path(
++            str(repo_dir), "model", mirror, metadata_filenames = ("config.json",)
++        )
++        if snapshot and snapshot_is_loadable(Path(snapshot), mirror):
++            return mirror, snapshot
++    return None
