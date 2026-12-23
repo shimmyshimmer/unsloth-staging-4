@@ -31,6 +31,7 @@ from __future__ import annotations
 import calendar
 import os
 import re
+from collections import Counter
 from collections.abc import Callable
 from typing import Any, Optional
 
@@ -50,7 +51,7 @@ from core.inference.context_window import (
     prompt_budget,
     truncate_oldest_messages,
 )
-from core.inference.instruction_pin import _has_non_text_part, is_substantive
+from core.inference.instruction_pin import _FUNCTION_WORDS, _has_non_text_part, is_substantive
 from core.inference.mcp_images import is_synthetic_image_turn
 from utils.current_date_prompt_settings import strip_current_date_update_note
 
@@ -88,6 +89,8 @@ _TASK_UPDATE = re.compile(
     r"|\sinstead[.!?]?$",
     re.IGNORECASE,
 )
+_WORD = re.compile(r"[^\W\d_]+")
+_NO_SPACES = re.compile(r"[\u0e00-\u0eff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 _OPEN = "<carried_forward>"
 _CLOSE = "</carried_forward>"
 # indent for a wrapped instruction's later lines, so it stays one bullet when read back
@@ -147,6 +150,35 @@ def _neutralise(text: str) -> str:
     `</carried_forward>` cannot close the block early and turn the rest into system text.
     """
     return _DELIMITERS.sub(lambda match: match.group(0).replace("<", "‹"), text)
+
+
+def _subjects(text: str) -> list[str]:
+    """The words that can say what a request is about; pairs of characters where words have no spaces."""
+    found: list[str] = []
+    for word in _WORD.findall(text.casefold()):
+        if _NO_SPACES.search(word):
+            found += [word[at : at + 2] for at in range(len(word) - 1)]
+        elif len(word) > 2 and word not in _FUNCTION_WORDS:
+            found.append(word.removesuffix("s"))
+    return found
+
+
+def _later_about(reserved: dict[int, str], later: dict[int, str]) -> dict[int, int]:
+    """For each reserved request the newest later one on its subject: "my boat is called X" alone is
+    wrong once the boat has a new name. ``later`` is newest first."""
+    subjects = {index: _subjects(text) for index, text in later.items()}
+    about = {index: _subjects(text) for index, text in reserved.items()}
+    uses = Counter(word for words in (*about.values(), *subjects.values()) for word in set(words))
+    most = max(3, (len(about) + len(subjects)) // 4)
+    found: dict[int, int] = {}
+    for request, words in about.items():
+        for index, others in subjects.items():
+            shared = {word for word in set(words) & set(others) if uses[word] <= most}
+            # Two requests that only begin alike, "Add music" and "Add a menu", stand on their own.
+            if shared.difference(words[:1] if words[:1] == others[:1] else ()):
+                found[request] = index
+                break
+    return found
 
 
 def _pick(
@@ -277,20 +309,34 @@ def _pick(
         spend = _recent_first(spend[:-1], recent[:1]) + spend[-1:]
     # Preserve explicit changes and open work through unrelated follow-ups.
     updates = [i for i in recent[1:] if _TASK_UPDATE.search(entries[i][0])]
-    chosen = _walk(recent[:1] + spend + updates + recent[1:])
-    if len(unit) < 2:
-        return chosen
-    opening_text = _item(unit[0])[0]
-    if opening_text not in chosen:
-        return chosen
-    missing = [index for index in unit[1:] if _item(index)[0] not in chosen]
-    if not missing:
-        return chosen
-    if not any(_takeable(index) for index in missing):
-        # Missing units over budget: opening is usually the only fit; dropping it buys nothing.
-        return chosen
+    order = recent[:1] + spend + updates + recent[1:]
+    chosen = _walk(order)
+
+    def _lacks(index: int, needed: list[int]) -> bool:
+        """The request is in without one it needs. One that can never fit is not waited for."""
+        return _item(index)[0] in chosen and any(
+            _takeable(i) and _item(i)[0] not in chosen for i in needed
+        )
+
     # Whole or nothing: half a unit carries the abandoned request without its correction.
-    return _walk(_after(unit[0])) or chosen
+    if _lacks(unit[0], unit[1:]):
+        order = _after(unit[0])
+        chosen = _walk(order)
+    # Nor is a reserved request carried without the newest thing said about its subject.
+    later = _later_about({i: entries[i][0] for i in unit}, {i: entries[i][0] for i in recent})
+    # A request only said again is no change to it.
+    needs = {i: [newer] for i, newer in later.items() if entries[i][0] != entries[newer][0]}
+    owed = [newer for i, (newer,) in needs.items() if _item(i)[0] in chosen]
+    if all(_item(i)[0] in chosen for i in owed):
+        return chosen
+    order = recent[:1] + owed + order
+    needs[unit[0]] = unit[1:] + needs.get(unit[0], [])
+    while True:
+        chosen = _walk(order)
+        stale = [i for i in needs if i in order and _lacks(i, needs[i])]
+        if not stale:
+            return chosen
+        order = [i for i in order if i not in stale]
 
 
 def _select_items(
