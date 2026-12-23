@@ -63,6 +63,13 @@ def sh(cmd, name=None, check=True, env=None, cwd=None):
 def vpy(): return W / "venv" / ("Scripts/python.exe" if WIN else "bin/python")
 
 
+def bpy(): b = os.environ.get("BASE_ENV"); return Path(b) / ("Scripts/python.exe" if WIN else "bin/python") if b else None
+
+
+def base_site():
+    return sh([bpy(), "-c", "import sysconfig,torch,torchvision; print(sysconfig.get_paths()['purelib'])"]).strip().splitlines()[-1]
+
+
 def setup():
     W.mkdir(parents=True, exist_ok=True); ART.mkdir(parents=True, exist_ok=True)
     for arm in "AB":
@@ -87,9 +94,11 @@ def setup():
             b = W / "uvenv"; sh([sys.executable, "-m", "venv", b], "uvenv.log"); sh([b / "bin/python", "-m", "pip", "install", "-q", "uv"], "uvenv_pip.log"); uv = b / "bin/uv"
         u = [uv] if uv else [sys.executable, "-m", "uv"]
         sys_site = os.environ.get("SYS_SITE") == "1"   # Kaggle / Colab GPU images: keep their torch, it matches the driver
-        sh([*u, "venv", "-q", *(["--system-site-packages", "--python", sys.executable] if sys_site else ["--python", os.environ.get("PY", "3.12")]), W / "venv"], "venv.log")
+        sh([*u, "venv", "-q", *(["--system-site-packages", "--python", sys.executable] if sys_site else ["--python", str(bpy()) if bpy() else os.environ.get("PY", "3.12")]), W / "venv"], "venv.log")
         pip = [*u, "pip", "install", "-q", "--python", vpy()]
-        if not sys_site: sh([*pip, "torch==2.14.1", "torchvision", *([] if MAC else ["--index-url", "https://download.pytorch.org/whl/cpu"])], "pip_torch.log")
+        be = os.environ.get("BASE_ENV")   # an environment on this PC that has a CUDA torch: only read, never written; torch is not installed again
+        if be: (W / "no_torch.txt").write_text("".join(f"{n} ; python_version < '3'\n" for n in ("torch", "torchvision", "torchaudio"))); os.environ["UV_OVERRIDE"] = str(W / "no_torch.txt"); log("torch from", base_site())
+        if not sys_site and not be: sh([*pip, "torch==2.14.1", "torchvision", *([] if MAC else ["--index-url", f"https://download.pytorch.org/whl/{os.environ.get('TORCH_INDEX', 'cpu')}"])], "pip_torch.log")
         if sys_site and subprocess.run([str(vpy()), "-c", "import torch, torchvision; assert torch.cuda.is_available()"], capture_output=True).returncode: sh([*pip, "torch", "torchvision"], "pip_torch.log")
         r = W / "tree_A/studio/backend/requirements"
         for n, a in (("no-torch-runtime.txt", []), ("extras-no-deps.txt", ["--no-deps"]), ("studio.txt", []), ("diffusers-pin.txt", [])):
@@ -100,8 +109,9 @@ def setup():
                     if ln.strip() and not ln.strip().startswith(("#", "-")):
                         if subprocess.run([str(x) for x in (*pip, *a, ln.split(" #")[0].strip())], capture_output=True).returncode: miss.append(ln[:60])
                 log("not installed", miss)
+        if be: sh([*pip, "sympy", "networkx", "jinja2", "fsspec", "filelock", "typing_extensions", "setuptools"], "pip_torchdeps.log")
         sh([*pip, "pillow", "psutil", "numpy", "gguf", "tiktoken", "sentencepiece", "safetensors", "huggingface_hub", "hf_xet"], "pip_more.log", check=False)
-    log("SETUP", sh([vpy(), "-c", "import torch,sys;print(sys.version.split()[0],torch.__version__,torch.cuda.is_available(),torch.backends.mps.is_available())"]).strip()[-200:])
+    log("SETUP", sh([vpy(), "-c", f"import sys; sys.path += {[base_site()] if bpy() else []!r}; import torch,sys;print(sys.version.split()[0],torch.__version__,torch.cuda.is_available(),torch.backends.mps.is_available())"]).strip()[-200:])
 
 
 def smi():
@@ -156,6 +166,7 @@ class Mem(threading.Thread):
 def one(arm, cell, tag):
     c = C[cell]; out = ART / "runs"; out.mkdir(parents=True, exist_ok=True); rec = dict(arm=arm, cell=cell, tag=tag, gens=[]); tree = W / f"tree_{arm}"
     os.chdir(tree / "studio/backend"); sys.path.insert(0, os.getcwd()); lines = []
+    if bpy(): sys.path.append(base_site()); import torch; rec["torch"] = f"{torch.__version__} {torch.cuda.is_available()} {torch.__file__}"
 
     class H(logging.Handler):
         def emit(self, r):
@@ -251,8 +262,9 @@ def run():
     assert (HERE / "ref.png").exists(), f"no ref.png in {HERE}"
     for cell in cells:
         base = dict(NOSECRET, SHIP=str(HERE), PYTHONUTF8="1", UNSLOTH_IS_PRESENT="1", HF_HOME=str(W / "hf"), HF_HUB_DISABLE_TELEMETRY="1", HF_HUB_DISABLE_PROGRESS_BARS="1", W=str(W), ART=str(ART), UNSLOTH_DISABLE_AUTO_UPDATES="1")
+        if os.environ.get("SHARED_HF") == "1": base.pop("HF_HOME"); base.update({k: os.environ[k] for k in ("HF_HOME", "HF_HUB_CACHE") if os.environ.get(k)}, HF_HUB_DISABLE_IMPLICIT_TOKEN="1"); assert os.environ.get("FREE") != "1"   # a test PC: use the models it already has, delete none
         if os.environ.get("ENGINE"): base["UNSLOTH_DIFFUSION_ENGINE"] = os.environ["ENGINE"]
-        if ACC == "cuda": cuda_env(base)
+        if ACC == "cuda" and not WIN: cuda_env(base)
         if ACC == "mps": base["UNSLOTH_DIFFUSION_SD_CPP_MPS"] = "1"   # else Studio runs sd.cpp on the Mac's CPU
         if ACC == "cpu": base["GGML_VK_VISIBLE_DEVICES"] = ""   # an AMD host with a CPU torch would take the Vulkan build
 
