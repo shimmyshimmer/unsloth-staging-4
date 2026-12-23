@@ -1,2 +1,2 @@
-os=ubuntu-24.04|ACC=cpu|CELLS=refkeep,refbudget|SET=refkeep.steps=1;refkeep.px=256;refbudget.steps=2;refbudget.px=256|ORDER=AB
-os=macos-15|ACC=mps|ENGINE=sd_cpp|CELLS=klein4b,refkeep|SET=refkeep.steps=2;refkeep.px=256;klein4b.ngens=2|ORDER=AB
+os=macos-15|ACC=mps|ENGINE=sd_cpp|CELLS=klein4b|SET=klein4b.ngens=2|ORDER=ABBABAAB
+os=macos-15|ACC=mps|ENGINE=sd_cpp|CELLS=refkeep|SET=refkeep.steps=2|ORDER=ABBA
