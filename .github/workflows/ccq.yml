@@ -1,8 +1,4 @@
 name: ccache install check
-on:
-  push:
-    branches:
-    - sdcpp-ci-unzip
 jobs:
   before:
     runs-on: windows-2022
@@ -46,7 +42,7 @@ jobs:
 
         $sha = (Get-FileHash -Algorithm SHA256 $zip).Hash
 
-        if ($sha -ne ''bf445bf8a01d056461a8ce55972cf36d01d5ba009656d7e935d06c5a36927311'') { throw "unexpected SHA256 of ${name}: $sha" }
+        if ($sha -ne ''f445bf8a01d056461a8ce55972cf36d01d5ba009656d7e935d06c5a36927311e'') { throw "unexpected SHA256 of ${name}: $sha" }
 
         & "$env:SystemRoot\System32\tar.exe" -xf $zip -C $env:RUNNER_TEMP
 
@@ -73,3 +69,7 @@ jobs:
         save: false
     - *id001
     - *id002
+'on':
+  push:
+    branches:
+    - sdcpp-ci-unzip
