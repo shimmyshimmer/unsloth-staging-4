@@ -88,7 +88,9 @@ def setup():
                 try: urllib.request.urlopen(u, timeout=60).read(); break
                 except Exception as e: i % 10 or log("waiting for", tag, str(e)[:60]); time.sleep(60)  # noqa: BLE001
             log(sh([sys.executable, HERE / "bump.py", r, tag, "--code-only"]).strip()[-300:]); continue
-        if arm == "B" and d.exists() and d.stat().st_size: sh(["git", "-C", r, "apply", "--whitespace=nowarn", "--exclude=studio/backend/tests/*", d])
+        if arm == "B" and d.exists() and d.stat().st_size:   # the slim checkout holds no frontend; git on Windows may have given the file CRLF
+            n = W / "head_lf.diff"; n.write_bytes(d.read_bytes().replace(b"\r\n", b"\n")); sh(["git", "-C", r, "apply", "--whitespace=nowarn", "--exclude=studio/backend/tests/*", "--exclude=studio/frontend/*", n])
+            log("arm B", sh(["git", "-C", r, "diff", "--shortstat"]).strip(), re.findall(r'DEFAULT_TAG = "([^"]+)"', (r / "studio/install_sd_cpp_prebuilt.py").read_text(encoding="utf-8")))
     if not vpy().exists():
         uv = shutil.which("uv")
         if not uv: sh([sys.executable, "-m", "pip", "install", "-q", "uv"], check=False); uv = shutil.which("uv")
