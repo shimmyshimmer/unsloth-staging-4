@@ -18,6 +18,7 @@ REFKEEP = [dict(prompt="make it night, with a full moon", seed=42), dict(prompt=
 PLAIN = [dict(prompt=FOX, seed=42), dict(prompt=NOOK, seed=43), dict(prompt=MARKET, seed=44)]
 C = {
     "zimage": dict(repo="unsloth/Z-Image-Turbo-GGUF", gguf="z-image-turbo-Q4_K_M.gguf", steps=8, guidance=0.0, px=512, gens=PLAIN),
+    "zimage_m1": dict(repo="unsloth/Z-Image-Turbo-GGUF", gguf="z-image-turbo-Q3_K_M.gguf", steps=6, guidance=0.0, px=384, once=True, gens=PLAIN[:1]),   # GitHub's virtual M1 has 7 GB
     "brackets": dict(repo="unsloth/Z-Image-Turbo-GGUF", gguf="z-image-turbo-Q4_K_M.gguf", steps=4, guidance=0.0, px=512, once=True,
                      gens=[dict(prompt=BR, seed=42), dict(prompt="Poster title DAYBREAK in gold letters", seed=42)]),
     "klein3": dict(repo="unsloth/flux-3-image-klein-GGUF", gguf="flux-3-image-klein-Q4_K_M.gguf", steps=16, guidance=1.0, px=512, gens=PLAIN),
@@ -237,6 +238,8 @@ def one(arm, cell, tag):
                                     decode_s=tk(r"decode_first_stage completed, taking ([0-9.]+) ?(m?s)"), encode_s=tk(r"encode_first_stage completed, taking ([0-9.]+) ?(m?s)"), sha=hashlib.sha256(im.tobytes()).hexdigest()[:16]))
         import collections   # weights the build repacked, by kernel: no q4_K here means the tiled Q4_K kernel ran
         rec["repack"] = dict(collections.Counter(k for _, m in lines for k in re.findall(r"repack tensor \S+ with (\w+)", m)))
+        ld = [(float(b), float(q)) for _, m in lines for b, q in re.findall(r"loading tensors completed, taking ([0-9.]+)s \(read: ([0-9.]+)s", m)]; rec["loads"] = [len(ld), sum(0.195 <= b < 0.225 for b, _ in ld), round(sum(b for b, _ in ld), 1)]   # all, those that slept out the 0.2 s, seconds
+        rec["segments"] = max([int(n) for _, m in lines for n in re.findall(r"using (\d+) segments", m)] or [0])
         rec["lora_lines"] = [m[:200] for _, m in lines if re.search(r"lora", m, re.I)][-4:]
         rec["devs"] = [m[:200] for _, m in lines if re.search(r"libggml-cpu-|ggml-cpu-\w+\.dll|ggml_vulkan: \d|CUDA\d|MTL0|system_info|backend from", m)][:8]
         eng.unload()
@@ -281,7 +284,7 @@ def run():
         for i, a in enumerate(order[:2] if C[cell].get("once") else order):
             if time.time() - T0 > BUDGET: log("BUDGET reached: not run", cell, order[i:]); bad += 1; break
             bad += bool(go(a, f"r{i}"))
-        if os.environ.get("KILL") and cell.startswith("klein4b"): bad += bool(go("B", "k0", dict(x.split("=", 1) for x in os.environ["KILL"].split(","))))   # the new build with a kernel switched off: old speed and old picture = the kernel ran in the B runs
+        if os.environ.get("KILL") and cell in os.environ.get("KILL_CELLS", "klein4b").split(","): bad += bool(go("B", "k0", dict(x.split("=", 1) for x in os.environ["KILL"].split(","))))   # the new build with a kernel switched off: old speed and old picture = the kernel ran in the B runs
         if os.environ.get("FREE") == "1":
             nxt = {C[x]["repo"] for x in cells[cells.index(cell) + 1:]}
             if C[cell]["repo"] not in nxt:
@@ -302,11 +305,29 @@ def report():
                         *((k, (lambda r, k=k: r["peak"].get(k))) for k in ("anon_mb", "rss_mb", "gpu_mb", "gpu0_mb", "gpu1_mb"))):
             a, b = f("A", g), f("B", g)
             if a and b and (max(a) or max(b)): print(f"TABLE {cell:12s} {name:9s} A {a} B {b} B/A {st.mean(b)/st.mean(a) if st.mean(a) else 0:.3f}", flush=True)
+    for cell in dict.fromkeys(r["cell"] for r in rows):   # the VAE's direct convolution on a Mac: both sides must say vae=on
+        print("CONV", cell, {x: sorted({(re.findall(r"--conv-direct (\S+)", v) or ["none"])[0] for r in rows if r["cell"] == cell and r["arm"] == x for v in r.get("argv") or []}) for x in "AB"}, flush=True)
+    for cell in dict.fromkeys(r["cell"] for r in rows):   # weight loads that took 0.20 to 0.22 s: the sleep that R17l removes
+        print("LOADS", cell, {x: [dict(zip(("loads", "at_0.2s", "sum_s"), r["loads"]), segments=r.get("segments")) for r in rows if r["cell"] == cell and r["arm"] == x and r["tag"][0] == "r" and r.get("loads")] for x in "AB"}, flush=True)
     for r in rows:
         if r["tag"] == "k0" and "error" not in r:
             m = {x: [round(y["gens"][0]["te_s"] or 0, 2) for y in rows if y["cell"] == r["cell"] and y["arm"] == x and y["tag"][0] == "r" and "error" not in y] for x in "AB"}; h = {x: {y["gens"][0]["sha"] for y in rows if y["cell"] == r["cell"] and y["arm"] == x and y["tag"][0] == "r" and "error" not in y} for x in "AB"}
-            print("KILL", r["cell"], os.environ.get("KILL"), "| text encoder s, new prompt: old", m["A"], "new", m["B"], "new switched off", r["gens"][0]["te_s"], "| picture switched off = old:", {r["gens"][0]["sha"]} == h["A"], "| new = old:", h["A"] == h["B"], flush=True)
+            D = lambda x: [round(y["gens"][0]["decode_s"] or 0, 2) for y in rows if y["cell"] == r["cell"] and y["arm"] == x and y["tag"][0] == "r" and "error" not in y]  # noqa: E731, B023
+            print("KILL", r["cell"], os.environ.get("KILL"), "| text encoder s, new prompt: old", m["A"], "new", m["B"], "new switched off", r["gens"][0]["te_s"], "| decode s: old", D("A"), "new", D("B"), "new switched off", r["gens"][0]["decode_s"], "| picture switched off = old:", {r["gens"][0]["sha"]} == h["A"], "| new = old:", h["A"] == h["B"], flush=True)
     print("PSNR", (ART / "psnr.json").read_text() if (ART / "psnr.json").exists() else None, flush=True)
+
+
+def bar(gpu, cpu):
+    """old and new GPU pictures against the same picture made on the CPU (old build): the bar of sd.cpp #137. Dirs = two ART folders with the same cells and steps."""
+    import numpy as np
+    from PIL import Image
+    im = lambda q: np.asarray(Image.open(q).convert("RGB")).astype(float); db = lambda a, b: 99.0 if not (m := ((a - b) ** 2).mean()) else round(float(10 * np.log10(65025 / m)), 2); d = []  # noqa: E731
+    first = lambda f, c, x, i: next(iter(sorted((Path(f) / "runs").glob(f"{c}_r?{x}_{i}.png"))), None)  # noqa: E731
+    for q in sorted((Path(cpu) / "runs").glob("*_r?A_*.png")):
+        c, i = re.fullmatch(r"(.+)_r\dA_(\d+)", q.stem).groups(); o, n, cn = first(gpu, c, "A", i), first(gpu, c, "B", i), first(cpu, c, "B", i)
+        if o is None or n is None: continue
+        r = im(q); a, b = db(im(o), r), db(im(n), r); d.append(b - a); print("BAR", c, i, "old to CPU", a, "new to CPU", b, "difference", round(b - a, 2), "| new to old", db(im(n), im(o)), "| CPU pictures old = new:", cn is not None and db(im(cn), r) == 99.0, flush=True)
+    print("BAR pictures", len(d), "mean difference", round(sum(d) / len(d), 2) if d else None, "largest loss", round(min(d), 2) if d else None, flush=True)
 
 
 def psnr():
@@ -325,6 +346,8 @@ def psnr():
 if __name__ == "__main__":
     m = sys.argv[1] if len(sys.argv) > 1 else "run"
     if m == "one": one(*sys.argv[2:5])
+    if m == "bar": sys.exit(subprocess.run([str(vpy()), str(Path(__file__).resolve()), "bar_", *sys.argv[2:4]]).returncode)
+    if m == "bar_": bar(*sys.argv[2:4]); sys.exit(0)
     elif m == "setup": setup()
     elif m == "psnr": psnr()
     else: sys.exit(run())

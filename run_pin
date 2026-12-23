@@ -1,2 +1,7 @@
-os=ubuntu-24.04-arm|ACC=cpu|CELLS=klein4b|SET=klein4b.ngens=1|KILL=GGML_CPU_ARM_BF16_MMLA=0|ORDER=AB
-os=windows-11-arm|ACC=cpu|CELLS=klein4b|SET=klein4b.ngens=1|KILL=GGML_CPU_ARM_BF16_MMLA=0|ORDER=AB
+os=ubuntu-24.04-arm|ACC=cpu|CELLS=klein4b,brackets|SET=klein4b.ngens=2;brackets.steps=2|KILL=GGML_CPU_ARM_BF16_MMLA=0
+os=ubuntu-24.04-arm|ACC=cpu|CELLS=zimage|SET=zimage.ngens=2;zimage.steps=4
+os=windows-11-arm|ACC=cpu|CELLS=klein4b|SET=klein4b.ngens=2|KILL=GGML_CPU_ARM_BF16_MMLA=0
+os=windows-2022|ACC=cpu|CELLS=zimage|SET=zimage.ngens=2;zimage.steps=3|ORDER=ABBABAAB
+os=ubuntu-24.04|ACC=cpu|CELLS=klein3,klein3_q8|SET=klein3.ngens=2;klein3.steps=4;klein3_q8.steps=4|ORDER=ABBABAAB|FREE=1
+os=ubuntu-24.04|ACC=cpu|CELLS=zimage,zimage_bf16,brackets|SET=zimage.ngens=2;zimage.steps=4;zimage_bf16.ngens=2;zimage_bf16.steps=4;brackets.steps=2|FREE=1
+os=macos-15|ACC=cpu|ENGINE=sd_cpp|CELLS=klein4b,zimage_m1|SET=klein4b.ngens=2;zimage_m1.ngens=1|ORDER=AB

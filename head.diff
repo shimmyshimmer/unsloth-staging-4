@@ -1,0 +1,874 @@
+diff --git a/studio/backend/core/inference/sd_cpp_args.py b/studio/backend/core/inference/sd_cpp_args.py
+index 38f4c4ac509..d87ab7134b4 100644
+--- a/studio/backend/core/inference/sd_cpp_args.py
++++ b/studio/backend/core/inference/sd_cpp_args.py
+@@ -334,65 +334,56 @@ def rejected_conv_direct_mode(
+ # ``=force`` skips the build check. Apple Silicon only: Intel Metal CONV_2D was ~5x slower and tripped the watchdog.
+ METAL_VAE_CONV_DIRECT_ENV = "UNSLOTH_SD_CPP_METAL_VAE_CONV_DIRECT"
+ METAL_VAE_CONV_DIRECT_MODE = "off,vae=on"
+-# Unsloth prebuilts carrying the implicit GEMM Metal CONV_2D. Every later sd.cpp master build (> 982) does too.
+-METAL_IMPLICIT_GEMM_CONV_TAGS = frozenset(
+-    {
+-        "master-982-0518b34-u9455ee1",
+-        "master-982-0518b34-u6bc0f39",
+-        "master-982-0518b34-ub6ed0ee",
+-        "master-982-0518b34-u9213d05",
+-        "master-982-0518b34-u626b0cc",
+-        "master-982-0518b34-uf22ff38",
+-        "master-982-0518b34-u0c69df2",
+-        "master-982-0518b34-ue027360",
+-        "master-982-0518b34-udcf9aa9",
+-        "master-982-0518b34-ucfeb012",
+-        "master-982-0518b34-u22b601f",
+-        "master-982-0518b34-ub8ee94c",
+-    }
++# Unsloth releases on sd.cpp master-982, oldest first, up to the last one that lacks a feature checked below. A release
++# that is not listed is newer and has them all, so a new pin needs no entry here.
++_FORK_982_RELEASES = (
++    "d331c66",
++    "aba3a1c",
++    "ba6ac30",
++    "a575c4b",
++    "eb0e729",
++    "67cba2c",
++    "b627f20",
++    "2217753",
++    "27b9ddc",
++    "9455ee1",
++    "e9c73ec",
++    "6bc0f39",
++    "b6ed0ee",
++    "9213d05",
++    "fb9acea",
++    "626b0cc",
++    "f22ff38",
++    "c4b0713",
++    "0c69df2",
++    "e027360",
+ )
+-METAL_IMPLICIT_GEMM_CONV_MIN_BUILD = 983
+ 
+ 
+-def metal_implicit_gemm_conv(binary: Optional[str]) -> bool:
+-    """True when ``binary`` is an Unsloth prebuilt (``-u<id>`` tag recorded by the installer) carrying the implicit GEMM
+-    Metal CONV_2D: an allowlisted tag, or an sd.cpp master build past 982. Fails closed on an unrecorded binary
+-    (``SD_CLI_PATH``, PATH, a source build), an upstream tag, or an older Unsloth prebuilt."""
++def _fork_release_since(binary: Optional[str], first: str) -> bool:
++    """True when ``binary`` is an Unsloth prebuilt (``-u<id>`` tag recorded by the installer) of release ``first`` or
++    newer. Fails closed on an unrecorded binary (``SD_CLI_PATH``, PATH, a source build) and on an upstream tag."""
+     import re
+ 
+     tag = _installed_sd_cpp_tag(str(binary)) if binary else None
+-    if not tag or not re.search(r"-u[0-9a-f]+$", tag):
+-        return False
+-    if tag in METAL_IMPLICIT_GEMM_CONV_TAGS:
+-        return True
++    m = re.search(r"-u([0-9a-f]+)$", tag or "")
+     build = sd_cpp_build_number(tag)
+-    return build is not None and build >= METAL_IMPLICIT_GEMM_CONV_MIN_BUILD
+-
+-
+-# Unsloth prebuilts whose Vulkan --offload-to-cpu keeps offloaded weights in pageable RAM, not GTT
+-# (unslothai/stable-diffusion.cpp#106, upstream #2450). Older pins keep them in GTT.
+-VULKAN_PAGEABLE_OFFLOAD_TAGS = frozenset(
+-    {
+-        "master-982-0518b34-u6bc0f39",
+-        "master-982-0518b34-ub6ed0ee",
+-        "master-982-0518b34-u9213d05",
+-        "master-982-0518b34-u626b0cc",
+-        "master-982-0518b34-uf22ff38",
+-        "master-982-0518b34-u0c69df2",
+-        "master-982-0518b34-ue027360",
+-        "master-982-0518b34-udcf9aa9",
+-        "master-982-0518b34-ucfeb012",
+-        "master-982-0518b34-u22b601f",
+-        "master-982-0518b34-ub8ee94c",
+-    }
+-)
++    if m is None or build is None:
++        return False
++    if build != 982:
++        return build > 982
++    return m[1] not in _FORK_982_RELEASES[: _FORK_982_RELEASES.index(first)]
++
++
++def metal_implicit_gemm_conv(binary: Optional[str]) -> bool:
++    """Whether ``binary`` carries the implicit GEMM Metal CONV_2D (unslothai/stable-diffusion.cpp#103)."""
++    return _fork_release_since(binary, "9455ee1")
+ 
+ 
+ def vulkan_pageable_offload(binary: Optional[str]) -> bool:
+-    """True when ``binary`` is an allowlisted Unsloth prebuilt that keeps Vulkan-offloaded weights in pageable RAM.
+-    Fails closed on an unrecorded binary (``SD_CLI_PATH``, PATH, a source build) or any other tag."""
+-    tag = _installed_sd_cpp_tag(str(binary)) if binary else None
+-    return bool(tag) and tag in VULKAN_PAGEABLE_OFFLOAD_TAGS
++    """Whether ``binary``'s Vulkan --offload-to-cpu keeps offloaded weights in pageable RAM, not GTT
++    (unslothai/stable-diffusion.cpp#106, upstream #2450)."""
++    return _fork_release_since(binary, "6bc0f39")
+ 
+ 
+ def metal_vae_conv_direct_decision(
+@@ -1143,15 +1134,6 @@ WHOLE_VAE_DECODE_MIB: dict[str, tuple[tuple[int, int], ...]] = {
+ }
+ # Query-chunked VAE attention (unslothai/stable-diffusion.cpp#113). FLUX.1 shares the mid block, measured on FLUX.2 klein.
+ # Vulkan rows price unified memory as VRAM + RAM buffers (Windows' 2 GiB buffer cap keeps upsample tensors in RAM).
+-VAE_ATTN_CHUNKED_TAGS = frozenset(
+-    {
+-        "master-982-0518b34-ue027360",
+-        "master-982-0518b34-udcf9aa9",
+-        "master-982-0518b34-ucfeb012",
+-        "master-982-0518b34-u22b601f",
+-        "master-982-0518b34-ub8ee94c",
+-    }
+-)
+ _FLUX2_VAE_WHOLE_MIB_CHUNKED = ((2048, 11264), (1536, 6336))
+ _FLUX1_VAE_WHOLE_MIB_CHUNKED = ((2048, 11264), (1536, 6336))
+ WHOLE_VAE_DECODE_MIB_CHUNKED: dict[str, tuple[tuple[int, int], ...]] = {
+@@ -1174,9 +1156,9 @@ CPU_WHOLE_VAE_MARGIN = 1.3
+ 
+ 
+ def vae_attn_chunked(binary: Optional[str]) -> bool:
+-    """Allowlisted Unsloth prebuilts only; unrecorded binaries (SD_CLI_PATH, PATH, source builds) fail closed."""
+-    tag = _installed_sd_cpp_tag(str(binary)) if binary else None
+-    return bool(tag) and tag in VAE_ATTN_CHUNKED_TAGS
++    """Whether ``binary`` splits VAE attention into chunks. Unrecorded binaries (SD_CLI_PATH, PATH, source builds) fail
++    closed."""
++    return _fork_release_since(binary, "e027360")
+ 
+ 
+ def whole_vae_tiles(
+diff --git a/studio/backend/core/inference/sd_cpp_backend.py b/studio/backend/core/inference/sd_cpp_backend.py
+index 55f81988dd1..152f33d2b85 100644
+--- a/studio/backend/core/inference/sd_cpp_backend.py
++++ b/studio/backend/core/inference/sd_cpp_backend.py
+@@ -726,6 +726,24 @@ def sd_cpp_supports_sage_attn(binary: Optional[str]) -> bool:
+     return text is not None and "--sage-attn" in text
+ 
+ 
++# Builds whose --prompt help says so give LLM text encoders the prompt as typed; older ones weight it for every model.
++_LITERAL_LLM_PROMPT_HELP = "LLM text encoders read it as typed"
++LLM_PROMPT_WEIGHTS_ENV = "SD_LLM_PROMPT_WEIGHTS"
++# sd.cpp has always sent these the prompt as typed.
++_NEVER_WEIGHTED_FAMILIES = frozenset({"moss-image", "minimax-h3-image"})
++
++
++def sd_cpp_weights_prompt(family: Any, binary: Optional[str]) -> bool:
++    """Whether ``binary`` reads (word:1.2), [word] and BREAK in this family's prompts as weights, not as text."""
++    if getattr(family, "name", None) in _NEVER_WEIGHTED_FAMILIES:
++        return False
++    slots = {entry[2] for entry in getattr(family, "sd_cpp_text_encoders", ())}
++    if not slots & {"llm", "qwen2vl"} or os.environ.get(LLM_PROMPT_WEIGHTS_ENV) == "1":
++        return True
++    text = _sd_cpp_probe_output(binary, "--help") if binary else None
++    return text is None or _LITERAL_LLM_PROMPT_HELP not in text
++
++
+ def sd_cpp_lists_accelerator_device(binary: Optional[str]) -> bool:
+     """Unreadable output does not mean no GPU; only a CPU-only listing or no binary returns False."""
+     if not binary:
+@@ -3852,8 +3870,6 @@ _UNREAD_LOADING_CARD = object()
+ class SdCppDiffusionBackend:
+     """Native sd.cpp backend with the diffusers ``DiffusionBackend`` method surface."""
+ 
+-    # sd.cpp parses A1111 attention syntax ((word:1.2), [word]) in every prompt; it cannot be turned off.
+-    parses_prompt_attention = True
+     # Class-level defaults so an instance built with ``__new__`` answers before any load ran.
+     _loading_cards = None
+     _committed_loading_card: Optional[str] = None
+@@ -3987,6 +4003,16 @@ class SdCppDiffusionBackend:
+             self._resolved_accelerator(card), self._loading_family, card
+         )
+ 
++    @property
++    def parses_prompt_attention(self) -> bool:
++        """Whether the loaded model's prompts go through sd.cpp's A1111 attention syntax, which has no off switch per
++        request. True with nothing loaded: older builds do so for every model."""
++        state = getattr(self, "_state", None)
++        if state is None:
++            return True
++        binary = getattr(state.server, "binary", None) or getattr(self._engine, "binary", None)
++        return sd_cpp_weights_prompt(state.family, binary)
++
+     def _resolve_engine(self) -> SdCppEngine:
+         """The SdCppEngine, installing the binary on first use. Raises if unusable."""
+         if self._engine is not None and self._engine.is_available():
+@@ -6781,6 +6807,7 @@ class SdCppDiffusionBackend:
+             "prompt_hint": state.family.prompt_hint,
+             # "server" = resident sd-server (load once); "oneshot" = legacy per-image sd-cli.
+             "native_mode": state.mode,
++            "parses_prompt_attention": self.parses_prompt_attention,
+             # txt2img always; reference and edit only where this build and its loaded assets run them.
+             "workflows": workflows,
+             "conditioning": conditioning,
+diff --git a/studio/backend/core/inference/video_minimax_h3.py b/studio/backend/core/inference/video_minimax_h3.py
+index a73b1e87283..a5834cf3870 100644
+--- a/studio/backend/core/inference/video_minimax_h3.py
++++ b/studio/backend/core/inference/video_minimax_h3.py
+@@ -2137,7 +2137,7 @@ def h3_native_render_flags(
+ 
+ # --offload-to-cpu pins GPU-run weights in the device host buffer (GTT on Vulkan/radv, capped by TTM pages_limit,
+ # overflow = "device lost"); --clip-on-cpu modules use plain RAM. Measured Q4_K, 864x480x124: 31.35 vs 15.49 GiB pinned.
+-# Prebuilts in sd_cpp_args.VULKAN_PAGEABLE_OFFLOAD_TAGS keep them in pageable RAM instead (pageable_offload below).
++# Prebuilts that pass sd_cpp_args.vulkan_pageable_offload keep them in pageable RAM instead (pageable_offload below).
+ H3_NATIVE_PINNED_MARGIN_BYTES = 1 << 30
+ # sd-cli's own host use beyond the weights (CPU compute buffers, decoded frames, audio), and Studio itself.
+ H3_NATIVE_HOST_OVERHEAD_BYTES = 3 << 30
+diff --git a/studio/backend/models/inference.py b/studio/backend/models/inference.py
+index 3ea540f27b1..cdf6d1e91d8 100644
+--- a/studio/backend/models/inference.py
++++ b/studio/backend/models/inference.py
+@@ -7096,6 +7096,11 @@ class DiffusionStatusResponse(BaseModel):
+         description = "Native sd.cpp execution mode: server (resident sd-server) | oneshot "
+         "(per-image sd-cli) | null (diffusers engine)",
+     )
++    parses_prompt_attention: Optional[bool] = Field(
++        None,
++        description = "Native sd.cpp engine only: whether it reads (word:1.2) and [word] in the loaded model's prompts "
++        "as weights (true) or as plain text (false). Null on the other engines and when nothing is loaded.",
++    )
+     fallback_reason: Optional[str] = Field(
+         None,
+         description = "Why diffusers was chosen over the native sd.cpp engine (null when none)",
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index 6f75a40a6a2..c746bb83555 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -59600,10 +59600,10 @@ def _sd_controls_kwargs(generate: Any, request: Any) -> dict:
+     if controls.prompt_weighting is False and getattr(
+         getattr(generate, "__self__", None), "parses_prompt_attention", False
+     ):
+-        # sd.cpp reads (word:1.5) itself, so the prompt would still render weighted.
++        # sd.cpp reads (word:1.5) itself for this model, so the prompt would still render weighted.
+         raise ValueError(
+             "Turning prompt weighting off is supported on the diffusers engine only: the native "
+-            "sd.cpp engine always reads (word:1.2) attention syntax."
++            "sd.cpp engine always reads (word:1.2) attention syntax for this model."
+         )
+     return {}
+ 
+diff --git a/studio/backend/tests/test_diffusion_more_families.py b/studio/backend/tests/test_diffusion_more_families.py
+index 87f5de4d1c9..45f3774318a 100644
+--- a/studio/backend/tests/test_diffusion_more_families.py
++++ b/studio/backend/tests/test_diffusion_more_families.py
+@@ -761,7 +761,7 @@ def test_the_pinned_prebuilt_is_one_that_can_load_qwen_image_21():
+     module = importlib.util.module_from_spec(spec)
+     spec.loader.exec_module(module)
+ 
+-    assert module.DEFAULT_TAG == "master-982-0518b34-ub8ee94c", (
++    assert module.DEFAULT_TAG == "master-982-0518b34-u8eda82b", (
+         "the pinned prebuilt must be one built from a tree carrying Qwen-Image-2.1, FLUX.3 and MOSS-Image; "
+         f"{module.DEFAULT_TAG} is not"
+     )
+diff --git a/studio/backend/tests/test_diffusion_sd_controls.py b/studio/backend/tests/test_diffusion_sd_controls.py
+index 9b239c409fc..522c0f82c51 100644
+--- a/studio/backend/tests/test_diffusion_sd_controls.py
++++ b/studio/backend/tests/test_diffusion_sd_controls.py
+@@ -647,6 +647,62 @@ def test_route_refuses_weighting_off_on_an_engine_that_parses_attention():
+     )
+ 
+ 
++_NEW_HELP = "-p, --prompt <string>  the prompt to render (LLM text encoders read it as typed, SD_LLM_PROMPT_WEIGHTS=1 ..."
++
++
++@pytest.mark.parametrize(
++    ("family", "old", "new"),
++    [
++        ("z-image", True, False),
++        ("flux.2-klein", True, False),
++        ("flux.2-dev", True, False),
++        ("flux.3-klein", True, False),
++        ("qwen-image", True, False),
++        ("qwen-image-edit", True, False),
++        ("qwen-image-2.1", True, False),
++        ("krea-2", True, False),
++        ("flux.1", True, True),
++        ("flux.1-kontext", True, True),
++        ("moss-image", False, False),
++        ("minimax-h3-image", False, False),
++    ],
++)
++def test_native_prompt_weighting_follows_the_model_and_the_engine_build(
++    monkeypatch, family, old, new
++):
++    from core.inference import sd_cpp_backend as bk
++    from core.inference.diffusion_families import _FAMILIES
++    from routes.inference import _sd_controls_kwargs
++
++    fam = next(f for f in _FAMILIES if f.name == family)
++    off = SimpleNamespace(
++        prompt_weighting = False,
++        clip_skip = None,
++        cfg_rescale = None,
++        variation_seed = None,
++        variation_strength = None,
++    )
++    monkeypatch.delenv("SD_LLM_PROMPT_WEIGHTS", raising = False)
++    native = bk.SdCppDiffusionBackend.__new__(bk.SdCppDiffusionBackend)
++    native._engine = SimpleNamespace(binary = "sd-cli")
++    native._state = SimpleNamespace(family = fam, server = None)
++    for help_text, weights in (
++        ("--prompt  the prompt to render", old),
++        (None, old),
++        (_NEW_HELP, new),
++    ):
++        monkeypatch.setattr(bk, "_sd_cpp_probe_output", lambda *a, _t = help_text: _t)
++        assert native.parses_prompt_attention is weights
++        if weights:
++            with pytest.raises(ValueError, match = "for this model"):
++                _sd_controls_kwargs(native.generate, off)
++        else:
++            assert _sd_controls_kwargs(native.generate, off) == {}
++    # The engine's own switch brings the weights back, except where it never had them.
++    monkeypatch.setenv("SD_LLM_PROMPT_WEIGHTS", "1")
++    assert native.parses_prompt_attention is old
++
++
+ def test_infotext_names_follow_webui():
+     from core.inference.image_gallery import _params_text
+ 
+diff --git a/studio/backend/tests/test_h3_native_pageable_offload.py b/studio/backend/tests/test_h3_native_pageable_offload.py
+index e57e049e4ef..5802973db1a 100644
+--- a/studio/backend/tests/test_h3_native_pageable_offload.py
++++ b/studio/backend/tests/test_h3_native_pageable_offload.py
+@@ -17,7 +17,8 @@ GIB = 1024**3
+ # The published unsloth/MiniMax-H3-GGUF sizes: Q4_K denoiser, Q4_K_M encoder, video + audio VAE.
+ Q4 = dict(dit_bytes = int(10.64 * GIB), te_bytes = int(16.97 * GIB), vae_bytes = int(5.41 * GIB))
+ AUTO = ("--offload-to-cpu", "--diffusion-fa", "--max-vram", "-1")
+-NEW_PIN = "master-982-0518b34-ub8ee94c"
++NEW_PIN = "master-982-0518b34-u8eda82b"
++PREVE_PIN = "master-982-0518b34-ub8ee94c"
+ PREVD_PIN = "master-982-0518b34-u22b601f"
+ PREVC_PIN = "master-982-0518b34-ucfeb012"
+ PREVM_PIN = "master-982-0518b34-udcf9aa9"
+@@ -146,10 +147,10 @@ def _clear_tag_cache():
+     sd_cpp_args._installed_sd_cpp_tag.cache_clear()
+ 
+ 
+-def test_only_the_allowlisted_prebuilt_is_pageable(tmp_path):
+-    assert NEW_PIN in sd_cpp_args.VULKAN_PAGEABLE_OFFLOAD_TAGS
++def test_prebuilts_since_the_change_are_pageable(tmp_path):
+     vulkan_pageable_offload = sd_cpp_args.vulkan_pageable_offload
+     assert vulkan_pageable_offload(_install(tmp_path, NEW_PIN)) is True
++    assert vulkan_pageable_offload(_install(tmp_path, PREVE_PIN)) is True
+     assert vulkan_pageable_offload(_install(tmp_path, PREVD_PIN)) is True
+     assert vulkan_pageable_offload(_install(tmp_path, PREVC_PIN)) is True
+     assert vulkan_pageable_offload(_install(tmp_path, PREVM_PIN)) is True
+diff --git a/studio/backend/tests/test_sd_cpp_args.py b/studio/backend/tests/test_sd_cpp_args.py
+index 7bf941d2a70..758dbdd6483 100644
+--- a/studio/backend/tests/test_sd_cpp_args.py
++++ b/studio/backend/tests/test_sd_cpp_args.py
+@@ -1141,6 +1141,7 @@ def _all_builders(binary, extra_args = None):
+ @pytest.mark.parametrize(
+     "tag, expected",
+     [
++        ("master-982-0518b34-u8eda82b", True),
+         ("master-982-0518b34-ub8ee94c", True),
+         ("master-982-0518b34-u22b601f", True),
+         ("master-982-0518b34-ucfeb012", True),
+@@ -1224,7 +1225,7 @@ def _cpu_install(
+     binary = root / "bin" / "sd-cli"
+     binary.write_text("")
+     (root / ".unsloth-sd-cpp-install.json").write_text(
+-        json.dumps({"tag": "master-982-0518b34-ub8ee94c", "accelerator": accelerator})
++        json.dumps({"tag": "master-982-0518b34-u8eda82b", "accelerator": accelerator})
+     )
+     for fn in (
+         _sd_cpp_args_module._installed_sd_cpp_tag,
+diff --git a/studio/backend/tests/test_sd_cpp_cuda_cpu_torch.py b/studio/backend/tests/test_sd_cpp_cuda_cpu_torch.py
+index 33eb6e2f303..c065c7fefc6 100644
+--- a/studio/backend/tests/test_sd_cpp_cuda_cpu_torch.py
++++ b/studio/backend/tests/test_sd_cpp_cuda_cpu_torch.py
+@@ -247,29 +247,29 @@ def test_selection_installs_the_cuda_build(monkeypatch):
+ 
+ 
+ _PINNED_RELEASE_ASSETS = [
+-    "sd-master-982-0518b34-ub8ee94c-bin-Linux-Ubuntu-22.04-x86_64-cuda12.zip",
+-    "sd-master-982-0518b34-ub8ee94c-bin-Linux-Ubuntu-22.04-x86_64-cuda13.zip",
+-    "sd-master-982-0518b34-ub8ee94c-bin-Linux-Ubuntu-22.04-x86_64-vulkan.zip",
+-    "sd-master-982-0518b34-ub8ee94c-bin-Linux-Ubuntu-22.04-x86_64.zip",
+-    "sd-master-982-0518b34-ub8ee94c-bin-Linux-Ubuntu-24.04-aarch64.zip",
+-    "sd-master-982-0518b34-ub8ee94c-bin-win-cpu-arm64.zip",
+-    "sd-master-982-0518b34-ub8ee94c-bin-win-cpu-x64.zip",
+-    "sd-master-982-0518b34-ub8ee94c-bin-win-cuda12-x64.zip",
+-    "sd-master-982-0518b34-ub8ee94c-bin-win-cuda13-x64.zip",
+-    "sd-master-982-0518b34-ub8ee94c-bin-win-vulkan-x64.zip",
++    "sd-master-982-0518b34-u8eda82b-bin-Linux-Ubuntu-22.04-x86_64-cuda12.zip",
++    "sd-master-982-0518b34-u8eda82b-bin-Linux-Ubuntu-22.04-x86_64-cuda13.zip",
++    "sd-master-982-0518b34-u8eda82b-bin-Linux-Ubuntu-22.04-x86_64-vulkan.zip",
++    "sd-master-982-0518b34-u8eda82b-bin-Linux-Ubuntu-22.04-x86_64.zip",
++    "sd-master-982-0518b34-u8eda82b-bin-Linux-Ubuntu-24.04-aarch64.zip",
++    "sd-master-982-0518b34-u8eda82b-bin-win-cpu-arm64.zip",
++    "sd-master-982-0518b34-u8eda82b-bin-win-cpu-x64.zip",
++    "sd-master-982-0518b34-u8eda82b-bin-win-cuda12-x64.zip",
++    "sd-master-982-0518b34-u8eda82b-bin-win-cuda13-x64.zip",
++    "sd-master-982-0518b34-u8eda82b-bin-win-vulkan-x64.zip",
+ ]
+ 
+ 
+ @pytest.mark.parametrize(
+     "system,machine,major,expected",
+     [
+-        ("Windows", "AMD64", "13", "sd-master-982-0518b34-ub8ee94c-bin-win-cuda13-x64.zip"),
+-        ("Windows", "AMD64", "12", "sd-master-982-0518b34-ub8ee94c-bin-win-cuda12-x64.zip"),
++        ("Windows", "AMD64", "13", "sd-master-982-0518b34-u8eda82b-bin-win-cuda13-x64.zip"),
++        ("Windows", "AMD64", "12", "sd-master-982-0518b34-u8eda82b-bin-win-cuda12-x64.zip"),
+         (
+             "Linux",
+             "x86_64",
+             "13",
+-            "sd-master-982-0518b34-ub8ee94c-bin-Linux-Ubuntu-22.04-x86_64-cuda13.zip",
++            "sd-master-982-0518b34-u8eda82b-bin-Linux-Ubuntu-22.04-x86_64-cuda13.zip",
+         ),
+         ("Linux", "aarch64", "13", None),
+         ("Windows", "ARM64", "13", None),
+@@ -292,8 +292,8 @@ def test_the_pinned_release_has_the_cuda_bundle_it_routes_to(system, machine, ma
+ @pytest.mark.parametrize(
+     "machine,expected",
+     [
+-        ("ARM64", "sd-master-982-0518b34-ub8ee94c-bin-win-cpu-arm64.zip"),
+-        ("AMD64", "sd-master-982-0518b34-ub8ee94c-bin-win-cpu-x64.zip"),
++        ("ARM64", "sd-master-982-0518b34-u8eda82b-bin-win-cpu-arm64.zip"),
++        ("AMD64", "sd-master-982-0518b34-u8eda82b-bin-win-cpu-x64.zip"),
+     ],
+ )
+ @pytest.mark.parametrize("accelerator", ["auto", "cpu"])
+diff --git a/studio/backend/tests/test_sd_cpp_metal_vae_conv_default.py b/studio/backend/tests/test_sd_cpp_metal_vae_conv_default.py
+index b6e69ab873e..c444b2a2d9e 100644
+--- a/studio/backend/tests/test_sd_cpp_metal_vae_conv_default.py
++++ b/studio/backend/tests/test_sd_cpp_metal_vae_conv_default.py
+@@ -31,7 +31,7 @@ _HELP = (
+     "  --diffusion-conv-direct   deprecated; use --conv-direct auto,diffusion=on,controlnet=on\n"
+     "  --conv-direct             on|off|auto or diffusion/vae/controlnet assignments (default: auto)\n"
+ )
+-GEMM_TAG = "master-982-0518b34-ub8ee94c"
++GEMM_TAG = "master-982-0518b34-u8eda82b"
+ SCALAR_TAG = "master-982-0518b34-u27b9ddc"
+ _ENV = "UNSLOTH_SD_CPP_METAL_VAE_CONV_DIRECT"
+ _VAE_ON = ["--conv-direct", "off,vae=on"]
+diff --git a/studio/backend/tests/test_sd_cpp_metal_vae_conv_direct.py b/studio/backend/tests/test_sd_cpp_metal_vae_conv_direct.py
+index c49545f6d09..009fb39870c 100644
+--- a/studio/backend/tests/test_sd_cpp_metal_vae_conv_direct.py
++++ b/studio/backend/tests/test_sd_cpp_metal_vae_conv_direct.py
+@@ -31,7 +31,7 @@ _HELP = (
+     "  --conv-direct             on|off|auto or diffusion/vae/controlnet assignments (default: auto)\n"
+ )
+ # The pinned Unsloth prebuilt; it carries ggml patches 0072 / 0073 (first shipped at 9455ee1).
+-GEMM_TAG = "master-982-0518b34-ub8ee94c"
++GEMM_TAG = "master-982-0518b34-u8eda82b"
+ SCALAR_TAG = "master-982-0518b34-u27b9ddc"
+ UPSTREAM_TAG = "master-982-0518b34"
+ _ENV = "UNSLOTH_SD_CPP_METAL_VAE_CONV_DIRECT"
+diff --git a/studio/backend/tests/test_sd_cpp_metal_vae_conv_status_argv.py b/studio/backend/tests/test_sd_cpp_metal_vae_conv_status_argv.py
+index 0db0dd50e89..a7fc700b504 100644
+--- a/studio/backend/tests/test_sd_cpp_metal_vae_conv_status_argv.py
++++ b/studio/backend/tests/test_sd_cpp_metal_vae_conv_status_argv.py
+@@ -27,7 +27,7 @@ _HELP = (
+     "  --conv-direct             on|off|auto or diffusion/vae/controlnet assignments (default: auto)\n"
+ )
+ _OLD_HELP = "  --diffusion-fa   use flash attention\n"
+-GEMM_TAG = "master-982-0518b34-ub8ee94c"
++GEMM_TAG = "master-982-0518b34-u8eda82b"
+ _ENV = "UNSLOTH_SD_CPP_METAL_VAE_CONV_DIRECT"
+ 
+ 
+diff --git a/studio/backend/tests/test_sd_cpp_pinned_prebuilt.py b/studio/backend/tests/test_sd_cpp_pinned_prebuilt.py
+index 687fa48fa3c..d0b2c56b523 100644
+--- a/studio/backend/tests/test_sd_cpp_pinned_prebuilt.py
++++ b/studio/backend/tests/test_sd_cpp_pinned_prebuilt.py
+@@ -20,7 +20,6 @@ import install_sd_cpp_prebuilt as sdmod  # noqa: E402
+ from core.inference import sd_cpp_args  # noqa: E402
+ 
+ TAG = sdmod.DEFAULT_TAG
+-_UNSLOTH_TAG = re.compile(r"^master-\d+-[0-9a-f]+-u[0-9a-f]+$")
+ 
+ # The CUDA rows of the pinned release's sd-prebuilt-manifest.json (its sha256 is in
+ # PINNED_RELEASE_ASSETS): (os, runtime_line, coverage_class) -> (rank, supported_sms, min, max, ptx).
+@@ -76,39 +75,40 @@ def _manifest() -> dict:
+     return {"schema": 1, "tag": TAG, "assets": assets}
+ 
+ 
+-def _tag_allowlists() -> dict[str, frozenset]:
+-    """Every module-level set / tuple in sd_cpp_args whose members include an Unsloth prebuilt tag."""
+-    out = {}
+-    for name, value in vars(sd_cpp_args).items():
+-        if isinstance(value, (set, frozenset, tuple, list)) and any(
+-            isinstance(v, str) and _UNSLOTH_TAG.match(v) for v in value
+-        ):
+-            out[name] = frozenset(value)
+-    return out
+-
++_FEATURES = {
++    "metal_implicit_gemm_conv": "9455ee1",
++    "vulkan_pageable_offload": "6bc0f39",
++    "vae_attn_chunked": "e027360",
++}
+ 
+-def test_the_known_tag_allowlists_are_found():
+-    found = _tag_allowlists()
+-    assert {"METAL_IMPLICIT_GEMM_CONV_TAGS", "VULKAN_PAGEABLE_OFFLOAD_TAGS"} <= set(found)
+ 
++@pytest.mark.parametrize("feature", sorted(_FEATURES))
++def test_release_features_hold_for_the_pin_and_every_later_release(tmp_path, feature):
++    """A feature that is off for the pinned prebuilt turns off on every fresh install."""
+ 
+-@pytest.mark.parametrize("name", sorted(_tag_allowlists()))
+-def test_every_tag_allowlist_names_the_pinned_prebuilt(name):
+-    assert TAG in _tag_allowlists()[name], (
+-        f"sd_cpp_args.{name} does not list DEFAULT_TAG {TAG}: add it when the pin moves to a build "
+-        "that still carries the feature, or the feature turns off on every fresh install"
+-    )
++    def has(tag):
++        d = tmp_path / (tag or "bare")
++        d.mkdir()
++        if tag:
++            (d / sd_cpp_args._INSTALL_RECORD).write_text(f'{{"tag": "{tag}"}}', encoding = "utf-8")
++        (d / "sd-cli").write_text("", encoding = "utf-8")
++        return getattr(sd_cpp_args, feature)(str(d / "sd-cli"))
+ 
+-
+-def test_the_pinned_prebuilt_turns_on_what_its_allowlists_gate(tmp_path, monkeypatch):
+-    d = tmp_path / "sd"
+-    d.mkdir()
+-    (d / sd_cpp_args._INSTALL_RECORD).write_text(f'{{"tag": "{TAG}"}}', encoding = "utf-8")
+-    (d / "sd-cli").write_text("", encoding = "utf-8")
++    first, releases = _FEATURES[feature], sd_cpp_args._FORK_982_RELEASES
+     sd_cpp_args._installed_sd_cpp_tag.cache_clear()
+     try:
+-        assert sd_cpp_args.vulkan_pageable_offload(str(d / "sd-cli")) is True
+-        assert sd_cpp_args.metal_implicit_gemm_conv(str(d / "sd-cli")) is True
++        assert has(TAG) is True
++        assert has("master-982-0518b34-u1cffa3d") is True  # published after the last listed one
++        assert has("master-982-0518b34-u0123456") is True  # a release nobody has listed
++        assert has("master-1100-0123456-u0123456") is True
++        assert [r for r in releases if has(f"master-982-0518b34-u{r}")] == list(
++            releases[releases.index(first) :]
++        )
++        # Older bases, upstream's own builds and binaries without an install record.
++        assert has("master-968-8cd731e-ubdb47d1") is False
++        assert has("master-1100-0123456") is False
++        assert has(None) is False
++        assert getattr(sd_cpp_args, feature)(None) is False
+     finally:
+         sd_cpp_args._installed_sd_cpp_tag.cache_clear()
+ 
+diff --git a/studio/backend/tests/test_sd_cpp_vulkan_cpu_torch.py b/studio/backend/tests/test_sd_cpp_vulkan_cpu_torch.py
+index 159aff57338..241aea44e46 100644
+--- a/studio/backend/tests/test_sd_cpp_vulkan_cpu_torch.py
++++ b/studio/backend/tests/test_sd_cpp_vulkan_cpu_torch.py
+@@ -383,14 +383,14 @@ def test_selection_installs_the_vulkan_build(monkeypatch):
+ 
+ 
+ _PINNED_RELEASE_ASSETS = [
+-    "sd-master-982-0518b34-ub8ee94c-bin-Linux-Ubuntu-22.04-x86_64-cuda12.zip",
+-    "sd-master-982-0518b34-ub8ee94c-bin-Linux-Ubuntu-22.04-x86_64-vulkan.zip",
+-    "sd-master-982-0518b34-ub8ee94c-bin-Linux-Ubuntu-22.04-x86_64.zip",
+-    "sd-master-982-0518b34-ub8ee94c-bin-Linux-Ubuntu-24.04-aarch64.zip",
+-    "sd-master-982-0518b34-ub8ee94c-bin-win-cpu-arm64.zip",
+-    "sd-master-982-0518b34-ub8ee94c-bin-win-cpu-x64.zip",
+-    "sd-master-982-0518b34-ub8ee94c-bin-win-cuda12-x64.zip",
+-    "sd-master-982-0518b34-ub8ee94c-bin-win-vulkan-x64.zip",
++    "sd-master-982-0518b34-u8eda82b-bin-Linux-Ubuntu-22.04-x86_64-cuda12.zip",
++    "sd-master-982-0518b34-u8eda82b-bin-Linux-Ubuntu-22.04-x86_64-vulkan.zip",
++    "sd-master-982-0518b34-u8eda82b-bin-Linux-Ubuntu-22.04-x86_64.zip",
++    "sd-master-982-0518b34-u8eda82b-bin-Linux-Ubuntu-24.04-aarch64.zip",
++    "sd-master-982-0518b34-u8eda82b-bin-win-cpu-arm64.zip",
++    "sd-master-982-0518b34-u8eda82b-bin-win-cpu-x64.zip",
++    "sd-master-982-0518b34-u8eda82b-bin-win-cuda12-x64.zip",
++    "sd-master-982-0518b34-u8eda82b-bin-win-vulkan-x64.zip",
+ ]
+ 
+ 
+@@ -400,9 +400,9 @@ _PINNED_RELEASE_ASSETS = [
+         (
+             "Linux",
+             "x86_64",
+-            "sd-master-982-0518b34-ub8ee94c-bin-Linux-Ubuntu-22.04-x86_64-vulkan.zip",
++            "sd-master-982-0518b34-u8eda82b-bin-Linux-Ubuntu-22.04-x86_64-vulkan.zip",
+         ),
+-        ("Windows", "AMD64", "sd-master-982-0518b34-ub8ee94c-bin-win-vulkan-x64.zip"),
++        ("Windows", "AMD64", "sd-master-982-0518b34-u8eda82b-bin-win-vulkan-x64.zip"),
+         ("Linux", "aarch64", None),
+         ("Windows", "ARM64", None),
+     ],
+diff --git a/studio/backend/tests/test_sd_cpp_whole_vae_tile.py b/studio/backend/tests/test_sd_cpp_whole_vae_tile.py
+index cd2945556bc..bc6994537b9 100644
+--- a/studio/backend/tests/test_sd_cpp_whole_vae_tile.py
++++ b/studio/backend/tests/test_sd_cpp_whole_vae_tile.py
+@@ -287,7 +287,7 @@ def test_a_load_passes_its_family_to_the_tile_choice(tmp_path, monkeypatch, fami
+     assert _tile(flags) == want
+ 
+ 
+-CHUNKED_TAG = next(iter(args_mod.VAE_ATTN_CHUNKED_TAGS))
++CHUNKED_TAG = "master-982-0518b34-ue027360"
+ PREVIOUS_PIN = "master-982-0518b34-u0c69df2"
+ 
+ 
+@@ -309,7 +309,7 @@ def _installed(
+     return str(binary)
+ 
+ 
+-def test_only_the_chunked_build_is_allowlisted(tmp_path):
++def test_prebuilts_since_the_change_are_chunked(tmp_path):
+     import importlib.util
+     from pathlib import Path
+ 
+@@ -319,8 +319,7 @@ def test_only_the_chunked_build_is_allowlisted(tmp_path):
+     spec.loader.exec_module(module)
+     DEFAULT_TAG = module.DEFAULT_TAG
+ 
+-    assert DEFAULT_TAG in args_mod.VAE_ATTN_CHUNKED_TAGS
+-    assert PREVIOUS_PIN not in args_mod.VAE_ATTN_CHUNKED_TAGS
++    assert args_mod.vae_attn_chunked(_installed(tmp_path, DEFAULT_TAG))
+     assert args_mod.vae_attn_chunked(_installed(tmp_path, CHUNKED_TAG))
+     assert not args_mod.vae_attn_chunked(_installed(tmp_path, PREVIOUS_PIN))
+     assert not args_mod.vae_attn_chunked(None)
+diff --git a/studio/frontend/src/features/images/api.ts b/studio/frontend/src/features/images/api.ts
+index 325f38be96e..abad1080872 100644
+--- a/studio/frontend/src/features/images/api.ts
++++ b/studio/frontend/src/features/images/api.ts
+@@ -107,6 +107,8 @@ export interface DiffusionStatus {
+   lora_after_reload?: boolean;
+   // Whether the loaded model + quantisation can apply LoRA adapters (drives the LoRA picker enabled state).
+   supports_lora?: boolean;
++  // Native sd.cpp only: false = it gives this model's encoder brackets and (word:1.2) as text. Unset on older backends.
++  parses_prompt_attention?: boolean | null;
+   // Why supports_lora is false, shown in the LoRA slot when no reload would turn LoRA on.
+   lora_unavailable_reason?: string | null;
+   supports_controlnet?: boolean;
+diff --git a/studio/frontend/src/features/images/images-page.tsx b/studio/frontend/src/features/images/images-page.tsx
+index dc76d45fca5..b36a49621a2 100644
+--- a/studio/frontend/src/features/images/images-page.tsx
++++ b/studio/frontend/src/features/images/images-page.tsx
+@@ -240,6 +240,7 @@ import {
+   PRECISION_REFUSAL_TITLE,
+   denseTextEncoderBuildLabel,
+   denseTransformerBuildLabel,
++  engineWeightsPrompt,
+   isNativeEngineStatus,
+   engagedAttentionBackend,
+   formatResolvedValue,
+@@ -3337,10 +3338,10 @@ export function ImagesPage({
+     } else {
+       toast.success("Settings restored to inputs", rescaled);
+     }
+-    // sd.cpp has no off switch for (word:1.2) syntax, so a literal-prompt run would replay weighted.
++    // Where sd.cpp reads (word:1.2) syntax it has no off switch, so a literal-prompt run would replay weighted.
+     const literal =
+       via === "restore"
+-        ? literalPromptNotApplied(image, Boolean(status?.loaded && isNativeEngineStatus(status)), sdCaps)
++        ? literalPromptNotApplied(image, engineWeightsPrompt(status), sdCaps)
+         : null;
+     // Generate omits (or clamps) the SD controls this load lacks, so name them rather than claim a full restore.
+     const notApplied = [
+@@ -3477,8 +3478,9 @@ export function ImagesPage({
+         ...importNotApplied(
+           recipe,
+           status?.loaded ? status.family : null,
+-          Boolean(status?.loaded && isNativeEngineStatus(status)),
++          engineWeightsPrompt(status),
+           sdCaps,
++          Boolean(status?.loaded && isNativeEngineStatus(status)),
+         ),
+         ...tagged.unmatched.map((name) => `LoRA ${name} (not installed)`),
+         ...lorasOverLimit(merged).map((id) => `LoRA ${id} (over the ${MAX_LORAS} adapter limit)`),
+diff --git a/studio/frontend/src/features/images/lib/image-metadata.ts b/studio/frontend/src/features/images/lib/image-metadata.ts
+index 73eaaeb4b1a..6076e1be391 100644
+--- a/studio/frontend/src/features/images/lib/image-metadata.ts
++++ b/studio/frontend/src/features/images/lib/image-metadata.ts
+@@ -1098,12 +1098,14 @@ const bounded = (r: ImportedRecipe, key: keyof typeof RECIPE_BOUNDS): number | u
+ 
+ /** `family`: the loaded model's family, when one is loaded. `parsesEmphasis`: the loaded engine reads
+  *  A1111 attention syntax itself (sd.cpp's parse_prompt_attention); diffusers and MLX do not.
+- *  `sdControls`: status `sd_controls`; only the controls it lacks are named. */
++ *  `sdControls`: status `sd_controls`; only the controls it lacks are named. `readsEscapes`: the engine reads `\(` as
++ *  `(` (sd.cpp does so with and without weights). */
+ export function importNotApplied(
+   r: ImportedRecipe,
+   family?: string | null,
+   parsesEmphasis = false,
+   sdControls?: SdControlsCapability | null,
++  readsEscapes = parsesEmphasis,
+ ): string[] {
+   const out: string[] = [];
+   const literal = literalPromptNotApplied(r, parsesEmphasis, sdControls);
+@@ -1117,6 +1119,7 @@ export function importNotApplied(
+   } else if (!parsesEmphasis && r.prompt_weighting) out.push("prompt weighting");
+   if (
+     !parsesEmphasis &&
++    !readsEscapes &&
+     Array.isArray(r.prompt_escaped_brackets) &&
+     r.prompt_escaped_brackets.length > 0
+   ) {
+@@ -1183,7 +1186,7 @@ export function literalPromptNotApplied(
+   sdControls?: SdControlsCapability | null,
+ ): string | null {
+   return r.prompt_weighting === false && parsesEmphasis && !sdControls?.prompt_weighting
+-    ? "prompt weighting off (the native sd.cpp engine always reads (word:1.2) syntax)"
++    ? "prompt weighting off (the native sd.cpp engine always reads (word:1.2) syntax for this model)"
+     : null;
+ }
+ 
+diff --git a/studio/frontend/src/lib/resolved-precision.ts b/studio/frontend/src/lib/resolved-precision.ts
+index 3ce1f276dbd..3fee25a1839 100644
+--- a/studio/frontend/src/lib/resolved-precision.ts
++++ b/studio/frontend/src/lib/resolved-precision.ts
+@@ -182,6 +182,17 @@ export function isNativeEngineStatus(status: {
+   return status.dtype === "gguf";
+ }
+ 
++/** Whether the loaded engine reads (word:1.2) in this model's prompts as weights itself. A native engine that does not
++ *  say so does it for every model. */
++export function engineWeightsPrompt(
++  status:
++    | { loaded?: boolean; engine?: string | null; dtype?: string | null; parses_prompt_attention?: boolean | null }
++    | null
++    | undefined,
++): boolean {
++  return Boolean(status?.loaded && isNativeEngineStatus(status) && status.parses_prompt_attention !== false);
++}
++
+ /**
+  * BF16 is the last resort: GGUF and native sd.cpp loads run the checkpoint's own quantisation.
+  * single_file loads are upcast to `torch_dtype`, so they read the dtype like any dense load.
+diff --git a/studio/frontend/tests/image-paste-parameters.test.ts b/studio/frontend/tests/image-paste-parameters.test.ts
+index 634dbb767e7..fedd6259e63 100644
+--- a/studio/frontend/tests/image-paste-parameters.test.ts
++++ b/studio/frontend/tests/image-paste-parameters.test.ts
+@@ -289,7 +289,7 @@ test("the Images page wires paste into the same restore path as a drop", () => {
+   );
+   assert.match(
+     page,
+-    /\.\.\.importNotApplied\(\n\s+recipe,\n\s+status\?\.loaded \? status\.family : null,\n\s+Boolean\(status\?\.loaded && isNativeEngineStatus\(status\)\),\n\s+sdCaps,\n\s+\),/,
++    /\.\.\.importNotApplied\(\n\s+recipe,\n\s+status\?\.loaded \? status\.family : null,\n\s+engineWeightsPrompt\(status\),\n\s+sdCaps,\n\s+Boolean\(status\?\.loaded && isNativeEngineStatus\(status\)\),\n\s+\),/,
+   );
+   assert.match(
+     page,
+diff --git a/studio/frontend/tests/images-sd-controls.test.ts b/studio/frontend/tests/images-sd-controls.test.ts
+index 781f43de84c..df2dd14ef33 100644
+--- a/studio/frontend/tests/images-sd-controls.test.ts
++++ b/studio/frontend/tests/images-sd-controls.test.ts
+@@ -266,7 +266,7 @@ test("pasted A1111 Clip skip, CFG Rescale and Variation seed restore into the SD
+   assert.deepEqual(importNotApplied(weighted, "sdxl", false, SDXL), []);
+   const src = readSrc("features/images/images-page.tsx");
+   assert.match(src, /if \(!variationApplies\(merged, sdCaps\)\)/);
+-  assert.match(src, /isNativeEngineStatus\(status\)\),\n\s+sdCaps,/);
++  assert.match(src, /engineWeightsPrompt\(status\),\n\s+sdCaps,/);
+   // importNotApplied already names the controls a model lacks; the page must not add them again.
+   assert.doesNotMatch(src, /notApplied\.unshift\(`CLIP skip|notApplied\.unshift\(`CFG rescale|notApplied\.unshift\("variation seed"\)/);
+ });
+@@ -295,7 +295,7 @@ test("a literal-prompt recipe restored onto sd.cpp names prompt weighting off as
+     "../src/features/images/lib/image-metadata.ts"
+   );
+   const literal = { prompt: "a (fox:1.5)", prompt_weighting: false };
+-  const note = "prompt weighting off (the native sd.cpp engine always reads (word:1.2) syntax)";
++  const note = "prompt weighting off (the native sd.cpp engine always reads (word:1.2) syntax for this model)";
+   assert.equal(literalPromptNotApplied(literal, true, null), note);
+   // Diffusers SDXL turns weighting off; diffusers without the control never parsed the syntax anyway.
+   assert.equal(literalPromptNotApplied(literal, false, SDXL), null);
+@@ -306,7 +306,7 @@ test("a literal-prompt recipe restored onto sd.cpp names prompt weighting off as
+   const src = readSrc("features/images/images-page.tsx");
+   assert.match(
+     src,
+-    /via === "restore"\n\s+\? literalPromptNotApplied\(image, Boolean\(status\?\.loaded && isNativeEngineStatus\(status\)\), sdCaps\)/,
++    /via === "restore"\n\s+\? literalPromptNotApplied\(image, engineWeightsPrompt\(status\), sdCaps\)/,
+   );
+ });
+ 
+@@ -433,10 +433,31 @@ test("pasted A1111 Emphasis: None restores prompt weighting off, and sd.cpp name
+   assert.deepEqual(importNotApplied(r, "sdxl", false, SDXL), []);
+   assert.deepEqual(importNotApplied(r, "sdxl", false, null), []);
+   assert.deepEqual(importNotApplied(r, "sdxl", true, null), [
+-    "prompt weighting off (the native sd.cpp engine always reads (word:1.2) syntax)",
++    "prompt weighting off (the native sd.cpp engine always reads (word:1.2) syntax for this model)",
+   ]);
+ });
+ 
++test("sd.cpp weights the prompt only where its status says so, and older backends say nothing", async () => {
++  const { importNotApplied, literalPromptNotApplied } = await import("../src/features/images/lib/image-metadata.ts");
++  const { engineWeightsPrompt } = await import("../src/lib/resolved-precision.ts");
++  const native = { loaded: true, engine: "sd_cpp" };
++  assert.equal(engineWeightsPrompt(native), true);
++  assert.equal(engineWeightsPrompt({ ...native, parses_prompt_attention: null }), true);
++  assert.equal(engineWeightsPrompt({ ...native, parses_prompt_attention: true }), true);
++  assert.equal(engineWeightsPrompt({ ...native, parses_prompt_attention: false }), false);
++  assert.equal(engineWeightsPrompt({ ...native, loaded: false }), false);
++  assert.equal(engineWeightsPrompt({ loaded: true, engine: "diffusers" }), false);
++  assert.equal(engineWeightsPrompt(null), false);
++  assert.equal(literalPromptNotApplied({ prompt_weighting: false }, false, null), null);
++  // Such a model gets the weight as text, but sd.cpp still reads the escaped bracket as a bracket.
++  const r = { prompt: "a (fox:1.5), \\(x\\)", prompt_emphasis: ["(fox:1.5)"], prompt_escaped_brackets: ["\\("] };
++  assert.deepEqual(importNotApplied(r, "z-image", false, null, true), [
++    "prompt emphasis ((fox:1.5)) is passed as plain text",
++  ]);
++  assert.equal(importNotApplied(r, "z-image", false, null).length, 2);
++  assert.deepEqual(importNotApplied(r, "flux.1", true, null, true), []);
++});
++
+ test("a gallery restore names the SD controls the current load drops or clamps", async () => {
+   const { sdControlsNotRestored } = await import("../src/features/images/lib/sd-controls.ts");
+   const recipe = { clip_skip: 3, cfg_rescale: 0.7, variation_seed: 42, variation_strength: 0.3 };
+diff --git a/studio/install_sd_cpp_prebuilt.py b/studio/install_sd_cpp_prebuilt.py
+index 2fb0393a06f..f66c3eac37b 100644
+--- a/studio/install_sd_cpp_prebuilt.py
++++ b/studio/install_sd_cpp_prebuilt.py
+@@ -47,36 +47,36 @@ UPSTREAM_FALLBACK_REPO = "leejet/stable-diffusion.cpp"
+ # ignores the MOSS-Image moss_uncond_skip* sample args; master-968 predates MOSS-Image (master-975, split-QKV GGUF loading in the same
+ # release); master-951 before it predated FLUX.3 Image Klein (master-968), and master-813 Qwen-Image-2.1 (master-883)
+ # and its reference-alpha fix (master-896). CUDA bundles carry no CUDA runtime.
+-DEFAULT_TAG = "master-982-0518b34-ub8ee94c"
++DEFAULT_TAG = "master-982-0518b34-u8eda82b"
+ 
+ # Pins each DEFAULT_TAG asset on DEFAULT_REPO with its sha256, so installs survive when the releases
+ # API refuses anonymous lookups (60/h per IP) or is unreachable; fixed URLs are still verified
+ # against these digests; refresh with DEFAULT_TAG (test_sd_cpp_install_ratelimit checks it).
+ PINNED_RELEASE_ASSETS: dict[str, dict[str, str]] = {
+     DEFAULT_TAG: {
+-        "sd-master-982-0518b34-ub8ee94c-bin-Darwin-macOS-arm64.zip": "51457b0aa68cd8f0ce93aa89f18718c0b14420447d525af85698885dca040032",
+-        "sd-master-982-0518b34-ub8ee94c-bin-Darwin-macOS-x86_64.zip": "8296eeb2fb3157efeb81216297816436dbd44dd00693b7cbce37e647c43134cd",
+-        "sd-master-982-0518b34-ub8ee94c-bin-Linux-Ubuntu-22.04-x86_64-cuda12.zip": "1149c4c3a8c7078938f132dd1e003e09469e26ed0fc13712807942796e82f0bc",
+-        "sd-master-982-0518b34-ub8ee94c-bin-Linux-Ubuntu-22.04-x86_64-cuda13.zip": "7c6ecf6a3d22ef75bf7a6b3f162471c7ee275bca8c986fb79e21e0efe6f1726f",
+-        "sd-master-982-0518b34-ub8ee94c-bin-Linux-Ubuntu-22.04-x86_64-vulkan.zip": "c283a31b53cbdba7197cd1b15bad6a54363ed1fad591f35a9012d872c1ebf8f0",
+-        "sd-master-982-0518b34-ub8ee94c-bin-Linux-Ubuntu-22.04-x86_64.zip": "018187a189a8105ad390b8b20cda9d958a359d4c7786474008c94c5f366dbc48",
+-        "sd-master-982-0518b34-ub8ee94c-bin-Linux-Ubuntu-24.04-aarch64.zip": "a9c30d39d7ebd3719911814a8238b9a84b1a8c8d5a27402a61b992a76d5a0e75",
+-        "sd-master-982-0518b34-ub8ee94c-bin-win-cpu-arm64.zip": "832cfb92db0af52a4249f0ccb264165c3fce1e0af1eeb39a520b6e3289c63f07",
+-        "sd-master-982-0518b34-ub8ee94c-bin-win-cpu-x64.zip": "1536cb89b89dde80802ec4c486ee7b6cd3bf66c8a9eb0e26b927a9369da19c78",
+-        "sd-master-982-0518b34-ub8ee94c-bin-win-cuda12-x64.zip": "a830369edd124d95dfa92555e534495d96f4c57bcca4fac87a232dba29bfc9f3",
+-        "sd-master-982-0518b34-ub8ee94c-bin-win-cuda13-x64.zip": "b864280338d67d6ad310a499cdf40a9b5929f554fa2336add324656b2381e291",
+-        "sd-master-982-0518b34-ub8ee94c-bin-win-vulkan-arm64.zip": "4b11f0d820c57dd73ecdeb349e233dab27c073129bae3a379220fd68d90631ad",
+-        "sd-master-982-0518b34-ub8ee94c-bin-win-vulkan-x64.zip": "9759ab999d517f8ba1d6abc6c21f0d31f0a5b4e2b6b2bcfca960342b670ca258",
+-        "sd-master-982-0518b34-ub8ee94c-linux-x64-cuda12-newer.tar.gz": "ffcbc57d685e289e3cccbb3026a588c65dea1806089a990acfab36bd8e6a6a49",
+-        "sd-master-982-0518b34-ub8ee94c-linux-x64-cuda12-older.tar.gz": "bace5f96de7f996cfd5d924f1b3bf9d9836b7f2b11db3db88d8fe8b0f4e1286a",
+-        "sd-master-982-0518b34-ub8ee94c-linux-x64-cuda13-newer.tar.gz": "e3cfee0a24934c7adb40a098c693d8c6c753e6830e69f1884f632e4bc246c7e9",
+-        "sd-master-982-0518b34-ub8ee94c-linux-x64-cuda13-older.tar.gz": "30e9a3d4a070c081481eb97c0cf83eec8a8f33d1d9f9ee5c0878d4833fa1866c",
+-        "sd-master-982-0518b34-ub8ee94c-windows-x64-cuda12-newer.zip": "53339120da02d920dc17beb3e1e8cf30cac9f129c5eb15ffde4a092124726869",
+-        "sd-master-982-0518b34-ub8ee94c-windows-x64-cuda12-older.zip": "18941202a9b630bac8de7fcf05c8344a44fb5170e5fea149b4f7a55f66db252f",
+-        "sd-master-982-0518b34-ub8ee94c-windows-x64-cuda13-newer.zip": "c12bde809bd22b28b081a43bf360cd48e7ae975fbf4e13429f3147d0f98fe623",
+-        "sd-master-982-0518b34-ub8ee94c-windows-x64-cuda13-older.zip": "1a0629bafbfa904f21e77dc8154deafac2c3737d9e89194e6a0d441289c020e8",
+-        "sd-prebuilt-manifest.json": "87a0c3ad2a98e55e8564f1685fdc0429b8dfa6e38bcafd357b0cc9f5477543df",
+-        "sd-prebuilt-sha256.json": "67faf2fea7f492511682e04931f6d8a6bc6a615449651e9b05a505acc58336a1",
++        "sd-master-982-0518b34-u8eda82b-bin-Darwin-macOS-arm64.zip": "1693ac67dc8b2497edc07df52ca05d3942003af107fbfc8c61509f759381f8a7",
++        "sd-master-982-0518b34-u8eda82b-bin-Darwin-macOS-x86_64.zip": "0e71e415d2ffa5e7dadf306e3e6a2445a5069ca3b0fd18df967cf66bc3852af2",
++        "sd-master-982-0518b34-u8eda82b-bin-Linux-Ubuntu-22.04-x86_64-cuda12.zip": "3c0b189d7496a88cc8ce61a72c0e6aff44af14f4f03c03bb49803e6772b939b6",
++        "sd-master-982-0518b34-u8eda82b-bin-Linux-Ubuntu-22.04-x86_64-cuda13.zip": "91e7e64e797c33e56482d2ed2cdfbd2dd713f975b015e0c72dc96c68c39be4a6",
++        "sd-master-982-0518b34-u8eda82b-bin-Linux-Ubuntu-22.04-x86_64-vulkan.zip": "1d8d2e7ac2d43fa3c9e61b3d75e5b884f104f3d34d8f28fd4b9b7d137e0c78ce",
++        "sd-master-982-0518b34-u8eda82b-bin-Linux-Ubuntu-22.04-x86_64.zip": "20e74df9289ff0b62c66ce396d56aadc5a938d81301dfe007ef7d457dd645566",
++        "sd-master-982-0518b34-u8eda82b-bin-Linux-Ubuntu-24.04-aarch64.zip": "96ce1f2b12fa94906fa53a84995f90a31fbb5a99517cfa2cc297d50919d14b0e",
++        "sd-master-982-0518b34-u8eda82b-bin-win-cpu-arm64.zip": "88b2f7c13abe21701c47a94c98a16946a01cfb95bec70c168f560e22cd4d633a",
++        "sd-master-982-0518b34-u8eda82b-bin-win-cpu-x64.zip": "e195887e9f70fe47b6facfef2fec9d99325e4e01269b5eb6447867b56a5437bc",
++        "sd-master-982-0518b34-u8eda82b-bin-win-cuda12-x64.zip": "a2b92f31da7a524c03fa10a486bd662c549c64459bc119c2fe27082e9cd01dd7",
++        "sd-master-982-0518b34-u8eda82b-bin-win-cuda13-x64.zip": "8c7941d81f1e6e0fbe82f213699ed1f53daa1b45bf368aee7ebd43f0e47b9ffa",
++        "sd-master-982-0518b34-u8eda82b-bin-win-vulkan-arm64.zip": "3bd15d796736f423ba1a30a093e00cf6c4dbdeca0bdcb036caef2577cf73f081",
++        "sd-master-982-0518b34-u8eda82b-bin-win-vulkan-x64.zip": "a7f698c83675288c3d10fb42a7d97a73fa1d987da9d2949598d3dd2c389bd998",
++        "sd-master-982-0518b34-u8eda82b-linux-x64-cuda12-newer.tar.gz": "97e97d3a884630e70ee156a78fe89780ea83b76439c430797efd7d51df3802a6",
++        "sd-master-982-0518b34-u8eda82b-linux-x64-cuda12-older.tar.gz": "1fcebfb5cf4ea09620fd88f444eae8a6f88f348c7755f5356814ced7278798a9",
++        "sd-master-982-0518b34-u8eda82b-linux-x64-cuda13-newer.tar.gz": "c8fcb274073fc97a0eee0ddafa9fd4d7dc617c3423d10dcbae648454c50daa04",
++        "sd-master-982-0518b34-u8eda82b-linux-x64-cuda13-older.tar.gz": "1df79880f5924bee91bd55a712ed9cc5db3a197414c7cfe852c9a221a4e41db4",
++        "sd-master-982-0518b34-u8eda82b-windows-x64-cuda12-newer.zip": "98f58b478802121df41eb4d8e29c181ea45df20c04740f2a2f487bc69e36c08c",
++        "sd-master-982-0518b34-u8eda82b-windows-x64-cuda12-older.zip": "528617ad1207477a3ee036621bfc4f71be16c07713a836b25b7822fc675d777b",
++        "sd-master-982-0518b34-u8eda82b-windows-x64-cuda13-newer.zip": "690069fe487b66d5cc8d6585ab984280535ded13e94ebb40623d8675833d163e",
++        "sd-master-982-0518b34-u8eda82b-windows-x64-cuda13-older.zip": "1bde471c503d2791ae19ba26e1bef3897f2e247843ba7c63aa4e89880f50ccd7",
++        "sd-prebuilt-manifest.json": "37d7dd5e1f02db31ae5cf191ab2ed737e1b43cb6629eb018cd7bf58541681488",
++        "sd-prebuilt-sha256.json": "14e6eb3f1d434d828a6d37e0936033daa18293c5a9baa55ada7614bf25218921",
+     },
+ }
+ 
