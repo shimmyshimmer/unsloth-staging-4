@@ -3,7 +3,7 @@
 
 import "../../../i18n/en/surfaces.ts";
 import type { TranslationKey, useT } from "@/i18n";
-import type { GitState } from "../api/project-git-api";
+import type { GitState, GithubAccount } from "../api/project-git-api";
 
 type Translate = ReturnType<typeof useT>;
 
@@ -39,6 +39,35 @@ export function pullRequestUrl(state: GitState): string | null {
   if (state.ahead || state.incoming) return null;
   const name = branch.split("/").map(encodeURIComponent).join("/");
   return `https://github.com/${repository[1]}/${repository[2]}/pull/new/${name}`;
+}
+
+export type SignInStep = "code" | "install" | "signIn" | "refused";
+
+export function signInStep(
+  account: GithubAccount | null,
+  refused: boolean,
+): SignInStep | null {
+  if (!account?.github) return null;
+  if (account.code) return "code";
+  if (account.signedIn && !refused) return null;
+  if (!account.tool) return "install";
+  return account.signedIn ? "refused" : "signIn";
+}
+
+// Git may still hold the sign-in that a failed one was meant to replace.
+export const signInDone = ({ signedIn, error }: GithubAccount): boolean =>
+  Boolean(signedIn && !error);
+
+export function signInErrorText(said: string, t: Translate): string {
+  if (said.includes("access_denied"))
+    return t("chatExtras.git.signInCancelled");
+  if (
+    /expired_token|browser: (authentication timed out|context deadline exceeded)$/.test(
+      said,
+    )
+  )
+    return t("chatExtras.git.signInExpired");
+  return `${t("chatExtras.git.signInFailed")} ${said}`;
 }
 
 export function commitChoice<File extends { path: string; oldPath?: string }>(
@@ -107,6 +136,7 @@ const ERRORS: Record<string, TranslationKey> = {
   replying: "chatExtras.git.waitForReply",
   rewritten: "chatExtras.git.rewritten",
   shared: "chatExtras.git.errors.shared",
+  sign_in: "chatExtras.git.errors.signIn",
   taken: "chatExtras.git.errors.taken",
   tools_busy: "chatExtras.git.errors.toolsBusy",
   too_large: "chatExtras.git.errors.tooLarge",
