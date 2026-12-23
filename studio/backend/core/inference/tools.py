@@ -78,6 +78,8 @@ _REQUEST_RESULT_BUDGET: ContextVar = ContextVar(
     default = None,
 )
 
+_REQUEST_TEXT: ContextVar = ContextVar("unsloth_request_text", default = "")
+
 import uuid
 import time
 import urllib.parse
@@ -14050,12 +14052,15 @@ def _web_search_start(arguments) -> int:
 
 
 def canonicalize_web_search_arguments(arguments) -> dict:
-    # URL mode returns before _web_search reads query or image_queries, so they are dropped from the key.
+    # A page is read without image_queries; the query picks which passages of a cut page are shown.
     args = dict(arguments) if isinstance(arguments, dict) else {}
     query, url = _resolve_web_search_args(args)
     if url:
         start = _web_search_start(args)
-        return {"url": url, "start": start} if start else {"url": url}
+        if start:
+            # Only a first read quotes passages, so a query changes nothing here.
+            return {"url": url, "start": start}
+        return {"url": url, "query": query} if query and query != url else {"url": url}
     canonical: dict = {}
     if query:
         canonical["query"] = query
@@ -16443,6 +16448,7 @@ def execute_tool(
     background_tasks: bool = False,
     edit_version = None,
     result_reader: str | None = None,
+    request_text: str = "",
 ) -> str:
     """Runs a tool by name; disable_sandbox skips python/terminal checks, blocklist and caps (secrets stay stripped); tool_execution_mode full is refused here."""
     from state.tool_policy import require_tool_access
@@ -16453,6 +16459,7 @@ def execute_tool(
     _REQUEST_CONTEXT_TOKENS.set(context_tokens)
     # A stale budget predates this turn's tool results, undercounting so the last result overflows.
     _REQUEST_RESULT_BUDGET.set(result_budget_tokens)
+    _REQUEST_TEXT.set(request_text or "")
     from .skills import session_project_skills, set_project_skills
 
     # Read again for each call, so a change to the project's skills applies to the next one.
@@ -16814,6 +16821,8 @@ def execute_tool(
         if not query and not url and not _clean_image_queries(image_queries):
             return "No query provided."
         start = _web_search_start(arguments)
+        if url and query:
+            _REQUEST_TEXT.set(f"{query}\n{request_text or ''}")
         if started_read is not None:
             return fit_output(started_read.result(start))
         return fit_output(
@@ -17448,6 +17457,7 @@ def build_conversation_recall(
     if not found:
         return None
     text, sources = found
+    text = _STALE_READ_ON_RE.sub(_READ_ENDED, text)
 
     if style == "inline":
         return {
@@ -19999,7 +20009,14 @@ def _dense_char_limit(
 
 
 _PAGE_READ_ON_NOTICE = '\n\n... (truncated, {} chars total. To read the rest, call web_search again with the same url and "start": {}.)'
-_PAGE_READ_ON_RE = re.compile(re.escape(_PAGE_READ_ON_NOTICE).replace(r"\{\}", r"(\d+)") + r"\Z")
+_PAGE_MATCHES = "\n\nWhat the rest of the page says about the request:\n"
+_PAGE_READ_ON_RE = re.compile(
+    re.escape(_PAGE_READ_ON_NOTICE).replace(r"\{\}", r"(\d+)")
+    + rf"(?P<matches>{re.escape(_PAGE_MATCHES)}(?s:.+))?\Z"
+)
+# A recalled page read ends on the position to read on from, which later reads have passed.
+_STALE_READ_ON_RE = re.compile(re.escape(_PAGE_READ_ON_NOTICE).replace(r"\{\}", r"(\d+)"))
+_READ_ENDED = "\n\n... (this earlier read ended here)"
 
 
 def _truncate_page_text(
@@ -20015,7 +20032,30 @@ def _truncate_page_text(
     cut = _dense_char_limit(window, max_chars)
     if len(window) <= cut:
         return window
-    return window[:cut] + _PAGE_READ_ON_NOTICE.format(len(text), start + cut)
+    found = "" if start else _page_matches(text, cut, max_chars)
+    if found:
+        # Beside the page where the window has the room, else out of the page's own share.
+        cut = min(cut, max(0, _dense_char_limit(text, max_chars + len(found)) - len(found)))
+    return window[:cut] + _PAGE_READ_ON_NOTICE.format(len(text), start + cut) + found
+
+
+def _page_matches(text: str, cut: int, max_chars: int) -> str:
+    """Passages past ``cut`` that bear on the request, for the first read of a page only: they are
+    from all of the rest, so the reads that follow need not say them again."""
+    request = _REQUEST_TEXT.get()
+    if not request or cut <= 0:
+        return ""
+    from . import cut_matches  # noqa: PLC0415
+
+    beside = _dense_char_limit(text, max_chars + cut_matches.MAX_CHARS) - cut
+    room = min(cut_matches.MAX_CHARS, max(beside, int(cut * cut_matches.SHARE)))
+    begin = max(0, cut - max(0, room - beside))
+    try:
+        found = cut_matches.matches(text, begin, request, room - len(_PAGE_MATCHES))
+    except Exception:  # noqa: BLE001 -- the page itself is still an answer
+        logger.debug("page matches failed", exc_info = True)
+        return ""
+    return _PAGE_MATCHES + cut_matches.quoted(found, "character") if found else ""
 
 
 def _fetch_page_text(
@@ -24555,8 +24595,12 @@ def _truncate(
     if _request_result_room() is not None:
         cost += _RESULT_NOTICE_RESERVE
         limit = _dense_char_limit(text, cap, cost)
-    if limit <= 0 and len(_zero_room_stub(size, None, True)) >= len(text):
-        return text + hint
+    if limit <= 0:
+        from .tool_call_parser import starved_result_message  # noqa: PLC0415
+
+        # What is said instead takes as much room as the result itself.
+        if len(starved_result_message("", _zero_room_stub(size, None, True))) >= len(text):
+            return text + hint
     if reader in _TOOL_TEXT_READERS:
         spill, complete = _save_reader_output(text, session_id, None)
         if limit > 0 and spill:
@@ -24725,7 +24769,8 @@ def _fit_result_to_room(
         total, next_start = int(read_on.group(1)), int(read_on.group(2))
         if limit:
             next_start = max(0, next_start - (len(page) - min(limit, len(page))))
-            return page[:limit] + _PAGE_READ_ON_NOTICE.format(total, next_start) + suffix
+            matches = read_on.group("matches") or ""
+            return page[:limit] + _PAGE_READ_ON_NOTICE.format(total, next_start) + matches + suffix
         # No room for the notice: the short form, cut as any other result.
         body = page + f"\n\n... (truncated, {total} chars total)"
         text = body + suffix
@@ -24843,7 +24888,8 @@ def _posix_tools_available() -> bool:
 
 # Dot-directory so `_snapshot_workdir_files` skips it and no phantom download card appears.
 _SPILL_DIR = ".unsloth_tool_output"
-_SPILL_KEEP = 20
+# Per chat. A long request's record still names its first files; the size of all is the real limit.
+_SPILL_KEEP = 200
 # Bounds disk use; the subprocess file-size limit does not apply to piped output.
 _SPILL_MAX_BYTES = 8 * 1024 * 1024
 
