@@ -1,2 +1,2 @@
-os=macos-15|ACC=mps|ENGINE=sd_cpp|CELLS=klein4b|SET=klein4b.ngens=2|ORDER=ABBABAAB
-os=macos-15|ACC=mps|ENGINE=sd_cpp|CELLS=refkeep|SET=refkeep.steps=2|ORDER=ABBA
+os=ubuntu-24.04-arm|ACC=cpu|CELLS=klein4b|SET=klein4b.ngens=1|KILL=GGML_CPU_ARM_BF16_MMLA=0|ORDER=AB
+os=windows-11-arm|ACC=cpu|CELLS=klein4b|SET=klein4b.ngens=1|KILL=GGML_CPU_ARM_BF16_MMLA=0|ORDER=AB
