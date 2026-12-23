@@ -12,7 +12,8 @@ def arm(name, diff):
     x = (A / f"{name}.log").read_text(errors="replace"); bad = sorted(set(re.findall(r"^(?:FAILED|ERROR) (\S+)", x, re.M))); print("ARM", name, json.dumps(dict(rc=rc, files=len(fs), last=x.strip().splitlines()[-1], fails=bad))[:5000], flush=True); return set(bad), rc
 b, rb = arm("base", False); h, rh = arm("head", True); print("NEW_FAILURES", sorted(h - b), "ONLY_BASE", sorted(b - h), flush=True)
 left = 0
-for t in sorted(b | h):   # each failing test alone, three times per side: a timing test on a loaded machine passes here
+print("FAIL_ON_BOTH", len(b & h), sorted(b & h)[:40], flush=True)
+for t in sorted(b ^ h):   # a test that fails on one side only: alone, three times per side (a timing test on a loaded machine passes here)
     r = {}
     for n in ("base", "head"):
         env = {**{k: v for k, v in os.environ.items() if "TOKEN" not in k}, "UNSLOTH_STUDIO_HOME": str(H / f"home_{n}"), "UNSLOTH_IS_PRESENT": "1", "CUDA_VISIBLE_DEVICES": ""}

@@ -8,7 +8,7 @@ permissions:
 jobs:
   suites:
     runs-on: ubuntu-24.04
-    timeout-minutes: 345
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with: {path: h}
@@ -16,7 +16,7 @@ jobs:
         with: {python-version: '3.12'}
       - name: packages, as Studio's backend CI installs them
         run: |
-          set -eo pipefail; SHA=$(sed -n 1p h/run_suites); mkdir j; cd j; python -m pip install -q uv; uv venv -q v --python 3.12; export VIRTUAL_ENV="$PWD/v"
+          set -eo pipefail; export UV_INDEX_STRATEGY=unsafe-best-match; SHA=$(sed -n 1p h/run_suites); mkdir j; cd j; python -m pip install -q uv; uv venv -q v --python 3.12; export VIRTUAL_ENV="$PWD/v"
           git init -q req; git -C req sparse-checkout set --no-cone /studio/backend/requirements/; git -C req fetch -q --depth 1 --filter=blob:none https://github.com/unslothai/unsloth "$SHA"; git -C req checkout -q FETCH_HEAD; R=req/studio/backend/requirements
           uv pip install -q --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple 'torch>=2.4,<2.11' 'torchaudio<2.11' torchvision
           uv pip install -q -r $R/studio.txt; uv pip install -q -r $R/no-torch-runtime.txt; uv pip install -q --no-deps -r $R/extras-no-deps.txt; uv pip install -q -r $R/diffusers-pin.txt

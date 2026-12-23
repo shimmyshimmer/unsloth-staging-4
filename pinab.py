@@ -281,6 +281,7 @@ def run():
         for i, a in enumerate(order[:2] if C[cell].get("once") else order):
             if time.time() - T0 > BUDGET: log("BUDGET reached: not run", cell, order[i:]); bad += 1; break
             bad += bool(go(a, f"r{i}"))
+        if os.environ.get("KILL") and cell.startswith("klein4b"): bad += bool(go("B", "k0", dict(x.split("=", 1) for x in os.environ["KILL"].split(","))))   # the new build with a kernel switched off: old speed and old picture = the kernel ran in the B runs
         if os.environ.get("FREE") == "1":
             nxt = {C[x]["repo"] for x in cells[cells.index(cell) + 1:]}
             if C[cell]["repo"] not in nxt:
@@ -301,6 +302,10 @@ def report():
                         *((k, (lambda r, k=k: r["peak"].get(k))) for k in ("anon_mb", "rss_mb", "gpu_mb", "gpu0_mb", "gpu1_mb"))):
             a, b = f("A", g), f("B", g)
             if a and b and (max(a) or max(b)): print(f"TABLE {cell:12s} {name:9s} A {a} B {b} B/A {st.mean(b)/st.mean(a) if st.mean(a) else 0:.3f}", flush=True)
+    for r in rows:
+        if r["tag"] == "k0" and "error" not in r:
+            m = {x: [round(y["gens"][0]["te_s"] or 0, 2) for y in rows if y["cell"] == r["cell"] and y["arm"] == x and y["tag"][0] == "r" and "error" not in y] for x in "AB"}; h = {x: {y["gens"][0]["sha"] for y in rows if y["cell"] == r["cell"] and y["arm"] == x and y["tag"][0] == "r" and "error" not in y} for x in "AB"}
+            print("KILL", r["cell"], os.environ.get("KILL"), "| text encoder s, new prompt: old", m["A"], "new", m["B"], "new switched off", r["gens"][0]["te_s"], "| picture switched off = old:", {r["gens"][0]["sha"]} == h["A"], "| new = old:", h["A"] == h["B"], flush=True)
     print("PSNR", (ART / "psnr.json").read_text() if (ART / "psnr.json").exists() else None, flush=True)
 
 
