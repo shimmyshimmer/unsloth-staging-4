@@ -1,0 +1,543 @@
+diff --git a/studio/backend/core/inference/media_fit_rows.py b/studio/backend/core/inference/media_fit_rows.py
+new file mode 100644
+index 00000000000..75e3c24197f
+--- /dev/null
++++ b/studio/backend/core/inference/media_fit_rows.py
+@@ -0,0 +1,71 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Cards and free RAM on which an image or video model was run, where the picker's own rule says it does not fit.
++
++Torch-free: ``/api/system`` polls it."""
++
++from __future__ import annotations
++
++import os
++import sys
++
++_H3_IMAGE = "minimaxai/minimax-h3-image"
++_QWEN_TURBO = "qwen/qwen-image-2.1-turbo"
++_LTX25 = "lightricks/ltx-2.5-diffusers"
++
++# repo id (lower case) -> (card GiB, free system RAM GiB). All with an int8 DiT.
++_NVIDIA = {
++    # Measured draw on system RAM: 20 GiB on an RTX 4060 Ti 16 GB (29 GiB free, 3 pictures edited), 4 GiB more on a
++    # 12 GB card, which streams 47 of 50 blocks instead of 36. The rows leave about 3.5 GiB.
++    _H3_IMAGE: ((11.5, 28.0), (15.5, 24.0)),
++    # RTX 5070 and RTX 3060 12 GB with 9.8 GiB free: at least 2.8 GiB stayed free (#25001).
++    _QWEN_TURBO: ((11.5, 10.0),),
++    # L4 (22.5 GiB) in a 53 GB machine: 22.0 GiB of the card.
++    _LTX25: ((22.0, 50.0),),
++}
++# By chip, since other Radeon generations were not run.
++_RADEON = {
++    # RX 9060 XT 16 GB in a PC with 31 GB, 26.5 GiB of it free (#25151).
++    "gfx1200": {_H3_IMAGE: ((15.5, 27.0),), _QWEN_TURBO: ((15.5, 27.0),)},
++    # R9700 32 GB: H3-Image in a PC with 30 GB (#25309), LTX-2.5 only in one with 121 GB (#25273).
++    "gfx1201": {_H3_IMAGE: ((31.0, 29.0),), _LTX25: ((31.0, 110.0),)},
++}
++
++
++def _radeon_rows() -> dict:
++    from utils.hardware import hardware
++    from utils.hardware.amd import amd_kfd_gpu_gfx_targets
++
++    rows: dict = {}
++    if hardware.IS_ROCM:
++        for chip in amd_kfd_gpu_gfx_targets() or ():
++            rows.update(_RADEON.get(chip, {}))
++    return rows
++
++
++def measured_fit_tiers(nvidia: bool = False) -> dict[str, list[dict]]:
++    """Extra picker tiers per repo. Only where they were measured: Linux, not WSL2 and not Windows, which counts a
++    mapped file as used memory."""
++    if not sys.platform.startswith("linux"):
++        return {}
++    from utils.paths.path_utils import _is_wsl
++
++    from .video_minimax_h3 import H3_DIFFUSERS_FIT_TIERS_ENV
++
++    flag = os.environ.get(H3_DIFFUSERS_FIT_TIERS_ENV, "1").strip().lower()
++    if flag in ("0", "false", "no", "off") or _is_wsl():
++        return {}
++    return {
++        repo: [
++            {
++                "gpu_gb": card,
++                "system_ram_gb": ram,
++                "requires_quantised_streaming": nvidia and repo == _LTX25,
++                # Radeon runs int8 through its own kernels; its scheme list is always empty.
++                "requires_dense_quant": nvidia,
++            }
++            for card, ram in rows
++        ]
++        for repo, rows in (_NVIDIA if nvidia else _radeon_rows()).items()
++    }
+diff --git a/studio/backend/main.py b/studio/backend/main.py
+index 06507d01d8b..d3e50d5748d 100644
+--- a/studio/backend/main.py
++++ b/studio/backend/main.py
+@@ -3290,12 +3290,22 @@ def _nvidia_backend() -> bool:
+ def _diffusers_offload_tiers() -> dict:
+     """Extra picker fit tiers per curated Diffusers repo (lower-cased id), in the picker's GiB units.
+     Torch-free; the picker unions them with the catalog's own tiers, so they can only widen."""
++    nvidia = _nvidia_backend()
++    found: dict = {}
++    # Each on its own: a picker hint must never break the polled route, nor take the other one along.
+     try:
+         from core.inference.video_minimax_h3 import h3_diffusers_fit_tiers
+-        tiers = h3_diffusers_fit_tiers(nvidia = _nvidia_backend())
+-    except Exception:  # noqa: BLE001 -- a picker hint must never break the polled route
+-        return {}
+-    return {"minimaxai/minimax-h3": tiers} if tiers else {}
++        tiers = h3_diffusers_fit_tiers(nvidia = nvidia)
++        if tiers:
++            found["minimaxai/minimax-h3"] = tiers
++    except Exception:  # noqa: BLE001
++        pass
++    try:
++        from core.inference.media_fit_rows import measured_fit_tiers
++        found.update(measured_fit_tiers(nvidia = nvidia))
++    except Exception:  # noqa: BLE001
++        pass
++    return found
+ 
+ 
+ def _nvfp4_diffusion_enabled() -> bool:
+diff --git a/studio/backend/tests/test_h3_vs_comfy_default_route.py b/studio/backend/tests/test_h3_vs_comfy_default_route.py
+index 262ccba046f..854671d4ff7 100644
+--- a/studio/backend/tests/test_h3_vs_comfy_default_route.py
++++ b/studio/backend/tests/test_h3_vs_comfy_default_route.py
+@@ -32,7 +32,7 @@ def test_the_route_reader_is_torch_free_and_keyed_by_lowercased_repo(monkeypatch
+     namespace: dict = {"_nvidia_backend": lambda: True}
+     exec(_src("_diffusers_offload_tiers"), namespace)  # noqa: S102 -- the real body
+     tiers = namespace["_diffusers_offload_tiers"]()
+-    assert list(tiers) == ["minimaxai/minimax-h3"]
++    assert "minimaxai/minimax-h3" in tiers
+     for tier in tiers["minimaxai/minimax-h3"]:
+         assert set(tier) == {"gpu_gb", "system_ram_gb", "requires_quantised_streaming"}
+         assert tier["requires_quantised_streaming"] is True
+diff --git a/studio/backend/tests/test_media_fit_rows.py b/studio/backend/tests/test_media_fit_rows.py
+new file mode 100644
+index 00000000000..875e75975b1
+--- /dev/null
++++ b/studio/backend/tests/test_media_fit_rows.py
+@@ -0,0 +1,126 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""The model picker offers a model on the cards it was run on."""
++
++from __future__ import annotations
++
++import ast
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++
++_BACKEND = Path(__file__).resolve().parents[1]
++_MAIN = (_BACKEND / "main.py").read_text(encoding="utf-8")
++_GIB = 2**30 / 1e9
++_IMAGE = "minimaxai/minimax-h3-image"
++_LTX = "lightricks/ltx-2.5-diffusers"
++_TURBO = "qwen/qwen-image-2.1-turbo"
++
++
++def _route(nvidia: bool = True) -> dict:
++    node = next(
++        n
++        for n in ast.walk(ast.parse(_MAIN))
++        if isinstance(n, ast.FunctionDef) and n.name == "_diffusers_offload_tiers"
++    )
++    namespace: dict = {"_nvidia_backend": lambda: nvidia}
++    exec(ast.get_source_segment(_MAIN, node), namespace)  # noqa: S102 -- the real body
++    return namespace["_diffusers_offload_tiers"]()
++
++
++@pytest.fixture(autouse=True)
++def _linux(monkeypatch):
++    import utils.paths.path_utils as paths
++
++    monkeypatch.setattr(sys, "platform", "linux")
++    monkeypatch.setattr(paths, "_is_wsl", lambda: False)
++    monkeypatch.delenv("UNSLOTH_H3_DIFFUSERS_WIDE_TIERS", raising=False)
++
++
++def test_the_system_route_publishes_the_measured_rows():
++    tiers = _route()
++    assert [(t["gpu_gb"], t["system_ram_gb"]) for t in tiers[_IMAGE]] == [
++        (11.5, 28.0),
++        (15.5, 24.0),
++    ]
++    assert [(t["gpu_gb"], t["system_ram_gb"]) for t in tiers[_LTX]] == [(22.0, 50.0)]
++    assert all(t["requires_dense_quant"] for t in tiers[_IMAGE] + tiers[_LTX])
++    assert tiers[_LTX][0]["requires_quantised_streaming"] is True
++
++
++@pytest.mark.parametrize("used_gib", [0.3, 1.0, 1.5])
++def test_the_load_admits_every_card_the_image_rows_offer(used_gib):
++    import core.inference.diffusion_minimax_h3_image as h3i
++
++    for tier in _route()[_IMAGE]:
++        cards = [
++            c
++            for c in (11.94, 12.0, 15.93, 16.0, 22.5, 24.0, 32.0, 40.0, 48.0, 80.0)
++            if c >= tier["gpu_gb"]
++        ]
++        for card in cards:
++            host = tier["system_ram_gb"] * _GIB
++            plan = h3i.plan_placement(
++                vram_gb=(card - used_gib) * _GIB,
++                host_gb=host,
++                dit_gb=h3i.dit_gb_for("int8"),
++                te_gb=h3i.te_gb_for("int8"),
++                inflight=h3i.stream_inflight(),
++                te_mapped=True,
++            )
++            assert plan.te_mapped or plan.te_kept_on_host, card
++            assert plan.host_need_gb <= host, card
++
++
++def test_unmeasured_hosts_keep_the_catalog_rows(monkeypatch):
++    import utils.paths.path_utils as paths
++
++    assert _IMAGE not in _route(nvidia=False)
++    with monkeypatch.context() as m:
++        m.setattr(sys, "platform", "win32")
++        assert _IMAGE not in _route() and _LTX not in _route()
++    with monkeypatch.context() as m:
++        m.setattr(paths, "_is_wsl", lambda: True)
++        assert _IMAGE not in _route() and _LTX not in _route()
++    monkeypatch.setenv("UNSLOTH_H3_DIFFUSERS_WIDE_TIERS", "0")
++    assert _route() == {}
++
++
++def test_radeon_cards_get_the_rows_of_their_own_chip(monkeypatch):
++    import utils.hardware.amd as amd
++    from utils.hardware import hardware
++
++    monkeypatch.setattr(hardware, "IS_ROCM", True)
++    for chips, expected in (
++        (["gfx1200", "gfx1036"], {_IMAGE: (15.5, 27.0), _TURBO: (15.5, 27.0)}),
++        (["gfx1201"], {_IMAGE: (31.0, 29.0), _LTX: (31.0, 110.0)}),
++        (["gfx1100"], {}),
++        (None, {}),
++    ):
++        monkeypatch.setattr(amd, "amd_kfd_gpu_gfx_targets", lambda chips=chips: chips)
++        tiers = {k: v for k, v in _route(nvidia=False).items() if k in (_IMAGE, _TURBO, _LTX)}
++        assert {k: (t["gpu_gb"], t["system_ram_gb"]) for k, (t,) in tiers.items()} == expected
++        for (tier,) in tiers.values():
++            assert tier["requires_dense_quant"] is False
++            assert tier["requires_quantised_streaming"] is False
++
++
++def test_a_failing_row_reader_keeps_the_video_rows(monkeypatch):
++    import core.inference.media_fit_rows as rows
++
++    def broken(nvidia=False):
++        raise OSError
++
++    monkeypatch.setattr(rows, "measured_fit_tiers", broken)
++    assert list(_route()) == ["minimaxai/minimax-h3"]
++
++
++def test_the_polled_route_never_imports_torch():
++    code = (
++        "import sys; from core.inference.media_fit_rows import measured_fit_tiers as f;"
++        "f(nvidia = True); assert 'torch' not in sys.modules"
++    )
++    subprocess.run([sys.executable, "-c", code], cwd=_BACKEND, check=True, timeout=120)
+diff --git a/studio/frontend/src/features/model-picker/components/model-selector/media-picker-fit.ts b/studio/frontend/src/features/model-picker/components/model-selector/media-picker-fit.ts
+index 6fd5e6b09cd..bc54536be4b 100644
+--- a/studio/frontend/src/features/model-picker/components/model-selector/media-picker-fit.ts
++++ b/studio/frontend/src/features/model-picker/components/model-selector/media-picker-fit.ts
+@@ -6,6 +6,7 @@ import type { VramFitStatus } from "../../../../lib/vram.ts";
+ import {
+   artifactForRepoId,
+   curatedArtifactFit,
++  metOffloadTierRamGb,
+   type CatalogGroup,
+   type DeviceBudget,
+ } from "./model-catalog.ts";
+@@ -34,12 +35,14 @@ export function curatedPickerFit(
+   // Reserve working memory using the catalog's existing 70% allowance.
+   const allowanceGb = deviceGb * 0.7;
+   const withinPool = fit.sizeGb <= allowanceGb;
++  const measuredRamGb = hit ? metOffloadTierRamGb(hit.artifact, budget) : undefined;
+   const fits = tiered
+     ? fit.fits && (!budget.hostPooledMemory || withinPool)
+-    : (!budget.hostPooledMemory && fit.fits) || withinPool;
++    : (!budget.hostPooledMemory && (fit.fits || measuredRamGb != null)) || withinPool;
+   const offloads = fits && ramGb > 0 && fit.sizeGb > budget.gpuGb * 0.7;
+   const status = !fits ? ("exceeds" as const) : offloads ? ("offload" as const) : null;
+-  if (tiered) return { ...fit, fits, status };
++  // A tiered row's size is its bf16 download; what an offloaded load asks of this PC is the tier's free RAM.
++  if (tiered) return { ...fit, fits, status, ramGb: status === "offload" ? measuredRamGb : undefined };
+   return {
+     ...fit,
+     fits,
+diff --git a/studio/frontend/src/features/model-picker/components/model-selector/model-catalog.ts b/studio/frontend/src/features/model-picker/components/model-selector/model-catalog.ts
+index f4d414dd122..a8ecc4c6e3c 100644
+--- a/studio/frontend/src/features/model-picker/components/model-selector/model-catalog.ts
++++ b/studio/frontend/src/features/model-picker/components/model-selector/model-catalog.ts
+@@ -1391,10 +1391,13 @@ export interface OffloadFitTier {
+   requiresDenseQuant?: boolean;
+ }
+ 
++// Cards report slightly under their nominal size: 23.99 GiB on an RTX 4090, 47.99 on an RTX 6000 Ada.
++const CARD_SIZE_SLACK_GB = 0.1;
++
+ function offloadTierMet(tier: OffloadFitTier, budget: DeviceBudget): boolean {
+   if (tier.requiresQuantisedStreaming && budget.quantisedStreaming !== true) return false;
+   if (tier.requiresDenseQuant && !budget.denseQuantSchemes?.length) return false;
+-  return budget.gpuGb >= tier.gpuGb && budget.systemRamGb >= tier.systemRamGb;
++  return budget.gpuGb + CARD_SIZE_SLACK_GB >= tier.gpuGb && budget.systemRamGb >= tier.systemRamGb;
+ }
+ 
+ export interface DeviceBudget {
+@@ -1410,7 +1413,7 @@ export interface DeviceBudget {
+   denseQuantSchemes?: readonly string[];
+   /** Group offload can stream torchao weights; absent = unknown, so streamed tiers are not offered. */
+   quantisedStreaming?: boolean;
+-  /** Backend extra tiers by lower-cased repo id; only widen catalog tiers, ignored elsewhere. */
++  /** Backend extra tiers by lower-cased repo id; they only widen a row's own rule. */
+   extraOffloadFitTiers?: Readonly<Record<string, readonly OffloadFitTier[]>>;
+ }
+ 
+@@ -1424,6 +1427,16 @@ function artifactOffloadTiers(
+   return extra?.length ? [...own, ...extra] : own;
+ }
+ 
++/** Least free RAM among the measured tiers this device meets; undefined when it meets none. */
++export function metOffloadTierRamGb(
++  artifact: ModelArtifact,
++  budget: DeviceBudget,
++): number | undefined {
++  const extra = budget.extraOffloadFitTiers?.[artifact.repoId.trim().toLowerCase()] ?? [];
++  const met = [...(artifact.offloadFitTiers ?? []), ...extra].filter((tier) => offloadTierMet(tier, budget));
++  return met.length ? Math.min(...met.map((tier) => tier.systemRamGb)) : undefined;
++}
++
+ /** GGUF fit, delegated to the formula the Hub badge uses. */
+ export function classifyGgufFit(
+   sizeBytes: number,
+diff --git a/studio/frontend/src/features/model-picker/components/model-selector/pickers.tsx b/studio/frontend/src/features/model-picker/components/model-selector/pickers.tsx
+index dcdef25b9dc..9411e845afc 100644
+--- a/studio/frontend/src/features/model-picker/components/model-selector/pickers.tsx
++++ b/studio/frontend/src/features/model-picker/components/model-selector/pickers.tsx
+@@ -1268,6 +1268,7 @@ export function ModelRow({
+   vramStatus,
+   vramEst,
+   vramBudget,
++  offloadRamGb,
+   gpuGb,
+   tooltipText,
+   hubUrl,
+@@ -1296,6 +1297,8 @@ export function ModelRow({
+   vramStatus?: PickerFitStatus | null;
+   vramEst?: number;
+   vramBudget?: CuratedBudget;
++  /** Free RAM a measured offload tier asks for; replaces the bf16 size in the tooltip. */
++  offloadRamGb?: number;
+   gpuGb?: number;
+   tooltipText?: ReactNode;
+   /** Hugging Face address shown on hover for Hub rows. */
+@@ -1335,7 +1338,7 @@ export function ModelRow({
+           ? curatedBudgetText(vramEst, gpuGb, vramBudget)
+           : `Needs ~${formatGiB(vramEst)} memory (GPU: ${formatGiB(gpuGb)})`
+         : vramStatus === "offload"
+-          ? `~${formatGiB(vramEst)} memory. Might be slower with RAM offloading.`
++          ? `${offloadRamGb ? `Needs ~${formatGiB(offloadRamGb)} of free RAM` : `~${formatGiB(vramEst)} memory`}. Might be slower with RAM offloading.`
+           : vramStatus === "tight" || vramStatus === "marginal"
+             ? `~${formatGiB(vramEst)} VRAM (tight fit on ${formatGiB(gpuGb)})`
+             : `~${formatGiB(vramEst)} VRAM`
+@@ -5041,6 +5044,7 @@ export function HubModelPicker({
+         status: PickerFitStatus | null;
+         est: number;
+         budget?: CuratedBudget;
++        ramGb?: number;
+       }
+     >();
+     /** Returns the verdict, not a boolean, so `marginal`/`partial` still badge. */
+@@ -5158,6 +5162,7 @@ export function HubModelPicker({
+           status: curatedFit.status,
+           est: curatedFit.sizeGb ? Math.round(curatedFit.sizeGb) : 0,
+           budget: curatedBudget(curatedFit),
++          ramGb: "ramGb" in curatedFit ? curatedFit.ramGb : undefined,
+         });
+         continue;
+       }
+@@ -6818,6 +6823,7 @@ export function HubModelPicker({
+         status: PickerFitStatus | null;
+         detail: string | null;
+         budget?: CuratedBudget;
++        ramGb?: number;
+       }
+     >();
+     const pipelineBudget = artifactBudget(loadScopedGpu(gpu, Boolean(task)));
+@@ -6833,6 +6839,7 @@ export function HubModelPicker({
+           status: curatedFit.status,
+           detail: params ? formatCompact(params) : null,
+           budget: curatedBudget(curatedFit),
++          ramGb: "ramGb" in curatedFit ? curatedFit.ramGb : undefined,
+         });
+         continue;
+       }
+@@ -8872,6 +8879,7 @@ export function HubModelPicker({
+                                 vramStatus={info?.status ?? null}
+                                 vramEst={info?.est}
+                                 vramBudget={info?.budget}
++                                offloadRamGb={info?.ramGb}
+                                 gpuGb={isG ? expanderGpuGb : expanderSystemGpuGb}
+                                 onArrowDownIntoChildren={
+                                   expandedGguf === id
+@@ -9002,6 +9010,9 @@ export function HubModelPicker({
+                               vramBudget={
+                                 isKnownGgufRepo(id) ? undefined : vram?.budget
+                               }
++                              offloadRamGb={
++                                isKnownGgufRepo(id) ? undefined : vram?.ramGb
++                              }
+                               gpuGb={
+                                 isKnownGgufRepo(id)
+                                   ? expanderGpuGb
+diff --git a/studio/frontend/src/lib/offload-fit-tiers.ts b/studio/frontend/src/lib/offload-fit-tiers.ts
+index e8122a3be6e..6638e3062a3 100644
+--- a/studio/frontend/src/lib/offload-fit-tiers.ts
++++ b/studio/frontend/src/lib/offload-fit-tiers.ts
+@@ -6,6 +6,7 @@ export interface ReportedOffloadFitTier {
+   gpuGb: number;
+   systemRamGb: number;
+   requiresQuantisedStreaming?: boolean;
++  requiresDenseQuant?: boolean;
+ }
+ 
+ /** Malformed tiers are dropped, never coerced; missing streaming flag means required. */
+@@ -37,6 +38,7 @@ export function normalizeReportedOffloadFitTiers(
+         gpuGb,
+         systemRamGb,
+         requiresQuantisedStreaming: t.requires_quantised_streaming !== false,
++        ...(t.requires_dense_quant === true && { requiresDenseQuant: true }),
+       });
+     }
+     if (kept.length) out[repoId.trim().toLowerCase()] = kept;
+diff --git a/studio/frontend/tests/media-fit-rows.test.ts b/studio/frontend/tests/media-fit-rows.test.ts
+new file mode 100644
+index 00000000000..feff5b24c33
+--- /dev/null
++++ b/studio/frontend/tests/media-fit-rows.test.ts
+@@ -0,0 +1,110 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import assert from "node:assert/strict";
++import { test } from "node:test";
++import { curatedPickerFit } from "../src/features/model-picker/components/model-selector/media-picker-fit.ts";
++import {
++  AUDIO_CATALOG,
++  IMAGE_CATALOG,
++  VIDEO_CATALOG,
++} from "../src/features/model-picker/components/model-selector/model-catalog.ts";
++import { normalizeReportedOffloadFitTiers } from "../src/lib/offload-fit-tiers.ts";
++
++const H3_IMAGE = "MiniMaxAI/MiniMax-H3-Image";
++const LTX = "Lightricks/LTX-2.5-Diffusers";
++const TURBO = "Qwen/Qwen-Image-2.1-Turbo";
++const row = (gpu_gb: number, system_ram_gb: number, requires_quantised_streaming = false) => ({
++  gpu_gb,
++  system_ram_gb,
++  requires_quantised_streaming,
++  requires_dense_quant: true,
++});
++// What /api/system reports on NVIDIA under Linux (media_fit_rows.py).
++const EXTRA = normalizeReportedOffloadFitTiers({
++  "minimaxai/minimax-h3-image": [row(11.5, 28), row(15.5, 24)],
++  "qwen/qwen-image-2.1-turbo": [row(11.5, 10)],
++  "lightricks/ltx-2.5-diffusers": [row(22, 50, true)],
++});
++// GiB as nvidia-smi's MiB total becomes them.
++const budget = (mib: number, systemRamGb: number, more = {}) => ({
++  gpuGb: Math.round((mib / 1024) * 100) / 100,
++  systemRamGb,
++  denseQuantSchemes: ["int8", "fp8"],
++  quantisedStreaming: true,
++  extraOffloadFitTiers: EXTRA,
++  ...more,
++});
++
++test("MiniMax-H3-Image is offered on the cards it was run on, with the RAM it needs", () => {
++  for (const [name, mib, ram, needs] of [
++    ["RTX 3060", 12288, 28, 28],
++    ["RTX 5070", 12227, 40, 28],
++    ["RTX 4060 Ti", 16380, 27, 24],
++    ["RTX 5060 Ti", 16311, 24, 24],
++    ["RTX 4090", 24564, 24, 24],
++  ] as const) {
++    const fit = curatedPickerFit(H3_IMAGE, IMAGE_CATALOG, budget(mib, ram));
++    assert.equal(fit?.status, "offload", name);
++    assert.equal(fit && "ramGb" in fit ? fit.ramGb : undefined, needs, name);
++  }
++});
++
++test("MiniMax-H3-Image still says no where it was never run or is refused", () => {
++  for (const [name, b] of [
++    ["6 GB card", budget(6144, 64)],
++    ["8 GB card", budget(8192, 64)],
++    ["12 GB card, 27 GB of free RAM", budget(12288, 27)],
++    ["16 GB card, 12 GB of free RAM", budget(16380, 12)],
++    ["no int8", budget(16380, 64, { denseQuantSchemes: [] })],
++    ["shared memory", budget(16380, 64, { hostPooledMemory: true })],
++    ["no rows reported (Windows, WSL2)", budget(16380, 64, { extraOffloadFitTiers: {} })],
++  ] as const) {
++    assert.equal(curatedPickerFit(H3_IMAGE, IMAGE_CATALOG, b)?.status, "exceeds", name);
++  }
++});
++
++test("a Radeon row does not ask for the NVIDIA scheme list", () => {
++  const host = (repo: string, gpu_gb: number, system_ram_gb: number) => ({
++    denseQuantSchemes: [],
++    quantisedStreaming: false,
++    extraOffloadFitTiers: normalizeReportedOffloadFitTiers({
++      [repo.toLowerCase()]: [{ ...row(gpu_gb, system_ram_gb), requires_dense_quant: false }],
++    }),
++  });
++  for (const [id, mib, ram, extra] of [
++    [H3_IMAGE, 16304, 28, host(H3_IMAGE, 15.5, 27)],
++    [TURBO, 16304, 28, host(TURBO, 15.5, 27)],
++    [H3_IMAGE, 32624, 58, host(H3_IMAGE, 31, 29)],
++  ] as const) {
++    assert.equal(curatedPickerFit(id, IMAGE_CATALOG, budget(mib, ram, extra))?.status, "offload", id);
++    assert.equal(curatedPickerFit(id, IMAGE_CATALOG, budget(mib, 12, extra))?.fits, false, id);
++  }
++  const ltx = host(LTX, 31, 110);
++  assert.equal(curatedPickerFit(LTX, VIDEO_CATALOG, budget(32624, 115, ltx))?.fits, true);
++  assert.equal(curatedPickerFit(LTX, VIDEO_CATALOG, budget(32624, 58, ltx))?.fits, false);
++});
++
++test("LTX-2.5 is offered on 24 GB cards in a 64 GB PC", () => {
++  for (const mib of [24564, 24576, 23034]) {
++    assert.equal(curatedPickerFit(LTX, VIDEO_CATALOG, budget(mib, 54))?.fits, true);
++  }
++  assert.equal(curatedPickerFit(LTX, VIDEO_CATALOG, budget(16380, 110))?.fits, false);
++  assert.equal(curatedPickerFit(LTX, VIDEO_CATALOG, budget(24564, 40))?.fits, false);
++  assert.equal(curatedPickerFit(LTX, VIDEO_CATALOG, budget(24564, 54, { quantisedStreaming: false }))?.fits, false);
++});
++
++test("a reported row also widens a model the catalog has no tiers for", () => {
++  assert.equal(curatedPickerFit(TURBO, IMAGE_CATALOG, budget(12288, 11))?.status, "offload");
++  assert.equal(curatedPickerFit(TURBO, IMAGE_CATALOG, budget(12288, 9))?.fits, false);
++  assert.equal(curatedPickerFit(TURBO, IMAGE_CATALOG, budget(8192, 11))?.fits, false);
++  assert.equal(curatedPickerFit(TURBO, IMAGE_CATALOG, budget(12288, 11, { hostPooledMemory: true }))?.fits, false);
++});
++
++test("a card a hair under its nominal size meets that size", () => {
++  const none = { extraOffloadFitTiers: {} };
++  assert.equal(curatedPickerFit("MiniMaxAI/MiniMax-Music3", AUDIO_CATALOG, budget(24564, 32))?.fits, true);
++  assert.equal(curatedPickerFit("MiniMaxAI/MiniMax-Music3", AUDIO_CATALOG, budget(23034, 32))?.fits, false);
++  assert.equal(curatedPickerFit(LTX, VIDEO_CATALOG, budget(24564, 80, none))?.fits, true);
++  assert.equal(curatedPickerFit(LTX, VIDEO_CATALOG, budget(49140, 50, none))?.fits, true);
++});

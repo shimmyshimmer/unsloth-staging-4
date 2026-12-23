@@ -1,0 +1,37 @@
+name: staging picker fit
+on:
+  pull_request:
+    branches: [upstream-main]
+permissions:
+  contents: read
+env:
+  BASE: 80fb58adf7
+jobs:
+  shots:
+    name: lists ${{ matrix.side }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [before, after]
+    env:
+      UNSLOTH_STUDIO_DISABLE_PUBLIC_CHECK: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          set -eo pipefail; kit=$PWD/.github/kit; git clone -q --filter=blob:none https://github.com/unslothai/unsloth ~/src; cd ~/src; git checkout -q $BASE
+          if [ "${{ matrix.side }}" = after ]; then git apply "$kit/change.patch"; fi; git status --short
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet; bash install.sh --local < /dev/null 2>&1 | tail -30
+      - run: |
+          set -eo pipefail; kit=$PWD/.github/kit; pip install -q 'playwright>=1.45,<2' psutil; python -m playwright install --with-deps chromium > /dev/null
+          cd ~/src; U=~/.unsloth/studio/unsloth_studio/bin/unsloth; ls ~/.unsloth/studio; "$U" studio -H 127.0.0.1 -p 18888 > ~/studio.log 2>&1 &
+          cd - > /dev/null; for i in $(seq 120); do curl -fsS http://127.0.0.1:18888/api/health > /dev/null 2>&1 && break; sleep 3; done
+          python "$kit/shots.py" http://127.0.0.1:18888 ~/.unsloth/studio ~/src ${{ matrix.side }} shots || { tail -40 ~/studio.log | grep -vi password; exit 1; }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: always()
+        with:
+          name: shots-${{ matrix.side }}
+          path: shots
