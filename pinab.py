@@ -5,6 +5,7 @@ import base64, hashlib, io, json, logging, os, platform, re, shutil, subprocess,
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent; HERE = HERE if (HERE / "ref.png").exists() else Path(os.environ.get("SHIP") or os.getcwd()).resolve(); W = Path(os.environ.get("W") or "pinab_work").resolve(); ART = Path(os.environ.get("ART") or "artifacts").resolve()
+if os.environ.get("BASE_ENV"): os.environ["PYTHONDONTWRITEBYTECODE"] = "1"; sys.dont_write_bytecode = True   # leave no cache files in the environment we only read
 ACC = os.environ.get("ACC", "cpu"); WIN, MAC = os.name == "nt", sys.platform == "darwin"; T0 = time.time()
 BASE_SHA = os.environ.get("BASE_SHA", "59eb20deae91b6ff5553c794c12adbee13abe068"); BUDGET = float(os.environ.get("BUDGET_MIN", "300")) * 60
 FOX = "a red fox sitting in fresh snow at dawn, detailed fur, soft golden light, 35mm photo"
