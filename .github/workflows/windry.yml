@@ -1,4 +1,4 @@
-name: Windows script check, torch from another environment
+name: Windows script check, torch from another environment (2)
 on:
   push:
     branches: ['sdcpp-pin-dec22']
