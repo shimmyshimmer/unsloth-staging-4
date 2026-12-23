@@ -1,0 +1,21 @@
+name: Windows script check, torch from another environment
+on:
+  push:
+    branches: ['sdcpp-pin-dec22']
+    paths: ['.github/workflows/windry.yml']
+permissions:
+  contents: read
+jobs:
+  dry:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults: {run: {shell: bash}}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: |
+          python -m pip install -q uv; mkdir j; cd j; uv venv -q other --python 3.12; uv pip install -q --python other/Scripts/python.exe torch torchvision --index-url https://download.pytorch.org/whl/cpu; cp ../h/{pinab.py,ref.png,head.diff} .; ls other/Lib/site-packages | sort > before.txt
+          set -o pipefail; rc=0; env ACC=cpu ENGINE=sd_cpp BASE_ENV="$(cygpath -m "$PWD/other")" SHARED_HF=1 ORDER=AB CELLS=klein4b "SET=klein4b.ngens=1;klein4b.steps=1;klein4b.px=256" BUDGET_MIN=80 W=work ART=new python -u pinab.py run 2>&1 | tee new.log || rc=$?
+          ls other/Lib/site-packages | sort | diff before.txt - && echo "Z OTHER ENV UNCHANGED"; ls work/venv/Lib/site-packages | grep -iE '^torch(vision)?$' && echo "Z TORCH WAS INSTALLED AGAIN"; du -sm work | tail -1; exit $rc
