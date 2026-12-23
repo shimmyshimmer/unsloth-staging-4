@@ -28,7 +28,7 @@ from pydantic import (
 )
 
 from auth.authentication import get_current_subject
-from core import chat_originals
+from core import chat_display, chat_originals
 from auth import policy
 from routes.sidebar_sections import router as sidebar_sections_router
 from routes.chat_generation_runs import cancel_account_run
@@ -92,6 +92,7 @@ from storage.studio_db import (
     list_chat_legacy_imports,
     list_chat_settings,
     list_chat_messages,
+    list_chat_message_changes,
     list_chat_messages_for_threads,
     count_chat_messages_for_threads,
     list_chat_threads,
@@ -102,6 +103,7 @@ from storage.studio_db import (
     migrate_chat_pins,
     PRESET_EDITED_KEYS,
     sync_chat_messages,
+    thread_system_project,
     update_chat_project,
     update_chat_thread,
     upsert_chat_project,
@@ -230,6 +232,7 @@ class ChatThread(BaseModel):
     sleepUntil: Optional[SqliteInt] = None
     sleepEvent: Optional[Literal["run"]] = None
     settings: Optional[ChatThreadSettings] = None
+    systemProject: Optional[str] = None
 
     @field_serializer("settings")
     def _only_the_keys_the_snapshot_stored(
@@ -923,6 +926,7 @@ def list_threads(
         pair_id = pair_id,
         project_id = project_id,
         include_archived = include_archived,
+        include_system = False,
     )
     return ChatThreadListResponse(
         threads = [thread_from_row(t) for t in threads],
@@ -1036,7 +1040,15 @@ def get_thread(thread_id: str, current_subject: str = Depends(get_current_subjec
     thread = get_chat_thread(thread_id)
     if thread is None:
         raise HTTPException(status_code = 404, detail = f"Thread {thread_id} not found")
-    return thread_from_row(thread)
+    system = thread_system_project(thread_id) if thread.get("projectId") else None
+    return thread_from_row({**thread, "systemProject": system})
+
+
+def _refuse_system_thread(thread_id: str) -> None:
+    if thread_system_project(thread_id):
+        raise HTTPException(
+            status_code = 409, detail = "The agent writes this conversation; use the Agent window."
+        )
 
 
 @router.patch("/threads/{thread_id}", response_model = ChatThread)
@@ -2190,13 +2202,81 @@ def _json_response(parts: list[bytes]) -> Response:
     return Response(content = b"".join(parts), media_type = "application/json")
 
 
+def _agent_session(thread: Optional[dict]) -> Optional[str]:
+    from core.inference.tools import project_session_id
+    if not thread or not thread.get("projectId") or not thread_system_project(thread["id"]):
+        return None
+    return project_session_id(thread["projectId"])
+
+
+def _shown_message(message: dict, agent_session: Optional[str]) -> dict:
+    return chat_display.card_message(message, agent_session) if agent_session else message
+
+
 @router.get("/threads/{thread_id}/messages", response_model = ChatMessageListResponse)
 def get_thread_messages(thread_id: str, current_subject: str = Depends(get_current_subject)):
-    if get_chat_thread(thread_id) is None:
+    thread = get_chat_thread(thread_id)
+    if thread is None:
         raise HTTPException(status_code = 404, detail = f"Thread {thread_id} not found")
+    session = _agent_session(thread)
     parts = [b'{"messages":']
-    _append_messages_json(parts, [ChatMessage(**m) for m in list_chat_messages(thread_id)])
+    _append_messages_json(
+        parts, [ChatMessage(**_shown_message(m, session)) for m in list_chat_messages(thread_id)]
+    )
     parts.append(b"}")
+    return _json_response(parts)
+
+
+class ChatMessageDeltaRequest(BaseModel):
+    view: Optional[Literal["display"]] = None
+    known: dict[str, str] = Field(default_factory = dict, max_length = 200_000)
+
+
+class ChatMessageDeltaResponse(BaseModel):
+    ids: list[str]
+    messages: list[ChatMessage]
+    digests: dict[str, str]
+
+
+@router.post("/threads/{thread_id}/messages:delta", response_model = ChatMessageDeltaResponse)
+def delta_thread_messages(
+    thread_id: str,
+    payload: ChatMessageDeltaRequest,
+    current_subject: str = Depends(get_current_subject),
+):
+    """The thread's message ids in list order, plus only the messages that are not in `known` as
+    they are now, with their digests: the reader keeps the rest from its earlier answer. With
+    view=display, a thread the server writes has long tool results cut to a preview."""
+    thread = get_chat_thread(thread_id)
+    if thread is None:
+        raise HTTPException(status_code = 404, detail = f"Thread {thread_id} not found")
+    session = _agent_session(thread)
+    display = payload.view == "display" and session is not None
+    held: dict[str, bytes] = {}
+
+    def have(message_id: str, digest: str) -> bool:
+        encoded = chat_display.DISPLAY_ROWS.get(message_id, digest)
+        if encoded is not None:
+            held[message_id] = encoded
+        return encoded is not None
+
+    ids, changed, digests = list_chat_message_changes(
+        thread_id,
+        payload.known,
+        tag = chat_display.DIGEST_TAG if display else "",
+        have = have if display else None,
+    )
+    for row in changed:
+        row = _shown_message(row, session)
+        if display:
+            row = chat_display.trimmed_message(row)
+        encoded = _MESSAGE_JSON.dump_json(ChatMessage(**row), by_alias = True)
+        if display:
+            chat_display.DISPLAY_ROWS.put(row["id"], digests[row["id"]], encoded)
+        held[row["id"]] = encoded
+    parts = [b'{"ids":', json.dumps(ids).encode(), b',"messages":[']
+    parts.append(b",".join(held[message_id] for message_id in ids if message_id in held))
+    parts.extend([b'],"digests":', json.dumps(digests).encode(), b"}"])
     return _json_response(parts)
 
 
@@ -2392,12 +2472,29 @@ def get_thread_message(
     message_id: str,
     current_subject: str = Depends(get_current_subject),
 ):
-    if get_chat_thread(thread_id) is None:
+    thread = get_chat_thread(thread_id)
+    if thread is None:
         raise HTTPException(status_code = 404, detail = f"Thread {thread_id} not found")
     message = get_chat_message(thread_id, message_id)
     if message is None:
         raise HTTPException(status_code = 404, detail = f"Message {message_id} not found")
-    return ChatMessage(**message)
+    return ChatMessage(**_shown_message(message, _agent_session(thread)))
+
+
+@router.get("/threads/{thread_id}/messages/{message_id}/tool-results/{tool_call_id}")
+def get_thread_tool_result(
+    thread_id: str,
+    message_id: str,
+    tool_call_id: str,
+    current_subject: str = Depends(get_current_subject),
+):
+    message = get_chat_message(thread_id, message_id)
+    if message is not None:
+        message = _shown_message(message, _agent_session(get_chat_thread(thread_id)))
+    found = chat_display.tool_result(message, tool_call_id) if message is not None else None
+    if found is None:
+        raise HTTPException(status_code = 404, detail = "Tool result not found")
+    return _json_response([b'{"result":', json.dumps(found[0], ensure_ascii = False).encode(), b"}"])
 
 
 @router.put("/threads/{thread_id}/messages/{message_id}", response_model = ChatMessage)
@@ -2413,6 +2510,7 @@ def save_thread_message(
         raise HTTPException(status_code = 400, detail = "Message id mismatch")
     if get_chat_thread(thread_id) is None:
         raise HTTPException(status_code = 404, detail = f"Thread {thread_id} not found")
+    _refuse_system_thread(thread_id)
     try:
         with chat_revision_probe(thread_id) as probe:
             saved = upsert_chat_message(
@@ -2558,6 +2656,7 @@ def replace_thread_messages(
         )
     if get_chat_thread(thread_id) is None:
         raise HTTPException(status_code = 404, detail = f"Thread {thread_id} not found")
+    _refuse_system_thread(thread_id)
     messages = [message.model_dump() for message in payload.messages]
     try:
         with chat_revision_probe(thread_id) as probe:
@@ -2842,6 +2941,7 @@ def rewind_thread_files(
 
     if get_chat_thread(thread_id) is None:
         raise HTTPException(status_code = 404, detail = f"Thread {thread_id} not found")
+    _refuse_system_thread(thread_id)
     if not payload.dry_run and thread_id in active_generations.active_thread_ids(
         account_access.account_scope()
     ):

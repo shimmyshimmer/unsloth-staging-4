@@ -48,6 +48,17 @@ function watchOpening(): void {
   });
 }
 
+export function openBrowserPage(): void {
+  const state = useBrowserStore.getState();
+  const page = [...chatTabs(state)].reverse().find((tab) => currentEntry(tab).kind === "web");
+  if (!page) {
+    openNewTab("split");
+    return;
+  }
+  state.activateTab(page.id);
+  state.openPanel();
+}
+
 export function BrowserToggleButton({
   active = true,
   hideWhenOpen = true,
@@ -101,14 +112,7 @@ export function BrowserToggleButton({
     clearTimer();
     restore.current = null;
     setMenuOpen(false);
-    const state = useBrowserStore.getState();
-    const page = [...chatTabs(state)].reverse().find((tab) => currentEntry(tab).kind === "web");
-    if (!page) {
-      openNewTab("split");
-      return;
-    }
-    state.activateTab(page.id);
-    state.openPanel();
+    openBrowserPage();
   };
   // The chat stays mounted on other pages: its shortcuts only work while it is shown.
   useShortcut(

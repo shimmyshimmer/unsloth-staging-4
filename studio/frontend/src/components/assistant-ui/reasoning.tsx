@@ -53,6 +53,7 @@ import {
   reasoningRoundKey,
 } from "@/components/assistant-ui/thinking-fold";
 import { toolRunIsExempt } from "@/components/assistant-ui/tool-fold-exemptions";
+import { useTraceExpanded, useTraceVisibility } from "@/components/assistant-ui/trace-expanded";
 import { useDetachThreadFromBottom } from "@/components/assistant-ui/use-intent-aware-autoscroll";
 import { useCollapseScrollLock } from "@/hooks/use-collapse-scroll-lock";
 import { formatWorkedFor } from "@/lib/format-worked-for";
@@ -602,8 +603,9 @@ function ReasoningTail({
 // answer. Later reasoning groups in that span render as plain rounds inside it, following its
 // open state, and the tool groups between them do the same (see tool-group.tsx).
 const ReasoningGroupImpl: ReasoningGroupComponent = (props) => {
+  const traceExpanded = useTraceExpanded();
   const foldToolActivity = useChatPreferencesStore((state) =>
-    foldIsActive(state.foldToolActivityIntoThinking, state.toolVisibility),
+    !traceExpanded && foldIsActive(state.foldToolActivityIntoThinking, state.toolVisibility),
   );
   const folded = useMessageMemo(
     (message) =>
@@ -628,10 +630,13 @@ function ReasoningEndRule({ capped }: { capped: boolean }) {
   );
 }
 
-const FoldedReasoningRound: ReasoningGroupComponent = ({
+const FoldedReasoningRound = ({
   children,
   startIndex,
   endIndex,
+  alone = false,
+}: ComponentProps<ReasoningGroupComponent> & {
+  alone?: boolean;
 }) => {
   const messageId = useAuiState(({ message }) => message.id);
   const roundKey = useMessageMemo(
@@ -642,7 +647,7 @@ const FoldedReasoningRound: ReasoningGroupComponent = ({
     [startIndex],
   );
   const open = useReasoningRoundStore(
-    (state) => roundKey !== null && (state.open[roundKey] ?? false),
+    (state) => alone || roundKey !== null && (state.open[roundKey] ?? false),
   );
   const isStreaming = useAuiState(({ message }) => {
     if (message.status?.type !== "running") return false;
@@ -670,10 +675,11 @@ const FoldedReasoningRound: ReasoningGroupComponent = ({
     reasoningDocuments,
     reasoningContentRef,
   });
-  const closesTrace = useMessageMemo(
+  const endsSpan = useMessageMemo(
     (message) => endsFoldedSpan(message.parts, endIndex),
     [endIndex],
   );
+  const closesTrace = endsSpan && !alone;
   // Hidden, not unmounted, so the text keeps streaming in while the lead is closed.
   return (
     <div
@@ -681,6 +687,11 @@ const FoldedReasoningRound: ReasoningGroupComponent = ({
       data-slot="reasoning-folded-round"
       className={cn(!open && "hidden")}
     >
+      {alone && !isStreaming ? (
+        <span className="float-right ms-3">
+          <ReasoningCopyButton startIndex={startIndex} endIndex={endIndex} />
+        </span>
+      ) : null}
       <ReasoningBody
         transcript={transcript}
         messageId={messageId}
@@ -695,6 +706,10 @@ const FoldedReasoningRound: ReasoningGroupComponent = ({
     </div>
   );
 };
+
+const PlainReasoningGroup: ReasoningGroupComponent = (props) => (
+  <FoldedReasoningRound {...props} alone={true} />
+);
 
 const ReasoningGroupBlock = ({
   children,
@@ -778,8 +793,8 @@ const ReasoningGroupBlock = ({
     [foldLead, startIndex, endIndex],
   );
 
-  const visibility = useChatPreferencesStore(
-    (state) => state.thinkingVisibility,
+  const visibility = useTraceVisibility(
+    useChatPreferencesStore((state) => state.thinkingVisibility),
   );
 
   // null until toggled by hand, then it outranks the setting for the round.
@@ -973,6 +988,7 @@ const ReasoningGroup = memo(ReasoningGroupImpl);
 ReasoningGroup.displayName = "ReasoningGroup";
 
 export {
+  PlainReasoningGroup,
   Reasoning,
   ReasoningGroup,
   ReasoningRoot,

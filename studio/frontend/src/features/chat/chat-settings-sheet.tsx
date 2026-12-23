@@ -60,6 +60,7 @@ import {
   useChatSettingsWidth,
 } from "@/hooks/use-chat-settings-width";
 import { useIsCompact } from "@/hooks/use-mobile";
+import { useChatSurface } from "@/features/claw";
 import { translate, useT } from "@/i18n";
 import { ChevronDownStandardIcon } from "@/lib/chevron-icons";
 import { toast } from "@/lib/toast";
@@ -540,6 +541,7 @@ export function ChatSettingsPanel({
 }: ChatSettingsPanelProps) {
   const asideRef = useRef<HTMLElement>(null);
   const t = useT();
+  const inAgent = useChatSurface() === "claw";
   const params = useChatRuntimeStore((s) => s.params);
   const setParams = useChatRuntimeStore((s) => s.setParams);
   const activeThreadId = useChatRuntimeStore((s) => s.activeThreadId);
@@ -1375,6 +1377,7 @@ export function ChatSettingsPanel({
           </CollapsibleSection>
         )}
 
+        {inAgent ? null : (
         <CollapsibleSection
           label={t("runSettings.sections.preset")} stateKey="Preset"
           headerAction={
@@ -1511,8 +1514,9 @@ export function ChatSettingsPanel({
             </div>
           </div>
         </CollapsibleSection>
+        )}
 
-        {showPromptCachingControl && activeExternalProvider ? (
+        {!inAgent && showPromptCachingControl && activeExternalProvider ? (
           <CollapsibleSection label={t("runSettings.sections.provider")} stateKey="Provider" defaultOpen={true}>
             <div className="flex min-h-8 items-center justify-between gap-3">
               <div className="flex min-w-0 items-center gap-1.5">
@@ -1592,7 +1596,7 @@ export function ChatSettingsPanel({
           </CollapsibleSection>
         ) : null}
 
-        {showOpenAICodeExecSection && activeExternalProvider ? (
+        {!inAgent && showOpenAICodeExecSection && activeExternalProvider ? (
           <CollapsibleSection label={t("runSettings.sections.codeExecution")} stateKey="Code Execution" defaultOpen={false}>
             <OpenAICodeExecSection
               provider={activeExternalProvider}
@@ -1603,6 +1607,7 @@ export function ChatSettingsPanel({
           </CollapsibleSection>
         ) : null}
 
+        {inAgent ? null : (
         <CollapsibleSection
           label={t("runSettings.sections.systemPrompt")} stateKey="System Prompt"
           defaultOpen={true}
@@ -1655,6 +1660,7 @@ export function ChatSettingsPanel({
           </div>
           )}
         </CollapsibleSection>
+        )}
 
         <CollapsibleSection label={t("runSettings.sections.sampling")} stateKey="Sampling" defaultOpen={true}>
           <div className="flex flex-col gap-5">
@@ -1834,6 +1840,8 @@ export function ChatSettingsPanel({
           </div>
         </CollapsibleSection>
 
+            {inAgent ? null : (
+              <>
             {showStudioToolLoopControls ? (
           <CollapsibleSection label={t("runSettings.sections.tools")} stateKey="Tools">
             <div className="flex flex-col gap-5">
@@ -1860,6 +1868,8 @@ export function ChatSettingsPanel({
           <CollapsibleSection label={t("runSettings.sections.retrieval")} stateKey="Retrieval">
             <RetrievalSettingsSection />
           </CollapsibleSection>
+            )}
+              </>
             )}
 
         {modelInfo && (

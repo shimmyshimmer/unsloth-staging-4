@@ -1,0 +1,501 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+from __future__ import annotations
+
+import asyncio
+import threading
+import time
+from typing import TYPE_CHECKING, Any, Optional
+
+from loggers import get_logger
+
+from core.claw.engine import TurnFailed
+
+if TYPE_CHECKING:
+    from core.claw.service import ClawService
+
+logger = get_logger(__name__)
+
+MODEL_WAIT_S = 30 * 60
+PICK_POLL_S = 1.0
+
+
+class ModelKeeper:
+    def __init__(self, claw: "ClawService") -> None:
+        self.claw = claw
+        self.notice_sent = False
+        self.notice_state: Optional[str] = None
+        self.loading_task: Optional[asyncio.Task] = None
+        self.start_failure_shown = False
+        self.launch: Optional[tuple] = None
+        self.picked: Optional[str] = None
+        self.pick_wanted = False
+        self.pick_blocked = False
+        self.pick_task: Optional[asyncio.Task] = None
+        self.pick_load: Optional[tuple[str, threading.Event]] = None
+
+    def internal_request(self, path: str) -> Any:
+        from core.scheduled_tasks.scheduler import in_process_request
+        return in_process_request(self.claw.app, path, self.claw.timezone)
+
+    async def model_state(self) -> dict:
+        from routes.inference import inference_status
+
+        configured = self.claw.config.get("model")
+        if configured and is_connection(configured):
+            return {
+                "ready": True,
+                "loading": False,
+                "model": configured,
+                "context": None,
+                "vision": await asyncio.to_thread(connection_vision, configured),
+            }
+        try:
+            status = await asyncio.create_task(
+                inference_status(
+                    current_subject = self.claw.owner_subject,
+                    via_api_key = False,
+                    model = self.turn_model(),
+                )
+            )
+            data = status.model_dump() if hasattr(status, "model_dump") else dict(status)
+        except Exception as exc:
+            return {
+                "ready": False,
+                "loading": False,
+                "model": None,
+                "context": None,
+                "vision": False,
+                "error": str(exc),
+            }
+        loading = bool(data.get("loading")) or bool(data.get("load_in_flight"))
+        active = data.get("active_model")
+        return {
+            "ready": bool(active) and not loading,
+            "loading": loading,
+            "model": active,
+            "variant": data.get("gguf_variant"),
+            "context": data.get("context_length"),
+            "vision": bool(data.get("is_vision")),
+        }
+
+    def turn_model(self, job_model: Optional[str] = None) -> Optional[str]:
+        if is_connection(job_model):
+            return job_model
+        configured = self.claw.config.get("model")
+        if not configured or is_connection(configured):
+            return configured or None
+        from core.scheduled_tasks.scheduler import _model_is_loaded
+
+        try:
+            return configured if _model_is_loaded(configured) else None
+        except Exception:
+            return None
+
+    async def ensure_model(
+        self,
+        cancel: threading.Event,
+        *,
+        notify: bool = True,
+        wait_s: float = MODEL_WAIT_S,
+        origins: tuple[str, ...] = (),
+    ) -> dict:
+        from core.inference.llama_keepwarm import get_last_unloaded_model
+
+        claw = self.claw
+        deadline = time.monotonic() + wait_s
+        told_blocked = False
+        while True:
+            if self.picked and not (self.pick_blocked and time.monotonic() > deadline):
+                if cancel.is_set() or not claw.running:
+                    raise TurnFailed("cancelled")
+                if self.pick_blocked and notify and not told_blocked:
+                    told_blocked = True
+                    await claw.delivery.notify(
+                        f"[claw] {_blocked_notice(self.picked)} I will reply then, or with the "
+                        f"current model after {int(wait_s // 60)} minutes.",
+                        origins = origins,
+                        kind = "model",
+                        window_text = "",
+                    )
+                self.pick_wanted = True
+                self._load_pick()
+                await asyncio.sleep(0.5)
+                continue
+            state = await self.model_state()
+            if state["ready"]:
+                if self.notice_sent or self.start_failure_shown:
+                    self.notice_sent = False
+                    self.notice_state = None
+                    self.start_failure_shown = False
+                    await claw.studio.clear("model")
+                    claw.emit("model", model_state = "ready")
+                self.keep_launch()
+                return state
+            if cancel.is_set() or not claw.running:
+                raise TurnFailed("cancelled")
+            configured = claw.config.get("model")
+            wanted = configured or get_last_unloaded_model()
+            if (
+                not state["loading"]
+                and wanted
+                and (self.loading_task is None or self.loading_task.done())
+            ):
+                self.loading_task = asyncio.create_task(self.reload_model(configured))
+            waiting = "loading" if state["loading"] or wanted else "none"
+            model = configured or state.get("model") or "the model"
+            if notify and not self.notice_sent:
+                self.notice_sent = True
+                self.notice_state = waiting
+                if waiting == "loading":
+                    text = f"[claw] {model} is loading. I will reply when it is ready."
+                else:
+                    text = "[claw] No model is loaded in Unsloth. Load one, or send /model ID."
+                await claw.delivery.notify(
+                    text,
+                    origins = origins,
+                    kind = "model",
+                    window_text = _window_model_notice(waiting, model, wait_s),
+                )
+                claw.emit("notice", "Waiting for the model.", model_state = waiting)
+            elif notify and self.notice_state != waiting:
+                self.notice_state = waiting
+                await claw.studio.clear("model")
+                await claw.studio.notice(_window_model_notice(waiting, model, wait_s), kind = "model")
+                claw.emit("notice", "Waiting for the model.", model_state = waiting)
+            if time.monotonic() > deadline:
+                raise TurnFailed(
+                    "no_model", f"No model became available within {int(wait_s // 60)} minutes."
+                )
+            check_at = time.monotonic() + 5
+            while time.monotonic() < check_at and not cancel.is_set():
+                await asyncio.sleep(0.25)
+
+    async def pick(self) -> None:
+        configured = self.claw.config.get("model")
+        if not configured or is_connection(configured):
+            self.picked = None
+            return
+        served = await asyncio.to_thread(self.turn_model) is not None
+        if self.claw.config.get("model") != configured:
+            return
+        # In one step with the new pick, or the loop would start the cancelled load again.
+        if self.pick_load and self.pick_load[0] != configured:
+            self.pick_load[1].set()
+        self.picked = None if served else configured
+        if served:
+            return
+        self.claw.emit("model", model_state = "loading")
+        self._load_pick()
+
+    def _load_pick(self) -> None:
+        if self.pick_task is None or self.pick_task.done():
+            self.pick_task = asyncio.create_task(self._loading_pick(), name = "claw-pick")
+
+    async def _loading_pick(self) -> None:
+        claw = self.claw
+        while self.picked and claw.running and claw.lane.turn_active and not self.pick_wanted:
+            await asyncio.sleep(0.5)
+        while claw.running and (model := self.picked):
+            cancel = threading.Event()
+            self.pick_load = (model, cancel)
+            try:
+                ok, detail = await self.load_model(model, cancel)
+            except Exception as exc:
+                ok, detail = False, str(exc)[:400]
+            finally:
+                self.pick_load = None
+            if self.picked != model or cancel.is_set():
+                if not self.picked:
+                    await self.pick()
+                if not self.picked:
+                    claw.emit("model", model_state = "ready")
+                continue
+            if ok is None:
+                await self._wait_for_generations(model)
+                continue
+            if not ok:
+                await self._pick_failed(model, detail)
+            else:
+                await claw.studio.clear("model")
+            if self.picked == model:
+                self.picked = None
+            claw.emit("model", model_state = "ready" if ok else "none")
+        self.pick_wanted = False
+
+    async def _wait_for_generations(self, model: str) -> None:
+        claw = self.claw
+        self.pick_blocked = True
+        try:
+            await claw.studio.notice(
+                f"{_blocked_notice(model)} New messages wait for it up to "
+                f"{MODEL_WAIT_S // 60} minutes. To keep the current model, choose it again.",
+                kind = "model",
+            )
+            while True:
+                await asyncio.sleep(PICK_POLL_S)
+                if self.picked != model or not claw.running or not _generations_running():
+                    break
+        finally:
+            self.pick_blocked = False
+        await claw.studio.clear("model")
+
+    async def _pick_failed(self, model: str, detail: str) -> None:
+        claw = self.claw
+        logger.warning("claw: %s did not load: %s", model, detail)
+        state = await self.model_state()
+        if claw.config.get("model") != model:
+            return
+        text = f"Couldn't load {model_label(model)}: {(detail or 'no reason given').strip().rstrip('.')}."
+        if state.get("model"):
+            variant = state.get("variant")
+            claw.config["model"] = state["model"] + (f":{variant}" if variant else "")
+            await asyncio.to_thread(claw.persist_config)
+            claw.emit("settings")
+            text += f" Still using {model_label(state['model'])}."
+        await claw.studio.notice(text, kind = "model")
+
+    async def preload(self) -> None:
+        self.picked = None
+        configured = self.claw.config.get("model")
+        if not configured or is_connection(configured):
+            return
+        if self.loading_task is not None and not self.loading_task.done():
+            return
+        state = await self.model_state()
+        if state["ready"] or state["loading"] or not self.claw.running:
+            return
+        self.loading_task = asyncio.create_task(self._preload(configured), name = "claw-preload")
+
+    async def _preload(self, configured: str) -> None:
+        claw = self.claw
+        claw.emit("model", model_state = "loading")
+        try:
+            ok, detail = await self.reload_model(configured)
+        except Exception as exc:
+            ok, detail = False, str(exc)[:400]
+        if not claw.running:
+            return
+        if ok:
+            claw.emit("model", model_state = "ready")
+            return
+        logger.warning("claw: %s did not load at start: %s", configured, detail)
+        from core.claw import workspace
+
+        name = workspace.identity_name() or "Slothy"
+        reason = (detail or "no reason given").strip().rstrip(".")
+        self.start_failure_shown = True
+        await claw.studio.notice(
+            f"Couldn't load {model_label(configured)}: {reason}. {name} tries again when a "
+            "message arrives, or choose another model in the message box.",
+            kind = "model",
+        )
+        claw.emit("model", model_state = "none")
+        claw.emit("error", f"The model {configured} did not load at start: {detail}")
+
+    def preloading(self) -> bool:
+        return self.loading_task is not None and not self.loading_task.done()
+
+    def pending_model(self) -> Optional[str]:
+        configured = self.claw.config.get("model")
+        if configured:
+            return configured
+        from core.inference.llama_keepwarm import get_last_unloaded_model
+
+        try:
+            unloaded = get_last_unloaded_model()
+        except Exception:
+            return None
+        return str(unloaded[0]) if unloaded else None
+
+    def state_label(self, state: dict) -> str:
+        if self.picked:
+            return "loading"
+        if state.get("ready"):
+            return "ready"
+        if state.get("loading") or self.preloading():
+            return "loading"
+        return "idle" if self.pending_model() else "none"
+
+    def keep_launch(self) -> None:
+        from core.inference.llama_keepwarm import launch_to_replay, loaded_identity
+        try:
+            identity, launch = loaded_identity(), launch_to_replay()
+        except Exception:
+            logger.debug("claw: could not read the model's launch", exc_info = True)
+            return
+        if identity and launch:
+            self.launch = (identity, launch)
+
+    async def reload_model(self, model: Optional[str]) -> tuple[bool, str]:
+        from core.inference.llama_keepwarm import (
+            end_in_process_request,
+            get_last_unloaded_model,
+            stash_for_reload,
+        )
+        from core.inference.model_identity import split_variant
+        from routes.inference import (
+            _RELOAD_ONLY_MODEL,
+            _maybe_auto_switch_model,
+            _same_launch_target,
+            allow_model_switch_for_request,
+        )
+
+        repo, variant = split_variant(model)
+
+        def configured(identity) -> bool:
+            return bool(identity) and (
+                not model or _same_launch_target(identity[0], identity[1], repo, variant or None)
+            )
+
+        stashed = get_last_unloaded_model()
+        if not configured(stashed):
+            if not model:
+                return False, ""
+            if not self.launch or not configured(self.launch[0]):
+                return await self.load_model(model)
+            stash_for_reload(*self.launch)
+        self.claw.emit("status", f"Loading {model or 'the model'} as it was launched.")
+        request = self.internal_request("/v1/chat/completions")
+        allow_model_switch_for_request(request.scope)
+        restored = False
+        try:
+            await _maybe_auto_switch_model(_RELOAD_ONLY_MODEL, request, self.claw.owner_subject)
+            restored = True
+        except Exception as exc:
+            return False, str(getattr(exc, "detail", None) or exc)[:400]
+        finally:
+            end_in_process_request(request.scope, answered = restored)
+        return True, ""
+
+    async def load_model(
+        self,
+        model: str,
+        cancel: Optional[threading.Event] = None,
+    ) -> tuple[Optional[bool], str]:
+        """None instead of False: refused only because replies are running, so it can load later."""
+        from fastapi import HTTPException
+
+        from core.inference.gpu_arbiter import GpuBusyForAnotherAccountError
+        from core.inference.model_identity import split_variant
+        from core.scheduled_tasks.scheduler import _error_text
+        from hub.services.models.account_access import gpu_busy_error
+        from models.inference import LoadRequest
+        from routes.inference import load_model_gated
+
+        repo, variant = split_variant(model)
+        body: dict = {"model_path": repo}
+        if variant:
+            body["gguf_variant"] = variant
+        self.claw.emit("status", f"Loading {model}.")
+        try:
+            await load_model_gated(
+                LoadRequest.model_validate(body),
+                self.internal_request("/api/inference/load"),
+                self.claw.owner_subject,
+                user_initiated = True,
+                impl_kwargs = {"load_cancel_event": cancel} if cancel else None,
+            )
+        except GpuBusyForAnotherAccountError:
+            return None, _error_text(gpu_busy_error().detail)
+        except HTTPException as exc:
+            error = exc.detail.get("error") if isinstance(exc.detail, dict) else None
+            busy = error in ("active_generations", "gpu_busy")
+            return None if busy else False, _error_text(exc.detail)
+        except Exception as exc:
+            return False, str(exc)[:400]
+        return True, ""
+
+    async def switch(self, arg: str, reply) -> None:
+        state = await self.model_state()
+        if not arg:
+            await reply(
+                f"Model: {state.get('model') or 'none loaded'}"
+                + (" (loading)" if state.get("loading") else "")
+            )
+            return
+        if is_connection(arg):
+            await reply("Connection models are chosen in the Agent window's message box.")
+            return
+        previous = state.get("model")
+        await reply(f"Loading {arg}. This can take a few minutes.")
+        ok, detail = await self.load_model(arg)
+        if ok:
+            self.claw.config["model"] = arg
+            await asyncio.to_thread(self.claw.persist_config)
+            await reply(f"Loaded {arg}.")
+            self.claw.emit("status", f"Model switched to {arg}.")
+        else:
+            await reply(f"Could not load {arg}: {detail}\nStill using {previous or 'no model'}.")
+            self.claw.emit("error", f"Model switch to {arg} failed: {detail}")
+
+
+def _window_model_notice(waiting: str, model: str, wait_s: float) -> str:
+    from core.claw import workspace
+
+    if waiting == "loading":
+        return ""
+    name = workspace.identity_name() or "Slothy"
+    return (
+        f"No model is loaded, so {name} can't reply yet. Load one in Unsloth, or choose one in "
+        f"the message box. Your message waits up to {int(wait_s // 60)} minutes."
+    )
+
+
+def _blocked_notice(model: str) -> str:
+    return f"{model_label(model)} loads when the running chats and jobs finish."
+
+
+def _generations_running() -> bool:
+    from fastapi import HTTPException
+
+    from routes.inference import _raise_or_cancel_active_generations
+
+    try:
+        _raise_or_cancel_active_generations(force = False, action = "Loading a model")
+    except HTTPException:
+        return True
+    return False
+
+
+def model_label(model: str) -> str:
+    name = (model.rstrip("/").split("/")[-1] or model).split(":")[0]
+    return name[:-5] if name.lower().endswith("-gguf") else name
+
+
+def connection_vision(model: str) -> Optional[bool]:
+    from core.inference.openai_codex_client import offered_subscription_model
+    from core.inference.providers import get_provider_info
+    from routes.inference import (
+        _CATALOG_VISION_NAMESPACES,
+        _TEXT_ONLY_PROVIDER_TYPES,
+        _connection_model_ref,
+    )
+    from routes.providers import cached_catalog_model_inputs
+    from storage import providers_db
+
+    provider_id, name = _connection_model_ref(model) or (None, None)
+    config = providers_db.get_provider(provider_id) if provider_id else None
+    kind = (config or {}).get("provider_type")
+    info = get_provider_info(kind) or {}
+    if not info.get("supports_vision") or kind in _TEXT_ONLY_PROVIDER_TYPES:
+        return False
+    known = ((info.get("model_capabilities") or {}).get(name) or {}).get("vision")
+    if known is None and kind == "openai_codex":
+        known = (offered_subscription_model(provider_id, name) or {}).get("vision")
+    if known is not None:
+        return bool(known)
+    namespace = "openai" if kind == "openai_codex" else _CATALOG_VISION_NAMESPACES.get(kind, kind)
+    inputs = cached_catalog_model_inputs(namespace, name)
+    return None if inputs is None else "image" in inputs
+
+
+def is_connection(model: Optional[str]) -> bool:
+    if not model:
+        return False
+    try:
+        from routes.inference import _connection_model_ref
+        return _connection_model_ref(model) is not None
+    except Exception:
+        return False

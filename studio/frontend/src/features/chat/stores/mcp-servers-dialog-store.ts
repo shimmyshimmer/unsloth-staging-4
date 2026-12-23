@@ -6,12 +6,14 @@ import { create } from "zustand";
 /** Lives outside the composer pill so the keyboard shortcut works before MCP is enabled. */
 interface McpServersDialogState {
   open: boolean;
+  editId: string | null;
   setOpen: (open: boolean) => void;
 }
 
 export const useMcpServersDialogStore = create<McpServersDialogState>(
   (set) => ({
     open: false,
+    editId: null,
     setOpen: (open) => set({ open }),
   }),
 );

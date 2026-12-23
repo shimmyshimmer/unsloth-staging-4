@@ -39,6 +39,15 @@ export {
   loadedChatPage,
   prefetchChatPage,
 } from "./load-chat-page";
+export { SkillsMenuBody } from "./skills-composer-button";
+export { readyImageModel } from "./create-image-ready";
+export {
+  generatorRepo,
+  useCreateImageConfirmStore,
+  useCreateImagePickerStore,
+  useCreateImageStore,
+} from "./stores/create-image-store";
+export { useMcpServersDialogStore } from "./stores/mcp-servers-dialog-store";
 export {
   isHeldRenderHtmlToolPart,
   isRenderableRenderHtmlToolPart,
@@ -78,7 +87,11 @@ export {
   type LocalModelInfo,
   CHAT_HISTORY_UPDATED_EVENT,
   fetchSidebarThreadRows,
+  getChatToolResult,
+  updateChatThread,
 } from "./api/chat-api";
+export { fallbackTitleFromUserText, titleCheckpoint } from "./utils/chat-title";
+export { generateTitleWithModel } from "./utils/generate-title";
 export type {
   ApiMonitorEntry,
   BackendModelDetails,
@@ -117,6 +130,7 @@ export {
   useChatShortcutsActive,
 } from "./runtime-provider";
 export { withAttachmentOriginal } from "./attachment-originals";
+export { syncShownThreadScroll, syncThreadScroll } from "./thread-scroll-flag";
 export {
   CHAT_RAG_CAPTION_KEY,
   CHAT_RAG_OCR_KEY,
@@ -158,11 +172,13 @@ export {
 } from "./tool-output-scope";
 export { useToolAwaitingApproval } from "./tool-approval";
 export {
+  FullAccessConfirmContent,
   FullAccessConfirmDialog,
   PermissionModeDropdown,
   useActivePermissionMode,
   usePermissionModeChoice,
   useSandboxCapability,
+  PERMISSION_MODE_OPTIONS,
 } from "./permission-mode-select";
 export { SANDBOX_DOCS_URL, sandboxSwitchState } from "./sandbox-level";
 export { pickSandboxLevel } from "./sandbox-pick";
@@ -240,6 +256,7 @@ export {
   isContextCommand,
 } from "./utils/context-command";
 export {
+  formatTokenCount,
   formatTokenCountFull,
   getSeverityColor,
 } from "./lib/context-usage-bar-state";
@@ -796,3 +813,4 @@ export {
   markAskUserLiteralReply,
   takeAskUserLiteralReply,
 } from "./utils/ask-user";
+export { useRunSettingsDock } from "./stores/run-settings-dock";

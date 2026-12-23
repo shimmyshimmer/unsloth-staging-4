@@ -65308,6 +65308,7 @@ class LlamaCppBackend:
                                                 "provenance": provisional_tool_provenance(
                                                     current_name
                                                 ),
+                                                "argument_preview": True,
                                             }
                                         # Stream argument text so the UI shows code being written:
                                         # backlog first, then fragments; accumulator untouched.
@@ -65467,6 +65468,7 @@ class LlamaCppBackend:
                                                             "provenance": provisional_tool_provenance(
                                                                 _sniffed
                                                             ),
+                                                            "argument_preview": True,
                                                         }
                                                     yield {
                                                         "type": "tool_args",

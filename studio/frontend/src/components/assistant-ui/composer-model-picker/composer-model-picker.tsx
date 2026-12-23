@@ -1938,7 +1938,8 @@ function SearchField({
 export function ComposerModelPicker({
   side = "top",
   align = "end",
-}: { side?: "top" | "bottom"; align?: "start" | "end" }) {
+  gapAbove = PICKER_GAP,
+}: { side?: "top" | "bottom"; align?: "start" | "end"; gapAbove?: number }) {
   const t = useT();
   const rawSource = useComposerModelPickerSource();
   // Chat cannot load an audio model, so its pick opens the page that runs it; a ref, as routing
@@ -3603,7 +3604,7 @@ export function ComposerModelPicker({
     !pane && Boolean(checkpoint && isExternalModelId(checkpoint));
   const chosenEjectable = chosenLoaded || chosenExternal;
   // A Compare pane ejects nothing, and the API page only once its load has settled.
-  const canEject = !pane || pane.loaded === true;
+  const canEject = !pane || pane.loaded === true || pane.ejectsAny === true;
   const eject = (row: Row) => {
     source?.eject(ejectTargetId(row, chosen?.id, servedId));
   };
@@ -5050,7 +5051,7 @@ export function ComposerModelPicker({
     const actionClass =
       "opacity-0 transition-opacity group-hover/row:opacity-100 group-data-[active=true]/row:opacity-100 group-data-[current=true]/row:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100";
     const rowActive = highlight && index === active;
-    const rowCurrent = isChosen || Boolean(row.loaded);
+    const rowCurrent = isChosen || (Boolean(row.loaded) && !pane?.ejectsAny);
     const rowEl = (
       <MemoRow
         key={row.key}
@@ -6343,7 +6344,7 @@ export function ComposerModelPicker({
         align={align}
         alignOffset={alignOffset}
         ref={setPanel}
-        sideOffset={dropsDown ? dropOffset : PICKER_GAP}
+        sideOffset={dropsDown ? dropOffset : gapAbove}
         data-composer-model-picker=""
         style={
           {
@@ -6474,7 +6475,7 @@ export function ComposerModelPicker({
                   />
                 ))}
               </div>
-              {(!pane || pane.loaded) &&
+              {canEject &&
               (chosenEjectable || loadedModels.length > 0) &&
               !pending &&
               !modelLoading ? (

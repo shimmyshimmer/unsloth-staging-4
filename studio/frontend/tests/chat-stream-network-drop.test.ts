@@ -51,6 +51,7 @@ const { completeChat, streamChatCompletions, StreamInterruptedError: Interrupted
       windowEvidenceCount: () => null,
     },
     "./gguf-variants-request": {},
+    "./message-delta-cache": {},
     "./padded-response": { assertCompletedPaddedBody: () => {} },
     "../utils/chat-edited-sampling-keys": { copyChatEditedSamplingKeys: () => {} },
     "@/features/hf-auth": { prepareHfTokenForUse: async () => undefined },

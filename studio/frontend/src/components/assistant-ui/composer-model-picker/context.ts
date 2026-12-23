@@ -48,6 +48,7 @@ export interface ComposerModelPickerSource {
     reasoningPane?: ComparePaneKey;
     ggufVariant: string | null;
     loaded?: boolean;
+    ejectsAny?: boolean;
     loading?: boolean;
     placeholder?: string;
     /** The settings this selection runs with, seeding its Run settings. */

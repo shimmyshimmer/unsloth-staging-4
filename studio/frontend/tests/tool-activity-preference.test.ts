@@ -533,7 +533,8 @@ function preferenceBinding(
     return (
       ts.isCallExpression(init) &&
       ts.isIdentifier(init.expression) &&
-      init.expression.text === "useChatPreferencesStore" &&
+      ["useChatPreferencesStore", "useTraceVisibility"].includes(init.expression.text) &&
+      identifiersIn(init).has("useChatPreferencesStore") &&
       identifiersIn(init).has("toolVisibility")
     );
   })[0] as ts.VariableDeclaration | undefined;

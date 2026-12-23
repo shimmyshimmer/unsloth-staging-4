@@ -7266,6 +7266,13 @@ _ALWAYS_SAFE_TOOLS = frozenset(
         *BROWSER_TOOL_NAMES,
         # Render on the resident image/video model; never load/unload a model or reach the network.
         *MEDIA_CHAT_TOOLS,
+        "send_file",
+        "job",
+        "job_done",
+        "heartbeat",
+        "claw_status",
+        "search_past_conversations",
+        "start_research",
     }
 )
 
@@ -11388,8 +11395,14 @@ def _forget_sandbox_capability_if_the_backend_failed(prepared, output: str) -> N
         logger.debug("could not reset the sandbox probe cache", exc_info = True)
 
 
-def _sandbox_refusal(exc) -> str:
+def _sandbox_refusal(exc, name: str, arguments: dict) -> str:
     """The remediation is part of the answer: the reader can fix the host."""
+    # Windows wraps the policy error, so its cause carries the text.
+    if os_sandbox.WORKDIR_TOO_LARGE_REFUSAL in (str(exc), str(exc.__cause__)):
+        from core.claw.approvals import workspace_too_large_refusal
+        refusal = workspace_too_large_refusal(name, arguments)
+        if refusal is not None:
+            return refusal
     remediation = getattr(exc, "remediation", "") or ""
     return _truncate(f"Execution error: {exc}{(' ' + remediation) if remediation else ''}")
 
@@ -16193,6 +16206,13 @@ def execute_tool(
     if name == "update_todos":
         from .task_list import execute as update_todos
         return update_todos(arguments)
+    from core.claw.tools import TOOL_NAMES as CLAW_TOOL_NAMES
+
+    if name in CLAW_TOOL_NAMES:
+        from core.claw.tools import execute as execute_claw_tool
+        claw_result = execute_claw_tool(name, arguments)
+        if claw_result is not None:
+            return claw_result
 
     if is_computer_tool(name):
         return execute_computer_tool(
@@ -16563,31 +16583,29 @@ def execute_tool(
             )
     # Keep the workdir alive if the chat is deleted during an edit.
     if name == "edit_file":
+        from core.claw.tools import after_edit
         with _session_in_flight(session_id):
-            return _fit_result_to_room(
-                _edit_file(
-                    arguments,
-                    session_id = session_id,
-                    disable_sandbox = disable_sandbox,
-                    edit_version = edit_version,
-                ),
-                name,
+            edited = _edit_file(
+                arguments,
+                session_id = session_id,
+                disable_sandbox = disable_sandbox,
+                edit_version = edit_version,
             )
+            return _fit_result_to_room(after_edit(arguments, edited), name)
     if name in MEDIA_CHAT_TOOLS:
         if name == "generate_image":
             from .generate_image_tool import run_generate_image as run_media_tool
         else:
             from .generate_video_tool import run_generate_video as run_media_tool
+        from core.claw.tools import after_media
         with _session_in_flight(session_id):
-            return _fit_result_to_room(
-                run_media_tool(
-                    arguments,
-                    workdir = _get_workdir(session_id),
-                    cancel_event = cancel_event,
-                    timeout = effective_timeout,
-                ),
-                name,
+            made = run_media_tool(
+                arguments,
+                workdir = _get_workdir(session_id),
+                cancel_event = cancel_event,
+                timeout = effective_timeout,
             )
+            return _fit_result_to_room(after_media(made), name)
     return f"Unknown tool: {name}"
 
 
@@ -17262,7 +17280,9 @@ def _build_rag_autoinject(
     if not enabled and not whole_doc_requested:
         return None
     thread_id = rag_scope.get("thread_id")
-    query = _last_user_text(conversation)
+    from core.claw.tools import search_words
+
+    query = search_words(_last_user_text(conversation))
     try:
         from core.inference import instruction_pin
         from core.rag.tool import (
@@ -26337,7 +26357,7 @@ def _python_exec(
         if cancel_event is not None and cancel_event.is_set():
             # A stop during the (on Windows DACL, multi-second) probe is a cancel, not a sandbox error.
             return "Execution cancelled."
-        return _sandbox_refusal(e)
+        return _sandbox_refusal(e, "python", {"code": code})
     except Exception as e:
         # An exception message can carry arbitrary failure output, so it is capped like a normal result.
         if prepared is not None and prepared.backend == "mxc-processcontainer":
@@ -26678,7 +26698,7 @@ def _bash_exec(
         if cancel_event is not None and cancel_event.is_set():
             # A stop during the (on Windows DACL, multi-second) probe is a cancel, not a sandbox error.
             return "Execution cancelled."
-        return _sandbox_refusal(e)
+        return _sandbox_refusal(e, "terminal", {"command": command})
     except Exception as e:
         # An exception message can carry arbitrary failure output, so it is capped like a normal result.
         if prepared is not None and prepared.backend == "mxc-processcontainer":

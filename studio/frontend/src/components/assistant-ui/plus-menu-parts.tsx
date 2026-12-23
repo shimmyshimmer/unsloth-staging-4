@@ -302,6 +302,10 @@ export function usePlusSearchLabel(): (key: string) => string | undefined {
   };
 }
 
+function stripTrigger(typed: string, trigger: string): string {
+  return typed.startsWith(trigger) ? typed.slice(trigger.length) : typed;
+}
+
 export const PlusMenuQueryContext = createContext("");
 
 /** A search pick means "use this", so it only switches on. */
@@ -323,6 +327,7 @@ export function usePlusMenuSearch(
   inputRef: RefObject<HTMLTextAreaElement | null>,
   onClose: () => void,
   onOpenFromAt?: () => void,
+  triggers = "@",
 ) {
   const base = useRef<string | null>(null);
   const onCloseRef = useRef(onClose);
@@ -334,6 +339,7 @@ export function usePlusMenuSearch(
   const picked = useRef<string | null>(null);
   const atBase = useRef<string | null>(null);
   const atSeen = useRef(false);
+  const atChar = useRef("@");
   if (!open) {
     base.current = null;
     picked.current = null;
@@ -344,14 +350,14 @@ export function usePlusMenuSearch(
   if (text !== base.current) picked.current = null;
   const typed = open ? text.slice(base.current?.length ?? 0) : "";
   const viaAt = open && atBase.current !== null;
-  if (viaAt && typed.startsWith("@")) atSeen.current = true;
+  if (viaAt && typed.startsWith(atChar.current)) atSeen.current = true;
   const atGone =
     viaAt &&
     atSeen.current &&
     picked.current === null &&
-    (!text.startsWith(atBase.current ?? "") || !typed.startsWith("@"));
+    (!text.startsWith(atBase.current ?? "") || !typed.startsWith(atChar.current));
   const query = open
-    ? (picked.current ?? (viaAt ? typed.replace(/^@/, "") : typed).trim())
+    ? (picked.current ?? (viaAt ? stripTrigger(typed, atChar.current) : typed).trim())
     : "";
   useLayoutEffect(() => {
     if (atGone) onCloseRef.current();
@@ -364,17 +370,18 @@ export function usePlusMenuSearch(
       const input = inputRef.current;
       if (!input || event.target !== input) return;
       const { inputType, data, isComposing } = event as InputEvent;
-      if (inputType !== "insertText" || data !== "@" || isComposing) return;
+      if (inputType !== "insertText" || !data || data.length !== 1 || !triggers.includes(data) || isComposing) return;
       const { value, selectionStart, selectionEnd } = input;
       if (!openFromAtRef.current || selectionStart !== value.length || selectionEnd !== value.length) return;
       const before = value.slice(0, -1);
       if (before && !/\s$/.test(before)) return;
       atBase.current = before;
+      atChar.current = data;
       openFromAtRef.current();
     };
     document.addEventListener("input", onInput, true);
     return () => document.removeEventListener("input", onInput, true);
-  }, [open, inputRef]);
+  }, [open, inputRef, triggers]);
 
   const textRef = useRef(text);
   textRef.current = text;
@@ -506,7 +513,7 @@ export function usePlusMenuSearch(
     const before = base.current;
     if (before === null || textRef.current === before) return;
     const typed = textRef.current.slice(before.length);
-    picked.current = (atBase.current === null ? typed : typed.replace(/^@/, "")).trim();
+    picked.current = (atBase.current === null ? typed : stripTrigger(typed, atChar.current)).trim();
     flushSync(() => setTextRef.current(before));
   }, []);
 
@@ -635,7 +642,8 @@ export function usePlusMenuSearch(
     };
   }, [open, query]);
 
-  return { query, viaAt, highlightFirst, onKeyDown, reset, restoreDraft, contentRef, contentProps };
+  const trigger = viaAt ? atChar.current : null;
+  return { query, trigger, viaAt, highlightFirst, onKeyDown, reset, restoreDraft, contentRef, contentProps };
 }
 
 export { PLUS_MENU_SECTIONS, plusHeadingLabel, plusMenuGroups, plusRowSegments } from "@/features/chat/stores/plus-menu-prefs-store";
@@ -731,7 +739,7 @@ export function PlusMenuFooter() {
 }
 
 /** Goes in the panel's `outside` slot: inside the scrolling viewport, WebKitGTK's compositor stops drawing it once the list scrolls. */
-export function PlusMenuSettingsButton() {
+export function PlusMenuSettingsButton({ onOpen }: { onOpen?: () => void }) {
   const t = useT();
   const label = t("composerSettings.settings");
   return (
@@ -740,10 +748,12 @@ export function PlusMenuSettingsButton() {
       aria-label={label}
       title={label}
       onSelect={() =>
-        afterPlusPanelCloses(() =>
-          useSettingsDialogStore.getState().openDialog("chat", {
-            scrollTarget: "chat-menu",
-          }),
+        afterPlusPanelCloses(
+          onOpen ??
+            (() =>
+              useSettingsDialogStore.getState().openDialog("chat", {
+                scrollTarget: "chat-menu",
+              })),
         )
       }
     >

@@ -245,10 +245,11 @@ test("typing in the + panel searches it, and a pick takes the query back out of 
   assert.match(parts, /flushSync\(\(\) => setTextRef\.current\(before\)\)/);
   assert.match(parts, /const onPick = restoreDraft;/);
   // Restoring the draft must not empty the query before the picked row's onSelect reads it.
-  assert.match(parts, /picked\.current = \(atBase\.current === null \? typed : typed\.replace\(\/\^@\/, ""\)\)\.trim\(\);\s*flushSync/);
-  assert.match(parts, /\? \(picked\.current \?\? \(viaAt \? typed\.replace\(\/\^@\/, ""\) : typed\)\.trim\(\)\)/);
-  // An @ opens the panel only at a word start at the end of the text, and deleting it closes the panel.
-  assert.match(parts, /if \(inputType !== "insertText" \|\| data !== "@" \|\| isComposing\) return;/);
+  assert.match(parts, /picked\.current = \(atBase\.current === null \? typed : stripTrigger\(typed, atChar\.current\)\)\.trim\(\);\s*flushSync/);
+  assert.match(parts, /\? \(picked\.current \?\? \(viaAt \? stripTrigger\(typed, atChar\.current\) : typed\)\.trim\(\)\)/);
+  // An @ (or the Agent's /) opens the panel only at a word start at the end of the text, and deleting it closes the panel.
+  assert.match(parts, /triggers = "@",/);
+  assert.match(parts, /if \(inputType !== "insertText" \|\| !data \|\| data\.length !== 1 \|\| !triggers\.includes\(data\) \|\| isComposing\) return;/);
   assert.match(parts, /if \(before && !\/\\s\$\/\.test\(before\)\) return;/);
   assert.match(parts, /if \(atGone\) onCloseRef\.current\(\);/);
   // On the document, checked against the current node: dictation remounts the textarea.
@@ -499,7 +500,7 @@ test("Connected apps and the skill list are menu entries: ordered and pinned lik
 
 test("the Chat menu list has roomy padding, and a heading being renamed is a full pill", () => {
   const src = readSrc("features/settings/components/chat-menu-order-list.tsx");
-  assert.match(src, /className="flex flex-col rounded-\[22px\] border border-border\/70 p-2\.5"/);
+  assert.match(src, /"flex flex-col rounded-\[22px\] border border-border\/70 p-2\.5"/);
   assert.match(src, /className="-ml-1 min-w-0 flex-1 rounded-full bg-transparent px-3 py-1\.5 font-medium/);
   assert.match(src, /className="ml-2 flex size-4 items-center justify-center/);
 });

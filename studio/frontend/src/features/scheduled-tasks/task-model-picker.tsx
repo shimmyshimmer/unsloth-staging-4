@@ -83,12 +83,18 @@ export function TaskModelPicker({
   disabled,
   placeholder,
   align = "end",
+  gapAbove,
+  ejects,
+  loading,
 }: {
   value: string | null;
   onChange: (model: string | null) => void;
   disabled?: boolean;
   placeholder?: string;
   align?: "start" | "end";
+  gapAbove?: number;
+  ejects?: Pick<ComposerModelPickerSource, "eject" | "ejectAll">;
+  loading?: boolean;
 }): ReactElement {
   const t = useT();
   const modelNamesVersion = useModelDisplayNamesVersion();
@@ -151,6 +157,20 @@ export function TaskModelPicker({
     [connectionsEnabled, providers],
   );
 
+  const loadedModels = useChatRuntimeStore((s) => s.loadedModels);
+  const loaded = useMemo(() => {
+    const chosen = taskModelSelection(value);
+    const id = chosen.id.toLowerCase();
+    const quant = chosen.ggufVariant?.toLowerCase();
+    return loadedModels.some(
+      (model) =>
+        [model.id, model.checkpoint].some((name) => name?.toLowerCase() === id) &&
+        (!quant || !model.quant || model.quant.toLowerCase() === quant),
+    );
+  }, [value, loadedModels]);
+  const eject = ejects?.eject;
+  const ejectAll = ejects?.ejectAll;
+
   const source = useMemo<ComposerModelPickerSource>(
     () => ({
       models,
@@ -166,8 +186,8 @@ export function TaskModelPicker({
         }
         onChange(taskModelValue(id, meta));
       },
-      eject: () => undefined,
-      ejectAll: () => undefined,
+      eject: eject ?? (() => undefined),
+      ejectAll: ejectAll ?? (() => undefined),
       open: open && !disabled,
       onOpenChange: (next) => setOpen(next && !disabled),
       configRequest: null,
@@ -182,6 +202,8 @@ export function TaskModelPicker({
       listsAudioChat: true,
       selection: {
         ...taskModelSelection(value),
+        ...(eject ? { loaded, ejectsAny: true } : {}),
+        ...(loading ? { loading } : {}),
         placeholder: placeholder ?? t("scheduledTasks.form.modelLoaded"),
       },
     }),
@@ -196,13 +218,17 @@ export function TaskModelPicker({
       value,
       onChange,
       placeholder,
+      eject,
+      ejectAll,
+      loaded,
+      loading,
       t,
     ],
   );
 
   return (
     <ComposerModelPickerContext.Provider value={source}>
-      <ComposerModelPicker side="bottom" align={align} />
+      <ComposerModelPicker side="bottom" align={align} gapAbove={gapAbove} />
     </ComposerModelPickerContext.Provider>
   );
 }

@@ -2,7 +2,15 @@
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
 import "@/i18n/en/surfaces";
-import { type ComponentProps, useCallback, useEffect, useId, useRef, useState } from "react";
+import {
+  type ComponentProps,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+} from "react";
 import {
   ArrowUpIcon,
   CornerDownRightIcon,
@@ -54,6 +62,8 @@ type PromptQueueListProps = {
   onMove: (id: string, targetId: string) => boolean;
   onSteer: (id: string) => boolean;
   onResume: () => void;
+  remote?: boolean;
+  itemIcon?: (item: PromptQueueUIItem) => ReactNode;
   onClear: () => void;
 };
 
@@ -161,6 +171,8 @@ export function PromptQueueList({
   onMove,
   onSteer,
   onResume,
+  remote = false,
+  itemIcon,
   onClear,
 }: PromptQueueListProps) {
   const t = useT();
@@ -290,7 +302,7 @@ export function PromptQueueList({
       data-queue-frame=""
       className="relative z-0 mx-(--prompt-queue-margin) mb-[calc(-8px*var(--ui-space-scale,1))] overflow-hidden rounded-t-xl border border-border/60 bg-background dark:bg-[color-mix(in_srgb,var(--card)_50%,var(--background))]"
     >
-      {(items.length > 1 || entry.paused) && (
+      {!remote && (items.length > 1 || entry.paused) && (
         <PromptQueueHeader
           entry={entry}
           items={items}
@@ -306,9 +318,11 @@ export function PromptQueueList({
           total: entry.total,
         })}
       >
-        <p id={instructionsId} className="sr-only">
-          {t("promptQueue.reorderInstructions")}
-        </p>
+        {remote ? null : (
+          <p id={instructionsId} className="sr-only">
+            {t("promptQueue.reorderInstructions")}
+          </p>
+        )}
         <div role="status" aria-live="polite" className="sr-only">
           {announcement}
         </div>
@@ -441,8 +455,11 @@ export function PromptQueueList({
                         total: items.length,
                       })}
                       aria-describedby={instructionsId}
-                      className="h-7 w-(--prompt-queue-handle-width) shrink-0 touch-none cursor-grab text-muted-foreground/50 hover:bg-transparent hover:text-muted-foreground/50 active:cursor-grabbing pointer-coarse:h-11 dark:hover:bg-transparent"
-                      disabled={!canMove}
+                      className={cn(
+                        "h-7 w-(--prompt-queue-handle-width) shrink-0 touch-none cursor-grab text-muted-foreground/50 hover:bg-transparent hover:text-muted-foreground/50 active:cursor-grabbing pointer-coarse:h-11 dark:hover:bg-transparent",
+                        remote && "hidden",
+                      )}
+                      disabled={remote || !canMove}
                       onPointerDown={(event) => onPointerDown(event, item.id)}
                       onPointerMove={onPointerMove}
                       onPointerUp={onPointerUp}
@@ -468,10 +485,12 @@ export function PromptQueueList({
                     >
                       <HugeiconsIcon icon={DragDropVerticalIcon} strokeWidth={1.75} className="size-4" />
                     </TooltipIconButton>
-                    <ListEndIcon
-                      className="hidden size-4 shrink-0 text-muted-foreground/60 sm:block"
-                      aria-hidden="true"
-                    />
+                    {itemIcon?.(item) ?? (
+                      <ListEndIcon
+                        className="hidden size-4 shrink-0 text-muted-foreground/60 sm:block"
+                        aria-hidden="true"
+                      />
+                    )}
                     <span className="min-w-0 flex-1 truncate px-1.5 text-sm text-foreground/80">
                       {item.prompt}
                       {item.attachmentNames?.length ? (
@@ -494,8 +513,11 @@ export function PromptQueueList({
                         sendsNow ? "promptQueue.sendNowLabel" : "promptQueue.steerLabel",
                         { position },
                       )}
-                      disabled={!item.canEdit || !item.canRemove}
-                      className="h-7 w-auto shrink-0 gap-1.5 px-2 font-normal text-muted-foreground hover:text-foreground pointer-coarse:h-11"
+                      disabled={remote || !item.canEdit || !item.canRemove}
+                      className={cn(
+                        "h-7 w-auto shrink-0 gap-1.5 px-2 font-normal text-muted-foreground hover:text-foreground pointer-coarse:h-11",
+                        remote && "hidden",
+                      )}
                       onClick={() => {
                         setAnnouncement(
                           t(
@@ -577,16 +599,18 @@ export function PromptQueueList({
                         inputRef.current?.focus();
                       }}
                     >
-                      <DropdownMenuItem
-                        disabled={!item.canEdit}
-                        onSelect={() => {
-                          editFromMenuRef.current = true;
-                          startEditing(item);
-                        }}
-                      >
-                        <HugeiconsIcon icon={Edit03Icon} strokeWidth={1.8} />
-                        {t("promptQueue.editItem")}
-                      </DropdownMenuItem>
+                      {remote ? null : (
+                        <DropdownMenuItem
+                          disabled={!item.canEdit}
+                          onSelect={() => {
+                            editFromMenuRef.current = true;
+                            startEditing(item);
+                          }}
+                        >
+                          <HugeiconsIcon icon={Edit03Icon} strokeWidth={1.8} />
+                          {t("promptQueue.editItem")}
+                        </DropdownMenuItem>
+                      )}
                       <DropdownMenuItem
                         onSelect={() => {
                           void copyToClipboard(item.prompt).then((copied) =>
@@ -603,54 +627,58 @@ export function PromptQueueList({
                         <HugeiconsIcon icon={Copy01Icon} strokeWidth={1.8} />
                         {t("promptQueue.copyItem")}
                       </DropdownMenuItem>
-                      <DropdownMenuSeparator />
-                      <Tooltip
-                        delayDuration={300}
-                        disableHoverableContent={true}
-                      >
-                        <TooltipTrigger
-                          asChild={true}
-                          disableClickToggle={true}
-                        >
-                          <DropdownMenuItem
-                            onSelect={() => {
-                              const behavior =
-                                followUpBehavior === "queue"
-                                  ? "steer"
-                                  : "queue";
-                              setFollowUpBehavior(behavior);
-                              setAnnouncement(
-                                t(
-                                  behavior === "queue"
-                                    ? "promptQueue.announceQueueingOn"
-                                    : "promptQueue.announceQueueingOff",
-                                ),
-                              );
-                            }}
+                      {remote ? null : (
+                        <>
+                          <DropdownMenuSeparator />
+                          <Tooltip
+                            delayDuration={300}
+                            disableHoverableContent={true}
                           >
-                            <ListEndIcon />
-                            {t(
-                              followUpBehavior === "queue"
-                                ? "promptQueue.turnOffQueueing"
-                                : "promptQueue.turnOnQueueing",
-                            )}
-                          </DropdownMenuItem>
-                        </TooltipTrigger>
-                        <TooltipContent
-                          side="top"
-                          align="end"
-                          sideOffset={8}
-                          collisionPadding={8}
-                          className="prompt-queue-option-tooltip pointer-events-none max-w-[min(20rem,calc(100vw-1rem))]"
-                        >
-                          {t(
-                            followUpBehavior === "queue"
-                              ? "promptQueue.queueingOffHint"
-                              : "promptQueue.queueingOnHint",
-                          )}{" "}
-                          {t("promptQueue.queueingHintShared")}
-                        </TooltipContent>
-                      </Tooltip>
+                            <TooltipTrigger
+                              asChild={true}
+                              disableClickToggle={true}
+                            >
+                              <DropdownMenuItem
+                                onSelect={() => {
+                                  const behavior =
+                                    followUpBehavior === "queue"
+                                      ? "steer"
+                                      : "queue";
+                                  setFollowUpBehavior(behavior);
+                                  setAnnouncement(
+                                    t(
+                                      behavior === "queue"
+                                        ? "promptQueue.announceQueueingOn"
+                                        : "promptQueue.announceQueueingOff",
+                                    ),
+                                  );
+                                }}
+                              >
+                                <ListEndIcon />
+                                {t(
+                                  followUpBehavior === "queue"
+                                    ? "promptQueue.turnOffQueueing"
+                                    : "promptQueue.turnOnQueueing",
+                                )}
+                              </DropdownMenuItem>
+                            </TooltipTrigger>
+                            <TooltipContent
+                              side="top"
+                              align="end"
+                              sideOffset={8}
+                              collisionPadding={8}
+                              className="prompt-queue-option-tooltip pointer-events-none max-w-[min(20rem,calc(100vw-1rem))]"
+                            >
+                              {t(
+                                followUpBehavior === "queue"
+                                  ? "promptQueue.queueingOffHint"
+                                  : "promptQueue.queueingOnHint",
+                              )}{" "}
+                              {t("promptQueue.queueingHintShared")}
+                            </TooltipContent>
+                          </Tooltip>
+                        </>
+                      )}
                     </NonModalDropdownMenu>
                   </div>
                 )}
