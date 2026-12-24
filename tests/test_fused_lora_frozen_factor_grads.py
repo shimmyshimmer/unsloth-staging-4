@@ -94,7 +94,7 @@ def test_lora_w_frozen_factor_skips_its_gemm_and_keeps_the_rest(dtype, dropout_p
             assert torch.equal(dA, dA_ref)
         if trainable[1]:
             assert torch.equal(dB, dB_ref)
-        assert n == n_ref - (0 if trainable[0] else 1) - (0 if trainable[1] else 2), (
+        assert n == n_ref - (0 if trainable[0] else 1) - (0 if trainable[1] else 1), (
             trainable,
             n,
             n_ref,

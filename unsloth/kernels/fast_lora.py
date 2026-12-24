@@ -20,7 +20,11 @@ from .utils import (
     _has_active_dora_adapter,
     _has_active_lora_bias,
     _has_multiple_active_adapters,
+    _is_packed_state,
+    _functorch_active,
+    _forward_ad_active,
     addmm_,
+    bnb as _bnb,
     fast_dequantize,
     _base_quant_state,
     get_lora_parameters,
@@ -363,6 +367,33 @@ def _dropout_replay(
     return torch.ops.aten.native_dropout_backward(T, mask, S / (1.0 - p))
 
 
+def _lora_XA(X, A):
+    # Width from A, not X: torch 2.11 can't trace a dropped-out X's size under dynamic compile; result in X's dtype.
+    XA = torch.matmul(X.reshape(-1, A.shape[1]), A.to(X.dtype).t())
+    return XA if XA.dtype is X.dtype else XA.to(X.dtype)
+
+
+def _lora_first_ext(X, XA, W, W_quant, A, B, S, bias):
+    dtype = X.dtype
+    if bias is None:
+        return matmul_lora(
+            X, W, W_quant, A, B, S, use_global_buffer = False, XA = XA, fused_checked = dtype
+        )
+    # PEFT's order for the bias: (lora_B(x) + bias) * scaling. No add(alpha = S), see _matmul_lora_ext.
+    out = torch.addmm(bias.to(dtype), XA, B.to(dtype).t()).mul_(S)
+    if W_quant is not None:
+        W = _dq.dequantize(W, W_quant, use_global_buffer = False, dtype = dtype, rows = XA.shape[0])
+    X2d = X.reshape(-1, X.shape[-1])
+    if _is_compiling():
+        # Functional addmm; .to() only if the dtype differs, since torch 2.11 traces zero grads after a no-op .to().
+        out = torch.addmm(out, X2d, W.t())
+        if out.dtype is not dtype:
+            out = out.to(dtype)
+    else:
+        out = out.addmm_(X2d, W.t())
+    return out if X.dim() == 2 else out.view(*X.shape[:-1], B.shape[0])
+
+
 def _matmul_lora_ext(X, X_lora, W, W_quant, A, B, S, bias):
     # matmul_lora: LoRA branch reads X_lora and lora_B's bias; no global dequant scratch.
     if A is None or (X_lora is X and bias is None):
@@ -512,18 +543,30 @@ def _tokens_addmm_(out, a, b, alpha):
     return out
 
 
-def _lora_AB_grads(X, mask, p, y_dB, A, B, dY, S, need_A, need_B):
-    # A, B transposed; Xd = X through the LoRA dropout mask. None for a frozen factor.
+def _lora_AB_grads(
+    X,
+    mask,
+    p,
+    y_dB,
+    A,
+    B,
+    dY,
+    S,
+    need_A,
+    need_B,
+    XA = None,
+):
     if not (need_A or need_B):
         return None, None
     d_A = d_B = None
-    Xd = X if mask is None else _dropout_replay(X, mask, p)
+    if need_A or XA is None:
+        Xd = X if mask is None else _dropout_replay(X, mask, p)
     if need_A:
         d_A = torch.empty_like(A)
         _tokens_addmm_(d_A, Xd.t(), y_dB, S)
     if need_B:
         d_B = torch.empty_like(B)
-        _tokens_addmm_(d_B, A.t() @ Xd.t(), dY, S)
+        _tokens_addmm_(d_B, A.t() @ Xd.t() if XA is None else XA.t(), dY, S)
     return d_A, d_B
 
 
@@ -2251,26 +2294,56 @@ class LoRA_W(torch.autograd.Function):
         dropout_p = None,
         bias = None,
         dora_fp16 = False,
+        keep_dropped = False,
     ):
+        # keep_dropped: save the dropped out X instead of X, no replay in the backward (as much memory as PEFT).
         dtype = X.dtype
         fused = fused_w = False
+        XA = None
         if dropout_p is None and bias is None:
             fused = _lora_traced_ok(A, B, X = X)
             fused_w = fused and _lora_fused_ok(W, W_quant, dtype, dora_fp16)
+            if fused_w and A is not None:
+                XA = _lora_XA(X, A)
             XW = matmul_lora(
-                X, W, W_quant, A, B, S, fused = fused_w, fused_checked = dtype if fused_w else None
+                X,
+                W,
+                W_quant,
+                A,
+                B,
+                S,
+                XA = XA,
+                fused = fused_w,
+                fused_checked = dtype if fused_w else None,
             )
             mask = None
         else:
             Xd, mask = _dropout_forward(X, dropout_p or 0.0)
-            XW = _matmul_lora_ext(X, Xd, W, W_quant, A, B, S, bias)
+            # A lora_B bias on a packed (fp8 / int8) base keeps the base-then-LoRA order.
+            fused = (
+                A is not None
+                and _lora_traced_ok(A, B, X = X)
+                and (bias is None or not _is_packed_state(W_quant))
+                and not (_functorch_active() or _forward_ad_active())
+                and _lora_fused_ok(W, W_quant, dtype)
+            )
+            fused_w = fused
+            if fused:
+                XA = _lora_XA(Xd, A)
+                XW = _lora_first_ext(X, XA, W, W_quant, A, B, S, bias)
+            else:
+                XW = _matmul_lora_ext(X, Xd, W, W_quant, A, B, S, bias)
+            keep_dropped = keep_dropped and mask is not None
+            if keep_dropped:
+                X = Xd
             del Xd
         ctx.custom_saved_tensors = (
             W,
             W_quant,
             S,
         )
-        ctx.save_for_backward(A, B, X, mask)
+        ctx.save_for_backward(A, B, X, mask, XA if _grad_needed(ctx, 4) else None)
+        ctx.dropped = keep_dropped and mask is not None
         ctx.dropout_p = dropout_p
         ctx.has_bias = bias is not None
         ctx.fused = fused
@@ -2281,7 +2354,7 @@ class LoRA_W(torch.autograd.Function):
     @torch_amp_custom_bwd
     def backward(ctx, dY: torch.Tensor):
         W, W_quant, S = ctx.custom_saved_tensors
-        A, B, X, mask = ctx.saved_tensors
+        A, B, X, mask, XA = ctx.saved_tensors
 
         x_shape = X.shape
         hd = x_shape[-1]
@@ -2298,18 +2371,34 @@ class LoRA_W(torch.autograd.Function):
         y_dB = dY @ B.t()
 
         d_A, d_B = _lora_AB_grads(
-            X, mask, ctx.dropout_p, y_dB, A, B, dY, S, _grad_needed(ctx, 3), _grad_needed(ctx, 4)
+            X,
+            None if ctx.dropped else mask,
+            ctx.dropout_p,
+            y_dB,
+            A,
+            B,
+            dY,
+            S,
+            _grad_needed(ctx, 3),
+            _grad_needed(ctx, 4),
+            XA = XA,
         )
         d_bias = _lora_bias_grad(dY, S) if ctx.has_bias else None
+
+        if not _grad_needed(ctx, 0):
+            # First trained layer: no base GEMM (nor 4-bit decode) for an input gradient nobody reads.
+            return None, None, None, _t(d_A), _t(d_B), None, None, d_bias, None, None
 
         if getattr(ctx, "fused", False) and (
             _fused_reused(ctx, dY.dtype) or _lora_fused_ok(W, W_quant, dY.dtype)
         ):
             # dX starts as the rank-r term; the base GEMM accumulates onto it in its epilogue.
-            if _has_dgrad_lora(W_quant):
+            if mask is None and _has_dgrad_lora(W_quant):
                 dX = _dgrad_lora_first((y_dB, A.t()), W_quant, W, dY, S, None)
             else:
-                if _is_compiling():
+                if mask is not None:
+                    dX = _dropout_replay(y_dB @ A.t(), mask, ctx.dropout_p, S)
+                elif _is_compiling():
                     dX = torch.addmm(y_dB.new_zeros(1), y_dB, A.t(), beta = 0, alpha = S)
                 else:
                     dX = y_dB.new_empty((y_dB.shape[0], A.shape[0])).addmm_(
@@ -2317,6 +2406,8 @@ class LoRA_W(torch.autograd.Function):
                     )
                 if has_fp8_dgrad(W_quant):
                     dX = W_quant.dgrad_accum(dY, W, dX)
+                elif W_quant is None:
+                    addmm_(dX, dY, W)
                 else:
                     _base_dgrad_accum(dX, dY, W, W_quant)
             del W
@@ -2328,7 +2419,7 @@ class LoRA_W(torch.autograd.Function):
             del W
             _add_lora_dX(dX, y_dB, A, S, mask, ctx.dropout_p)
 
-        return dX.view(x_shape), None, None, _t(d_A), _t(d_B), None, None, d_bias, None
+        return dX.view(x_shape), None, None, _t(d_A), _t(d_B), None, None, d_bias, None, None
 
 
 def apply_lora_o(self, X):
@@ -2409,6 +2500,149 @@ def frozen_base_lora_forward(proj, x, args, kwargs):
     if base_bias is not None:
         out = out + base_bias.to(out.dtype)
     return out if x.dim() == 3 else out.reshape(*shape[:-1], out.shape[-1])
+
+
+LORA_FIRST_PEFT_STATS = collections.Counter()
+_HOOK_DICTS = ("_forward_hooks", "_forward_pre_hooks", "_backward_hooks", "_backward_pre_hooks")
+
+
+def _has_global_module_hook():
+    # torch._has_any_global_hook, which torch 2.6 does not have.
+    module = torch.nn.modules.module
+    return bool(
+        module._global_forward_hooks
+        or module._global_forward_pre_hooks
+        or module._global_backward_hooks
+        or module._global_backward_pre_hooks
+    )
+
+
+def _only_forward_runs(module):
+    # LoRA_W calls no submodule: a hook or a replaced forward (accelerate offload, a user's probe) would be skipped.
+    state = module.__dict__
+    if "forward" in state or "_hf_hook" in state:
+        return False
+    for name in _HOOK_DICTS:
+        if state.get(name):
+            return False
+    return True
+
+
+def _is_bnb_4bit(base):
+    return _bnb is not None and type(base) is _bnb.nn.Linear4bit
+
+
+def _lora_first_declined(proj, x, args, kwargs, plain):
+    if args or kwargs:
+        return "call arguments"
+    if _is_compiling():
+        if not TRACE_LORA_FUNCTIONS:
+            return "compiling before torch 2.11"
+    elif _functorch_active() or _forward_ad_active():
+        return "function transforms"
+    if not torch.is_grad_enabled() and x.shape[-2:-1] == (1,):
+        return "one token"  # generation: the 4-bit base has its own one-token kernel
+    if plain:
+        adapter = proj.__dict__["_active_adapter"]
+        if type(adapter) is list:
+            adapter = adapter[0]
+    else:
+        if _has_multiple_active_adapters(proj) or _has_active_dora_adapter(proj):
+            return "several adapters or DoRA"
+        adapter = _active_lora_adapter(proj)
+        if adapter is None:
+            return "no active adapter"
+    base = proj.base_layer
+    if type(base) is not torch.nn.Linear and not _is_bnb_4bit(base):
+        return "base layer class"
+    lora_A, lora_B = proj.lora_A[adapter], proj.lora_B[adapter]
+    if type(lora_A) is not torch.nn.Linear or type(lora_B) is not torch.nn.Linear:
+        return "LoRA layer class"
+    if proj.__dict__.get("_unsloth_tp_local") is not None:
+        return "tensor parallel"
+    if _has_global_module_hook():
+        return "hooks"
+    for module in (base, lora_A, lora_B, proj.lora_dropout[adapter]):
+        if not _only_forward_runs(module):
+            return "hooks"
+    device = x.device
+    for weight in (base.weight, lora_A.weight, lora_B.weight):
+        if weight.device != device or weight.is_meta:
+            return "devices"
+    return None
+
+
+def lora_first_peft_forward(proj, x, args, kwargs):
+    """PEFT Linear / Linear4bit forward as one LoRA_W op, rounding base + LoRA once. None: PEFT's forward runs."""
+    plain = _is_plain_lora(proj)
+    reason = _lora_first_declined(proj, x, args, kwargs, plain)
+    if reason is not None:
+        return _lora_first_skip(reason)
+    base = proj.base_layer
+    in_dtype = x.dtype
+    dense = type(base) is torch.nn.Linear
+    device_type = "cuda" if x.is_cuda else x.device.type
+    if torch.is_autocast_enabled(device_type):
+        dtype = torch.get_autocast_dtype(device_type)
+    else:
+        # Dense bases return the dtype they computed in; a 4-bit base computes and returns x's dtype.
+        dtype = base.weight.dtype if dense else in_dtype
+    if dtype is not torch.bfloat16 or not in_dtype.is_floating_point:
+        return _lora_first_skip("not bfloat16")
+    X = x if in_dtype is dtype else x.to(dtype)
+    extras = (None, (None,)) if plain else _lora_dropout_and_bias((proj,), X)
+    if extras is None:
+        return _lora_first_skip("dropout, variant or trainable base")
+    dropout_p, (bias,) = extras
+    W, W_quant, A, B, S = get_lora_parameters(proj)
+    if dense and W.dtype is torch.float32:
+        W = W.to(dtype)
+    if not _lora_traced_ok(A, B, X = X) or not _lora_fused_ok(W, W_quant, dtype):
+        return _lora_first_skip("weight format")
+    if not _is_compiling():
+        LORA_FIRST_PEFT_STATS["fused"] += 1
+    # Rows only: a view made inside LoRA_W (its 3-D output) could not be changed in place by the model afterwards.
+    shape = X.shape
+    X = X.reshape(-1, shape[-1])
+    if dropout_p is None and bias is None:
+        out = _apply(LoRA_W, X, W, W_quant, A, B, S)
+    else:
+        out = _apply(LoRA_W, X, W, W_quant, A, B, S, dropout_p and dropout_p[0], bias, False, True)
+    if len(shape) != 2:
+        out = out.view(*shape[:-1], out.shape[-1])
+    base_bias = base.bias
+    if base_bias is not None:
+        out = out + base_bias.to(dtype)
+    return out if dense or in_dtype is dtype else out.to(in_dtype)
+
+
+def _lora_first_skip(reason):
+    if not _is_compiling():
+        LORA_FIRST_PEFT_STATS[reason] += 1
+    return None
+
+
+def enable_lora_first_peft_forward(model):
+    from ..models.float8_training import _block_swapped_modules
+    from ..models.loader_utils import fsdp_will_wrap
+
+    enabled = os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") != "0" and not fsdp_will_wrap()
+    swapped = _block_swapped_modules(model) if enabled else ()
+    marked = 0
+    for module in model.modules():
+        base = module._modules.get("base_layer")
+        if base is None or "lora_A" not in module._modules or "_unsloth_fp8_lora" in base.__dict__:
+            continue
+        if (
+            enabled
+            and id(base) not in swapped
+            and (type(base) is torch.nn.Linear or _is_bnb_4bit(base))
+        ):
+            base.__dict__["_unsloth_fused_lora_forward"] = lora_first_peft_forward
+            marked += 1
+        else:
+            base.__dict__.pop("_unsloth_fused_lora_forward", None)
+    return marked
 
 
 IDENTITY_DROPOUT = torch.nn.Identity
