@@ -10,14 +10,20 @@ import copy
 import json
 import math
 import re
+import time
 from dataclasses import dataclass, field
-from typing import Any, Collection, Literal, Mapping, Sequence
+from typing import Any, Collection, Literal, Mapping, NamedTuple, Sequence
 from urllib.parse import urlparse
 
 from core.inference.browser_agent import BROWSER_TOOL_NAMES, workspace_path_of
 from core.inference.computer_use import COMPUTER_TOOL_NAME
 from core.inference.llama_tool_schema import unrelaxed
-from core.inference.mcp_images import is_image_tool, mark_as_taken, split_images as split_mcp_images
+from core.inference.mcp_images import (
+    is_image_tool,
+    loop_notes_start,
+    mark_as_taken,
+    split_images as split_mcp_images,
+)
 from core.inference.media_chat_tools import MEDIA_CHAT_TOOLS
 from core.inference.tool_facts import (
     ASK_USER_TOOL_NAME,
@@ -210,10 +216,19 @@ class ToolCallDecision:
     status_text: str = ""
     noop_result: str = ""
     session_id: str = ""
+    started_at: float = field(default = math.inf, compare = False, repr = False)
 
     @property
     def should_execute(self) -> bool:
         return self.action == "execute"
+
+    def mark_started(self) -> None:
+        """Called as the tool starts: the user's time to approve it is not the call's."""
+        object.__setattr__(self, "started_at", time.monotonic())
+
+    def waited(self, result: str = "") -> bool:
+        """Whether a finished call took long enough to be a poll, and not by hitting its time limit."""
+        return time.monotonic() - self.started_at >= _WAITED_S and not _TIMED_OUT.search(result)
 
     @property
     def card_id(self) -> str:
@@ -1185,6 +1200,42 @@ _SOURCE_MAP_TOOLS = frozenset({"search_knowledge_base", "search_conversation"})
 # background_task: the job may have written files since, so each check is new work.
 _WORKSPACE_TOOLS = _SANDBOX_TOOLS | {"edit_file", "view_image", "background_task"}
 
+# A repeated command is a real second look until its output has repeated this many times in a row.
+_SETTLED_RESULTS = 3
+_WAITED_S = 5.0
+POLL_TOOLS = _SANDBOX_TOOLS | {"background_task"}
+_TIMED_OUT = re.compile(r"^Execution timed out after \d+ seconds\.$", re.M)
+# The notices `tools._truncate` ends a cut output with, and all that can follow them.
+_CUT_NOTE = re.compile(
+    r"(?:\n\n\.\.\. \(truncated to \d+ chars for the model; (?:showing [^\n]*?, )?"
+    r"|\A\(output omitted: )"
+    r"(\d+) chars[^\n]*?(?:saved to \S*?(\w+\.txt)[^\n]*)?(?:\n  (?:sed -n|tail -c) [^\n]*\))?"
+    r"(?:\nHint: [^\n]*)?(?:\nExecution timed out after \d+ seconds\.)?\Z"
+)
+
+
+class _Output(NamedTuple):
+    """What is shown of an output, with the length and content name of the whole of it."""
+
+    shown: str
+    size: int
+    name: str | None
+
+
+def _whole_output(text: str) -> _Output:
+    note = _CUT_NOTE.search(text, max(0, len(text) - 2000))
+    if note is None or int(note[1]) <= note.start():
+        from .tools import _digest_and_head
+        return _Output(text, len(text), f"{_digest_and_head(text, 0)[0]}.txt")
+    return _Output(text[: note.start()], int(note[1]), note[2])
+
+
+def _same_whole(one: _Output, other: _Output) -> bool:
+    """A small window cuts the same output at another place each time, or not at all."""
+    if one.size != other.size or (one.name and other.name and one.name != other.name):
+        return False
+    return one.shown.startswith(other.shown) or other.shown.startswith(one.shown)
+
 
 def _reruns_after_new_work(tool_name: Any) -> bool:
     """An MCP tool can change state too (`list, create, list`), so it follows the workspace rerun rule (#10348)."""
@@ -1461,17 +1512,18 @@ class ToolLoopController:
         self._completed_one_shot_tools: set[str] = set()
         self._successful_keys: set[str] = set()
         self._results: dict[str, dict[str, Any]] = {}
-        # Keys whose result the last sent prompt lacked; a safe repeat of one runs again, once.
         self._unsent: set[str] = set()
-        # This batch's rerun grant (key -> call id), and the keys whose one rerun has run.
         self._rerun_grant: dict[str, str] = {}
-        self._reran: set[str] = set()
+        self._reran: dict[str, int] = {}
         # Duplicate note text -> (keys it was sent for, its wording once a result is dropped).
         self._duplicate_notes: dict[str, tuple[set[str], str]] = {}
         # `_workspace_novel_at[key]` is the distinct-call count when `key` last ran.
         self._workspace_ran: set[str] = set()
         self._workspace_novel = 0
         self._workspace_novel_at: dict[str, int] = {}
+        self._batch_commands: set[str] = set()
+        self._same_output: dict[str, tuple[_Output, int]] = {}
+        self._new_outputs = 0
         self._duplicate_noop_counts: dict[str, int] = {}
         self._duplicate_noop_limit = max(1, duplicate_noop_limit)
         self._history: list[_ToolCallRecord] = []
@@ -1492,6 +1544,33 @@ class ToolLoopController:
     def begin_batch(self) -> None:
         self._awaiting_user = False
         self._batch_start = len(self._history)
+        self._batch_commands.clear()
+
+    def _may_have_changed(self, tool_name: str, key: str) -> bool:
+        return (
+            tool_name in _SANDBOX_TOOLS
+            and key not in self._batch_commands
+            and self._same_output.get(key, (None, 0))[1] < _SETTLED_RESULTS
+        )
+
+    def _note_output(self, decision: ToolCallDecision, text: str) -> None:
+        self._batch_commands.add(decision.key)
+        self._duplicate_noop_counts.pop(decision.key, None)
+        waited = decision.waited(text)
+        # What the tool said to the model, without the card's data and the loop's own notes.
+        text = strip_result_for_model(text, decision.tool_name, redact = False)
+        output = _whole_output(text[: loop_notes_start(text)])
+        last, times = self._same_output.get(decision.key, (None, 0))
+        if waited:
+            self._same_output.clear()
+        if last is not None and _same_whole(output, last):
+            self._same_output[decision.key] = (output, times + (not waited))
+        else:
+            self._same_output[decision.key] = (output, 1)
+            self._new_outputs += 1
+
+    def _progress(self) -> int:
+        return len(self._results) + self._new_outputs
 
     def _drive_continuation(self, name: str, arguments: dict) -> str | None:
         # Only a placeholder for the preceding successful first page in this batch.
@@ -1536,7 +1615,7 @@ class ToolLoopController:
     def messages_to_send(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Call on each fitted prompt before it is sent."""
         missing = {key for key in self._results if not self._result_in(key, messages)}
-        self._unsent = missing - self._reran
+        self._unsent = {key for key in missing if self._reran.get(key, 0) < self._progress()}
         self._rerun_grant.clear()
         stale = {
             note: removed
@@ -1732,6 +1811,7 @@ class ToolLoopController:
             and key in self._successful_keys
             and not rerun
             and not repeatable(tool_name)
+            and not self._may_have_changed(tool_name, key)
             and tool_name != MCP_TOOL_SEARCH_NAME
         ):
             # Browser repeats hit the live page (new work; 2 no-ops end a turn); media reseeds.
@@ -1802,12 +1882,19 @@ class ToolLoopController:
             stale = {
                 key
                 for key in self._successful_keys
-                if _reruns_after_new_work(key.partition(":")[0])
-                and self._workspace_novel_at.get(key, 0) < self._workspace_novel
+                if _reruns_after_new_work(name := key.partition(":")[0])
+                and (
+                    self._workspace_novel_at.get(key, 0) < self._workspace_novel
+                    # A repeated command ran for real: what it wrote can be read again, never written.
+                    or (decision.tool_name in _SANDBOX_TOOLS and reads_only(name))
+                )
             }
             self._successful_keys -= stale
             for key in stale:
                 self._duplicate_noop_counts.pop(key, None)
+                self._same_output.pop(key, None)
+            if decision.tool_name in _SANDBOX_TOOLS:
+                self._note_output(decision, result_text)
             self._workspace_novel_at[decision.key] = self._workspace_novel
         completion = ToolCallCompletion(
             decision = decision,
@@ -1817,7 +1904,7 @@ class ToolLoopController:
         )
         self._unsent.discard(decision.key)
         if self._rerun_grant.get(decision.key) == decision.tool_call_id:
-            self._reran.add(decision.key)
+            self._reran[decision.key] = self._progress()
         if not failed:
             self._successful_keys.add(decision.key)
             self._results[decision.key] = completion.model_message()

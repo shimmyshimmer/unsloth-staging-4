@@ -75,10 +75,8 @@ _LOOP_NOTE = re.compile(
 )
 
 
-def split_images(result: str) -> tuple[str, list[dict]]:
-    """Validated, so tool text that merely mentions the marker is not truncated."""
+def loop_notes_start(result: str) -> int:
     end = len(result)
-    # At most the starved note and then the repeat note; peeled first so the array parses once.
     for _ in range(2):
         if not result.endswith("]", 0, end):
             break
@@ -86,6 +84,12 @@ def split_images(result: str) -> tuple[str, list[dict]]:
         if cut == -1 or not _LOOP_NOTE.fullmatch(result, cut + 2, end):
             break
         end = cut
+    return end
+
+
+def split_images(result: str) -> tuple[str, list[dict]]:
+    """Validated, so tool text that merely mentions the marker is not truncated."""
+    end = loop_notes_start(result)
     if end == len(result):
         return _split_images(result)
     text, images = _split_images(result[:end])

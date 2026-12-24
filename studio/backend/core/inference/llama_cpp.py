@@ -648,6 +648,7 @@ from core.inference.mcp_images import (
 from core.inference.tool_facts import STEPWISE, repeatable
 from core.inference.tool_tasks import offers_background_tasks
 from core.inference.tool_loop_controller import (
+    POLL_TOOLS,
     TRUNCATED_TOOL_TURN_MESSAGE,
     RagSearchProgress,
     ToolLoopController,
@@ -70354,6 +70355,7 @@ class LlamaCppBackend:
                             execute_tool, "background_tasks"
                         ):
                             kwargs["background_tasks"] = True
+                        _decision.mark_started()
                         return execute_tool(
                             _decision.tool_name,
                             _decision.arguments,
@@ -70420,7 +70422,9 @@ class LlamaCppBackend:
 
                     # ── No-progress guard: the same answer, over and over ──
                     # No-progress guard keyed on the RESULT, so it never fires while results change.
-                    if isinstance(result, str):
+                    if isinstance(result, str) and not (
+                        decision.tool_name in POLL_TOOLS and decision.waited(result)
+                    ):
                         # Arguments are in the key unless the result is the window's own truncation notice.
                         _result_key = (
                             decision.tool_name,
