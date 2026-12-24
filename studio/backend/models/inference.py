@@ -6052,6 +6052,23 @@ class DiffusionGenerateRequest(BaseModel):
         None,
         description = "Localized edit layer for the edit workflow on a unified-edit model.",
     )
+    snapback: Optional[bool] = Field(
+        None,
+        description = "Edit workflow: put the original pixels back where the picture barely changed. Leave it off "
+        "for edits meant to change the whole picture's color or light.",
+    )
+    connection_options: Optional[Dict[str, str]] = Field(
+        None,
+        description = "Settings of a connected OpenAI or Gemini image model, as listed by "
+        "GET /images/connected-models (for example {'quality': 'high'}). Another computer running Unsloth takes "
+        "this request's own fields instead.",
+    )
+    source_image_id: Optional[str] = Field(
+        None,
+        max_length = 64,
+        description = "Gallery id of the image init_image came from, recorded so the edit's history can be "
+        "followed. Without it the uploaded input images are kept next to the gallery until the image is deleted.",
+    )
     loras: Optional[list[LoraSpec]] = Field(
         None,
         max_length = 8,
@@ -6190,7 +6207,8 @@ class DiffusionGenerateRequest(BaseModel):
         "connection's /images/generations as `model` and the results are saved to the gallery. "
         "With `workflow` edit, init_image (then reference_images) and the prompt go to its "
         "/images/edits instead. No size is sent with an edit, so width and height are not used and "
-        "the server picks the output size. No other image-input workflow runs on a connection.",
+        "the server picks the output size. No other image-input workflow runs on a connection, except on another "
+        "computer running Unsloth (a Remote Unsloth connection), which takes every field of this request.",
     )
     model: Optional[str] = Field(
         None, description = "Model name on the connection named by `provider_id`."
@@ -6442,6 +6460,25 @@ class GalleryImage(BaseModel):
     localized_edit: Optional[str] = Field(
         None, description = "Localized edit convention used: annotate, paint or mask"
     )
+    snapback: Optional[bool] = Field(
+        None, description = "True when unchanged areas were restored from the source image"
+    )
+    connection_options: Optional[Dict[str, str]] = Field(
+        None, description = "Settings a connected image model ran with, such as quality"
+    )
+    provider_name: Optional[str] = Field(
+        None, description = "The other computer that drew it, by its connection's name"
+    )
+    provider_type: Optional[str] = Field(None, description = "That connection's type")
+    sources: Optional[Dict[str, Any]] = Field(
+        None,
+        description = "Which input images were kept: init, mask and references, each a gallery id or a content "
+        "key. Fetch one from /images/gallery/{id}/source/{slot}.",
+    )
+    parent_id: Optional[str] = Field(
+        None,
+        description = "The gallery image this one was edited from; set by the versions route only",
+    )
     sampler: Optional[str] = Field(
         None, description = "Sampler id the image ran with; null = the model's shipped scheduler"
     )
@@ -6684,8 +6721,8 @@ class DiffusionGenerateProgressResponse(BaseModel):
     eta_seconds: Optional[float] = Field(None, description = "Estimated seconds remaining")
     phase: Optional[str] = Field(
         None,
-        description = "enhance (FLUX.3 prompt upsampling, before the run) | encode | denoise | decode; null "
-        "from engines that report no phase (sd.cpp)",
+        description = "waiting (another computer has not started this image yet) | enhance (FLUX.3 prompt "
+        "upsampling, before the run) | encode | denoise | decode; null from engines that report no phase (sd.cpp)",
     )
     preview: Optional[str] = Field(
         None, description = "Live latent preview of the image being denoised, as a JPEG data URL"
@@ -6889,6 +6926,98 @@ class ChatImageModelRow(BaseModel):
     gguf_filename: Optional[str] = None
     quant: Optional[str] = None
     loaded: bool = False
+
+
+class ConnectedImageChoice(BaseModel):
+    field: str = Field(..., description = "Key in connection_options")
+    label: str
+    options: list[str]
+    default: str
+    hint: str = ""
+
+
+class ConnectedImageSizeLimits(BaseModel):
+    multiple: int
+    max_side: int
+    max_pixels: int
+
+
+class RemoteImageDefaults(BaseModel):
+    steps: int = Field(9, ge = 1, le = 100)
+    guidance: float = Field(0.0, ge = 0.0, le = 20.0)
+    width: int = Field(1024, ge = 256, le = MAX_REQUEST_SIDE)
+    height: int = Field(1024, ge = 256, le = MAX_REQUEST_SIDE)
+
+
+class RemoteImageConditioning(BaseModel):
+    max_condition_images: int = Field(1, ge = 1, le = MAX_REQUEST_IMAGES)
+    alpha: bool = False
+    dimension_multiple: int = Field(16, ge = 1, le = 256)
+    max_output_side: int = Field(2048, ge = 256, le = MAX_REQUEST_SIDE)
+    max_output_pixels: int = Field(2048 * 2048, ge = 256 * 256)
+    reference_resolutions: list[int] = Field(default_factory = list)
+    edit_output_resolution: Optional[int] = None
+    unified_edit: bool = False
+    multi_image_edit: bool = False
+    localized_edit_modes: list[Literal["annotate", "paint", "mask"]] = Field(default_factory = list)
+    notes: list[str] = Field(default_factory = list, max_length = 10)
+
+
+class RemoteImageModel(BaseModel):
+    id: str = Field(..., min_length = 1, max_length = 300)
+    label: str = Field(..., min_length = 1, max_length = 300)
+    family: Optional[str] = Field(None, max_length = 100)
+    workflows: list[str] = Field(default_factory = lambda: ["txt2img"], max_length = 32)
+    defaults: RemoteImageDefaults = Field(default_factory = RemoteImageDefaults)
+    conditioning: RemoteImageConditioning = Field(default_factory = RemoteImageConditioning)
+    max_images: int = Field(1, ge = 1, le = 32)
+    supports_negative_prompt: bool = False
+    negative_prompt_min_guidance: Optional[float] = None
+    supports_guidance: bool = True
+    supports_inpaint_only_masked: bool = False
+    prompt_hint: Optional[str] = Field(None, max_length = 1000)
+
+    @field_validator("conditioning", mode = "before")
+    @classmethod
+    def _no_conditioning(cls, value: Any) -> Any:
+        return {} if value is None else value
+
+
+class ConnectedImageModel(BaseModel):
+    provider_id: str
+    provider_name: str
+    provider_type: str
+    id: str = Field(..., description = "Model id, sent as `model` with provider_id")
+    label: str
+    note: str
+    max_images: int = Field(..., description = "Most images one request may ask for")
+    max_inputs: int = Field(..., description = "Most input images an edit takes")
+    choices: list[ConnectedImageChoice] = Field(default_factory = list)
+    size_limits: Optional[ConnectedImageSizeLimits] = Field(
+        None, description = "Bounds for width and height; null when only their shape is used"
+    )
+    remote: Optional[RemoteImageModel] = Field(
+        None,
+        description = "Set for a model on another computer running Unsloth: it takes the settings of a local model",
+    )
+
+
+class UnreachableImageComputer(BaseModel):
+    provider_id: str
+    provider_name: str
+    problem: str = Field(..., description = "Why its image model cannot be used now")
+
+
+class ConnectedImageModelsResponse(BaseModel):
+    models: list[ConnectedImageModel] = Field(default_factory = list)
+    unreachable: list[UnreachableImageComputer] = Field(
+        default_factory = list,
+        description = "Other computers running Unsloth whose image model cannot be used now",
+    )
+    checking: list[str] = Field(
+        default_factory = list,
+        description = "provider_id of the computers that have not answered yet; ask again shortly",
+    )
 
 
 class ChatImageModelsResponse(BaseModel):

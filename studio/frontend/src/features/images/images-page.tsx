@@ -35,6 +35,7 @@ import {
   ArrowUpDownIcon,
   Download01Icon,
   Edit03Icon,
+  FlimSlateIcon,
   HistoryIcon,
   ImageIcon,
   ImageAdd02Icon,
@@ -44,12 +45,15 @@ import {
   Refresh01Icon,
   SparklesIcon,
   UndoIcon,
+  ViewIcon,
 } from "@hugeicons/core-free-icons";
 import { FolderAddIcon } from "@/lib/folder-icons";
+import { PaintbrushIcon } from "@/lib/paintbrush-icon";
 import { ReloadIcon } from "@/lib/reload-icon";
 import { HugeiconsIcon, type IconSvgElement } from "@hugeicons/react";
 import { Shuffle } from "lucide-react";
 import { MessageCircleIcon, TestTubeOutlineIcon, TrashIcon } from "@/lib/hugeicons-derived";
+import { MEDIA_GENERATE_BAR_CLASS, ReloadPendingNote } from "@/components/media-generate-bar";
 import { MediaViewer } from "@/components/media-viewer";
 import { shortPrompt } from "@/lib/prompt-text";
 
@@ -60,6 +64,7 @@ import {
   useNativeDropTarget,
 } from "@/features/native-intents";
 import { useImageCrop } from "@/hooks/use-image-crop";
+import { usePendingReload } from "@/hooks/use-pending-reload";
 import { GuidedTour, useGuidedTourController } from "@/features/tour";
 import { buildImagesTourSteps } from "./tour";
 import { Button } from "@/components/ui/button";
@@ -114,7 +119,6 @@ import {
   hostOffersDensePrecision,
 } from "@/features/model-picker/components/model-selector/host-artifact-policy";
 import {
-  IMAGE_CATALOG,
   catalogToModelOptions,
   curatedArtifactTakesDenseQuant,
   downloadRepoIdFor,
@@ -192,6 +196,7 @@ import { isWorkflowEnabled, useImageWorkflowStore } from "./stores/image-workflo
 import { useVideoDeployStore } from "@/features/video/video-deploy-store";
 import {
   CONNECTION_WORKFLOWS,
+  workflowTabsFor,
   WORKFLOW_EXAMPLE_PROMPTS,
   WORKFLOW_TABS,
   recipeWorkflowLabel,
@@ -206,7 +211,35 @@ import {
   useExternalProvidersStore,
 } from "@/features/chat";
 import { ModelLoadCompactStatus, ModelLoadDescription } from "@/features/chat/components/model-load-status";
+import { useImageConnections } from "./connected-models-api";
 import { cancelConnectionImageGeneration } from "./connection-cancel";
+import {
+  choiceOptionLabel,
+  connectedConditioning,
+  connectedModelId,
+  connectionOptionsField,
+  findConnectedModel,
+  lostComputer,
+  replacedOnComputer,
+} from "./lib/connected-models";
+import { isCloudRun } from "./lib/connection-run";
+import { DescribeImageButton } from "./describe-image-button";
+import { EditHistory } from "./edit-history";
+import { imageSourceUrl, readImageSources } from "./image-sources-api";
+import { restorableSlots } from "./lib/edit-history";
+import {
+  currentMediaCatalog,
+  promptAfterStarter,
+  recommendedSettingsFor,
+  type StarterEntry,
+  type StarterOption,
+  useImageCatalog,
+} from "@/features/media-catalog";
+import { StarterGallery } from "./starter-gallery";
+import { imageModelNote } from "./lib/model-note";
+import { activeTier, qualityTiers, tierSettings } from "./lib/quality-tiers";
+import { estimateLabel, estimateSeconds } from "./lib/time-estimate";
+import { ConnectedModelSettings, RunTarget } from "./run-target";
 import {
   type ImageGenerationPresetParams,
   MediaGenerationPresetControl,
@@ -294,6 +327,7 @@ import {
   residentDefaultsKey,
   residentRecipeFor,
   resolutionFor,
+  STEPS_REQUEST_MAX,
   stepsSliderMax,
 } from "./image-generation-defaults";
 import {
@@ -307,7 +341,6 @@ import {
   xyGridCellSize,
 } from "./image-size";
 import {
-  ANNOTATION_COLORS,
   type EditSizing,
   REFERENCE_DETAIL_LABELS,
   TRANSPARENCY_CHECKER,
@@ -329,9 +362,8 @@ import {
   withLocalizedHint,
   withTransparencyPrompt,
 } from "./edit-conditioning";
-import { LocalizedEditCanvas } from "./localized-edit-canvas";
 import type { AppliedMask } from "./lib/mask-from-text";
-import { applyMaskToLayer } from "./mask-apply";
+import { PaintStage, type PaintMemory } from "./paint-stage";
 import { MaskFromTextPanel } from "./mask-from-text-panel";
 import { DetailerField, useDetailerSegmenter } from "./detailer-field";
 import {
@@ -597,7 +629,7 @@ function withEngagedFamily(
 function sendsTransformerQuant(kind: string | null | undefined, repoId: string): boolean {
   return (
     isDenseQuantKind(kind) &&
-    curatedArtifactTakesDenseQuant(repoId, IMAGE_CATALOG) !== false
+    curatedArtifactTakesDenseQuant(repoId, currentMediaCatalog().image) !== false
   );
 }
 
@@ -605,9 +637,10 @@ function useImageModels(
   host: HostClass,
   denseQuantSchemes: readonly string[],
 ): ModelOption[] {
+  const catalog = useImageCatalog();
   return useMemo(
-    () => catalogToModelOptions(IMAGE_CATALOG, host, denseQuantSchemes),
-    [host, denseQuantSchemes],
+    () => catalogToModelOptions(catalog, host, denseQuantSchemes),
+    [catalog, host, denseQuantSchemes],
   );
 }
 
@@ -818,6 +851,7 @@ function formatTimestamp(epochSeconds: number): string {
 }
 
 function genStepLabel(p: DiffusionGenerateProgress): string {
+  if (p.phase === "waiting") return p.message ?? "Waiting…";
   return generatePhaseLabel({ ...p, total: p.total_steps }, { formatEta });
 }
 
@@ -931,6 +965,8 @@ function loadToastArgs(p: DiffusionLoadProgress, onCancel: () => void) {
 
 const NO_SAMPLERS: DiffusionSamplerOption[] = [];
 const IMAGE_CONNECTION_TYPES = new Set(["custom", "vllm", "llama_cpp", "lemonade", "ollama"]);
+const BATCH_SLIDER_MAX = 32;
+const DESCRIBE_IMAGE_SIDE = 1024;
 // Merges LoRA adapters into its weights at load, so a selection change is always a reload.
 const H3_IMAGE_FAMILY = "minimax-h3-image";
 
@@ -997,11 +1033,13 @@ function SliderField({
 function Field({
   label,
   hint,
+  action,
   className,
   children,
 }: {
   label: string;
   hint?: ReactNode;
+  action?: ReactNode;
   className?: string;
   children: ReactNode;
 }) {
@@ -1010,6 +1048,7 @@ function Field({
       <div className="flex items-center gap-1">
         <label className="text-xs font-medium text-muted-foreground">{label}</label>
         {hint && <InfoHint>{hint}</InfoHint>}
+        {action && <span className="ml-auto">{action}</span>}
       </div>
       {children}
     </div>
@@ -1149,170 +1188,102 @@ function AdvancedSelect({
   );
 }
 
-// Exports the mask at NATIVE resolution (white = repaint).
-function MaskCanvas({
+function useSourceCompare(id: string | null) {
+  const [shown, setShown] = useState<{ id: string; url: string } | null>(null);
+  const [comparing, setComparing] = useState(false);
+  const wanted = useRef<string | null>(null);
+  useEffect(() => {
+    setComparing(false);
+    return () => {
+      wanted.current = null;
+      setShown((prev) => {
+        if (prev) URL.revokeObjectURL(prev.url);
+        return null;
+      });
+    };
+  }, [id]);
+  const hold = () => {
+    if (!id) return;
+    setComparing(true);
+    if (wanted.current === id) return;
+    wanted.current = id;
+    fetchGalleryObjectUrl(imageSourceUrl(id, "init"))
+      .then(({ url }) => {
+        if (wanted.current === id) setShown({ id, url });
+        else URL.revokeObjectURL(url);
+      })
+      .catch(() => {
+        if (wanted.current !== id) return;
+        wanted.current = null;
+        setComparing(false);
+        toast.info("The source image is no longer kept");
+      });
+  };
+  const release = () => setComparing(false);
+  const isPress = (event: ReactKeyboardEvent) => event.key === "Enter" || event.key === " ";
+  return {
+    before: shown?.id === id ? shown?.url : undefined,
+    comparing,
+    compareProps: {
+      "aria-pressed": comparing,
+      onPointerDown: hold,
+      onPointerUp: release,
+      onPointerLeave: release,
+      onPointerCancel: release,
+      onBlur: release,
+      onKeyDown: (event: ReactKeyboardEvent) => {
+        if (!isPress(event)) return;
+        event.preventDefault();
+        hold();
+      },
+      onKeyUp: (event: ReactKeyboardEvent) => {
+        if (isPress(event)) release();
+      },
+    },
+  };
+}
+
+function PaintPreview({
   image,
-  brushPct,
-  resetKey,
-  onMaskChange,
-  applyMask,
+  layer,
+  mode,
+  painting,
+  onOpen,
 }: {
   image: string;
-  brushPct: number;
-  resetKey: number;
-  onMaskChange: (dataUrl: string | null) => void;
-  /** A "Mask from text" result; each new key is drawn into the mask once, then the brush keeps editing it. */
-  applyMask?: AppliedMask | null;
+  layer: string | null;
+  mode: LocalizedEditMode;
+  painting: boolean;
+  onOpen: () => void;
 }) {
-  const dispRef = useRef<HTMLCanvasElement | null>(null);
-  const maskRef = useRef<HTMLCanvasElement | null>(null);
-  const dims = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
-  const drawing = useRef(false);
-  const last = useRef<{ x: number; y: number } | null>(null);
-  const [ready, setReady] = useState(false);
-
-  useEffect(() => {
-    setReady(false);
-    const img = new Image();
-    img.onload = () => {
-      const w = img.naturalWidth;
-      const h = img.naturalHeight;
-      dims.current = { w, h };
-      const disp = dispRef.current;
-      const mask = maskRef.current ?? document.createElement("canvas");
-      maskRef.current = mask;
-      if (!disp) return;
-      disp.width = w;
-      disp.height = h;
-      mask.width = w;
-      mask.height = h;
-      const mctx = mask.getContext("2d");
-      const dctx = disp.getContext("2d");
-      if (!mctx || !dctx) return;
-      mctx.fillStyle = "#000";
-      mctx.fillRect(0, 0, w, h);
-      dctx.clearRect(0, 0, w, h);
-      setReady(true);
-      onMaskChange(null);
-    };
-    img.src = image;
-  }, [image, resetKey, onMaskChange]);
-
-  // Applied once per key, after the mask is sized for this image; Clear or a new image starts blank as before. A
-  // result from before this canvas mounted (another workflow's painter) is not replayed.
-  const appliedKey = useRef<number | null>(applyMask?.key ?? null);
-  useEffect(() => {
-    if (!applyMask || !ready || appliedKey.current === applyMask.key) return;
-    appliedKey.current = applyMask.key;
-    const disp = dispRef.current;
-    const mask = maskRef.current;
-    if (!disp || !mask) return;
-    let live = true;
-    applyMaskToLayer({
-      layer: mask,
-      display: disp,
-      dataUrl: applyMask.dataUrl,
-      additive: applyMask.additive,
-      overlay: "mask",
-      isCurrent: () => live,
-    })
-      .then((url) => {
-        // An empty Replace leaves the mask black: nothing is selected, so Generate's empty-mask check still holds.
-        if (live && url !== null) onMaskChange(applyMask.empty ? null : url);
-      })
-      .catch(() => {});
-    return () => {
-      live = false;
-    };
-  }, [applyMask, ready, onMaskChange]);
-
-  const radius = useCallback(() => {
-    const base = Math.min(dims.current.w, dims.current.h) || 1024;
-    return Math.max(2, (brushPct / 100) * base);
-  }, [brushPct]);
-
-  const toNatural = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const disp = dispRef.current;
-    if (!disp) return { x: 0, y: 0 };
-    const r = disp.getBoundingClientRect();
-    return {
-      x: ((e.clientX - r.left) / r.width) * dims.current.w,
-      y: ((e.clientY - r.top) / r.height) * dims.current.h,
-    };
-  };
-
-  const stroke = (from: { x: number; y: number } | null, to: { x: number; y: number }) => {
-    const disp = dispRef.current;
-    const mask = maskRef.current;
-    if (!disp || !mask) return;
-    const r = radius();
-    const layers: Array<[CanvasRenderingContext2D | null, string]> = [
-      [disp.getContext("2d"), "rgba(244,114,114,0.55)"],
-      [mask.getContext("2d"), "#ffffff"],
-    ];
-    for (const [ctx, style] of layers) {
-      if (!ctx) continue;
-      ctx.strokeStyle = style;
-      ctx.fillStyle = style;
-      ctx.lineWidth = r * 2;
-      ctx.lineCap = "round";
-      ctx.lineJoin = "round";
-      ctx.beginPath();
-      ctx.arc(to.x, to.y, r, 0, Math.PI * 2);
-      ctx.fill();
-      if (from) {
-        ctx.beginPath();
-        ctx.moveTo(from.x, from.y);
-        ctx.lineTo(to.x, to.y);
-        ctx.stroke();
-      }
-    }
-  };
-
-  const onDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!ready) return;
-    drawing.current = true;
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // setPointerCapture can throw for synthetic events; safe to ignore.
-    }
-    const p = toNatural(e);
-    last.current = p;
-    stroke(null, p);
-  };
-  const onMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!drawing.current) return;
-    const p = toNatural(e);
-    stroke(last.current, p);
-    last.current = p;
-  };
-  const onUp = () => {
-    if (!drawing.current) return;
-    drawing.current = false;
-    last.current = null;
-    const mask = maskRef.current;
-    if (mask) onMaskChange(mask.toDataURL("image/png"));
-  };
-
+  const mask = layer && mode !== "annotate" ? `url("${layer}") center / 100% 100% luminance` : undefined;
   return (
-    <div className="relative overflow-hidden rounded-lg border border-border bg-muted/30">
-      <img
-        src={image}
-        alt="Inpaint source"
-        className="block w-full select-none"
-        draggable={false}
-      />
-      <canvas
-        ref={dispRef}
-        data-testid="mask-canvas"
-        onPointerDown={onDown}
-        onPointerMove={onMove}
-        onPointerUp={onUp}
-        onPointerLeave={onUp}
-        className="absolute inset-0 h-full w-full cursor-crosshair touch-none"
-      />
-    </div>
+    <button
+      type="button"
+      data-testid="images-paint-preview"
+      onClick={onOpen}
+      className="group flex w-full items-center gap-3 rounded-lg border border-border bg-muted/30 p-2 text-left outline-none transition-colors hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      <span className="relative block shrink-0 overflow-hidden rounded-md">
+        <img src={image} alt="" className="block max-h-20 max-w-28 object-contain" draggable={false} />
+        {layer && mode === "annotate" && <img src={layer} alt="" className="absolute inset-0 size-full" />}
+        {mask && (
+          <span
+            className={cn("absolute inset-0", mode === "paint" ? "bg-white" : "bg-[rgb(244_114_114_/_0.6)]")}
+            style={{ mask }}
+          />
+        )}
+      </span>
+      <span className="min-w-0 text-xs text-muted-foreground">
+        {painting
+          ? layer
+            ? "Painting on the large image"
+            : "Paint on the large image to pick the area"
+          : layer
+            ? "Click to change what is painted"
+            : "Click to paint the area"}
+      </span>
+    </button>
   );
 }
 
@@ -1457,7 +1428,7 @@ function RecipePopover({
   useEffect(() => {
     if (!active) setOpen(false);
   }, [active]);
-  const viaConnection = image.model_kind === "connection";
+  const viaConnection = isCloudRun(image);
   return (
     <Popover open={active && open} onOpenChange={(o) => setOpen(active && o)}>
       <PopoverTrigger asChild>
@@ -1555,12 +1526,21 @@ function RecipePopover({
           (image.workflow === "reference" || image.workflow === "edit") ? (
             <RecipeRow label="References" value={String(image.reference_image_count)} />
           ) : null}
+          {image.snapback ? <RecipeRow label="Unchanged" value="Kept from the source" /> : null}
+          {Object.entries(image.connection_options ?? {}).map(([field, value]) => (
+            <RecipeRow
+              key={field}
+              label={field.charAt(0).toUpperCase() + field.slice(1)}
+              value={choiceOptionLabel(value)}
+            />
+          ))}
           {image.localized_edit ? (
             <RecipeRow
               label="Edit mode"
               value={image.localized_edit.charAt(0).toUpperCase() + image.localized_edit.slice(1)}
             />
           ) : null}
+          {image.provider_name ? <RecipeRow label="Computer" value={image.provider_name} /> : null}
           <RecipeRow label="Size" value={`${image.width} × ${image.height}`} />
           {image.generation_seconds != null ? (
             <RecipeRow
@@ -1903,7 +1883,11 @@ const GalleryStripTile = memo(function GalleryStripTile({
           onDelete={() => actions.get().remove(id)}
           onDownload={() => actions.get().download(image)}
           onAddToProject={(projectId) => actions.get().addToProject(id, projectId)}
-          leadingItems={<EditImageMenuItem onClick={() => actions.get().editImage(image)} />}
+          leadingItems={
+            <EditImageMenuItem
+              onClick={() => actions.get().editImage(image)}
+            />
+          }
         />
       </div>
     </div>
@@ -1929,24 +1913,36 @@ export function ImagesPage({
   const nvfp4Diffusion = useNvfp4Diffusion();
   const nvfp4DiffusionKnown = useNvfp4DiffusionKnown();
   const imageModels = useImageModels(hostClass, denseQuantSchemes);
+  const imageCatalog = useImageCatalog();
   const connections = useExternalProvidersStore((s) => s.providers);
   const connectionsEnabled = useExternalProvidersStore((s) => s.connectionsEnabled);
+  const { models: connectedImageModels, unreachable: unreachableComputers } = useImageConnections(active);
   const externalModels = useMemo<ExternalModelOption[]>(
     () =>
       connectionsEnabled
-        ? connections
-            .filter((c) => IMAGE_CONNECTION_TYPES.has(c.providerType) && !isDecisionConnection(c))
-            .flatMap((c) =>
-              c.models.map((model) => ({
-                id: buildExternalModelId(c.id, model),
-                name: model,
-                providerId: c.id,
-                providerName: c.name,
-                providerType: c.providerType,
-              })),
-            )
+        ? [
+            ...connectedImageModels.map((m) => ({
+              id: connectedModelId(m),
+              name: m.label,
+              description: m.remote ? `Runs on ${m.provider_name}` : m.note,
+              providerId: m.provider_id,
+              providerName: m.provider_name,
+              providerType: m.provider_type,
+            })),
+            ...connections
+              .filter((c) => IMAGE_CONNECTION_TYPES.has(c.providerType) && !isDecisionConnection(c))
+              .flatMap((c) =>
+                c.models.map((model) => ({
+                  id: buildExternalModelId(c.id, model),
+                  name: model,
+                  providerId: c.id,
+                  providerName: c.name,
+                  providerType: c.providerType,
+                })),
+              ),
+          ]
         : [],
-    [connections, connectionsEnabled],
+    [connectedImageModels, connections, connectionsEnabled],
   );
   const [externalModelId, setExternalModelId] = useState<string | null>(null);
   const runTarget = useRef<"connection" | undefined>(undefined);
@@ -1957,6 +1953,12 @@ export function ImagesPage({
         : null,
     [externalModels, externalModelId],
   );
+  const hosted = external ? findConnectedModel(connectedImageModels, externalModelId) : null;
+  const remote = hosted?.remote ?? null;
+  const cloud = external !== null && remote === null;
+  const lost = external ? null : lostComputer(unreachableComputers, externalModelId);
+  const [connectionChoices, setConnectionChoices] = useState<Record<string, string>>({});
+  const [snapback, setSnapback] = usePersistedToggle("unsloth_images_snapback");
   const { rootStyle: railRootStyle } = useMediaRailWidth("images");
   const [quant, setQuant] = useState<string | null>(galleryCache.quant);
   const [prompts, setPrompts] = useState<Record<WorkflowId, string>>(() =>
@@ -2035,7 +2037,9 @@ export function ImagesPage({
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pasteText, setPasteText] = useState("");
   // Batch size = images per forward pass (VRAM-heavy); count = sequential loops.
-  const [batchSize, setBatchSize] = useState(1);
+  const [pickedBatchSize, setBatchSize] = useState(1);
+  const maxBatch = hosted?.max_images ?? BATCH_SLIDER_MAX;
+  const batchSize = Math.min(pickedBatchSize, maxBatch);
   const [count, setCount] = useState(1);
   const workflow = useImageWorkflowStore((s) => s.workflow);
   const prompt = prompts[workflow];
@@ -2045,14 +2049,19 @@ export function ImagesPage({
   const [initImage, setInitImage] = useState<string | null>(null);
   const [strength, setStrength] = useState(0.6);
   const [maskImage, setMaskImage] = useState<string | null>(null);
-  const [brushPct, setBrushPct] = useState(8);
-  const [maskResetKey, setMaskResetKey] = useState(0);
-  // The latest "Mask from text" result, handed to whichever painter is showing; a new key applies it once.
-  const [textMask, setTextMask] = useState<AppliedMask | null>(null);
+  const [initSourceId, setInitSourceId] = useState<string | null>(null);
+  const inpaintPaint = useRef<PaintMemory | null>(null);
+  const editPaint = useRef<PaintMemory | null>(null);
+  const [stageView, setStageView] = useState<"paint" | "result">("paint");
+  const [pendingMask, setPendingMask] = useState<AppliedMask | null>(null);
+  const onMaskApplied = useCallback(() => setPendingMask(null), []);
   const onTextMask = useCallback(
-    (mask: { dataUrl: string; additive: boolean }) =>
-      setTextMask((prev) => ({ ...mask, key: (prev?.key ?? 0) + 1 })),
-    [],
+    (mask: { dataUrl: string; additive: boolean; empty?: boolean }) => {
+      if (!initImage) return;
+      setPendingMask({ ...mask, image: initImage });
+      setStageView("paint");
+    },
+    [initImage],
   );
   // Extend (outpaint): how far to grow each dimension and which sides; reuses the inpaint backend at generate time.
   const [extendPct, setExtendPct] = useState(25);
@@ -2074,9 +2083,7 @@ export function ImagesPage({
   const [referenceRaise, setReferenceRaise] = useState<ReferenceRaise | null>(null);
   const [pickedLocalizedMode, setLocalizedMode] = useState<LocalizedEditMode | null>(null);
   const [localizedLayer, setLocalizedLayer] = useState<string | null>(null);
-  const [localizedColor, setLocalizedColor] = useState(ANNOTATION_COLORS[0].value);
   const [localizedColors, setLocalizedColors] = useState<string[]>([]);
-  const [localizedResetKey, setLocalizedResetKey] = useState(0);
   const [loras, setLoras] = useState<LoraSpecInput[]>([]);
   const [availableLoras, setAvailableLoras] = useState<DiffusionLoraInfo[]>([]);
   // The family availableLoras was fetched for; undefined while none is current (loading, failed, no model).
@@ -2306,7 +2313,11 @@ export function ImagesPage({
   }, [status, reconcileInitialComponents, reconcileResidentComponents]);
   const { familyOverride, setFamilyOverride, familySelect, opaqueKind, selectorModelId } = useFamilyOverride(status, status?.supported_families);
   // A connection is not bound by the resident model's size grid or presets.
-  const conditioning = !external && status?.loaded ? (status.conditioning ?? null) : null;
+  const loadedConditioning = status?.loaded ? (status.conditioning ?? null) : null;
+  const conditioning = useMemo(
+    () => (external ? connectedConditioning(hosted) : loadedConditioning),
+    [external, hosted, loadedConditioning],
+  );
   const sizeLimits = useMemo(() => sizeLimitsFrom(conditioning), [conditioning]);
   const unifiedEdit = Boolean(conditioning?.unified_edit);
   // Localized modes and the transparent-background prompt are Qwen-Image-2.1's; FLUX.3 shares the Edit form without them.
@@ -2335,6 +2346,7 @@ export function ImagesPage({
     galleryCache.selectedId = id;
     setSelectedId(id);
     setPickedDuringRun(true);
+    setStageView("result");
   }, []);
   // The base seed of this session's last run, for "Reuse last seed"; before one, the newest record's.
   const [sessionSeed, setSessionSeed] = useState<number | null>(null);
@@ -2440,6 +2452,7 @@ export function ImagesPage({
     status?.generation_defaults,
   );
   const imageDefaultRecipe = useMemo<ImageGenerationPresetParams>(() => {
+    if (remote) return { negativePrompt: "", ...remote.defaults, batchSize: 1, runs: 1 };
     const recommended = pendingModelDefaults ?? { steps: residentSteps, guidance: residentGuidance };
     // Reset restores the resident build's canvas, the same one the seed above applied. A constant
     // here would quietly undo it and put a 24 GB card back over its budget.
@@ -2458,6 +2471,7 @@ export function ImagesPage({
       runs: 1,
     };
   }, [
+    remote,
     pendingModelDefaults,
     residentSteps,
     residentGuidance,
@@ -2467,6 +2481,41 @@ export function ImagesPage({
     status?.transformer_quant,
     status?.resolved?.transformer_quant?.source,
   ]);
+  const applyRecipe = useCallback((recipe: { steps: number; guidance: number; width: number; height: number }) => {
+    setSteps(recipe.steps);
+    setGuidance(recipe.guidance);
+    setWidth(recipe.width);
+    setHeight(recipe.height);
+    const matched = matchAspect(recipe.width, recipe.height);
+    setAspect(matched.key);
+    setPortrait(matched.portrait);
+  }, []);
+  const localRecipe = useRef<{ steps: number; guidance: number; width: number; height: number } | null>(null);
+  const pickExternal = useCallback(
+    (id: string | null) => {
+      const defaults = findConnectedModel(connectedImageModels, id)?.remote?.defaults;
+      if (defaults) {
+        localRecipe.current ??= { steps, guidance, width, height };
+        applyRecipe(defaults);
+      } else if (localRecipe.current) {
+        applyRecipe(localRecipe.current);
+        localRecipe.current = null;
+      }
+      setExternalModelId(id);
+    },
+    [applyRecipe, connectedImageModels, steps, guidance, width, height],
+  );
+  useEffect(() => {
+    if (externalModelId === null) localRecipe.current = null;
+  }, [externalModelId]);
+  useEffect(() => {
+    const next = busy === null ? replacedOnComputer(connectedImageModels, externalModelId) : null;
+    if (!next) return;
+    pickExternal(connectedModelId(next));
+    toast.info(`${next.provider_name} now has ${next.label} loaded`, {
+      description: "Steps, guidance and size were set to that model's defaults.",
+    });
+  }, [busy, connectedImageModels, externalModelId, pickExternal]);
   const applyImagePresetParams = useCallback((params: ImageGenerationPresetParams) => {
     setNegativePrompt(params.negativePrompt);
     // A negative prompt in effect must be visible.
@@ -2507,7 +2556,10 @@ export function ImagesPage({
       const claimedAt = imageFormClaimId();
       pickRecipeSuperseded.current = () => imageFormClaimId() !== claimedAt;
       const recipeKey = defaultsKeyFor(repoId, effectiveFamilyOverride, ggufFilename);
-      const recommended = defaultsFor(recipeKey);
+      const published = explicitFamily(effectiveFamilyOverride)
+        ? null
+        : recommendedSettingsFor(repoId, "image", ggufFilename);
+      const recommended = published ?? defaultsFor(recipeKey);
       pickDefaults.current = recommended;
       setPendingModelDefaults(recommended);
       // A still-selected step-distilled LoRA (Lightning) keeps its own steps / CFG, as the video page does.
@@ -2516,7 +2568,10 @@ export function ImagesPage({
       const applied = pickRecipe(recommended, lorasRef.current, sortedLorasRef.current);
       setSteps(applied.steps);
       setGuidance(applied.guidance);
-      const nativeSize = defaultSizeFor(recipeKey);
+      const nativeSize =
+        published?.width && published.height
+          ? { width: published.width, height: published.height }
+          : defaultSizeFor(recipeKey);
       if (nativeSize) {
         setWidth(nativeSize.width);
         setHeight(nativeSize.height);
@@ -2662,21 +2717,31 @@ export function ImagesPage({
   // What Create sends as a ControlNet run (strength 0 runs plain text-to-image): its SDXL pipeline has no CFG rescale.
   const controlnetEngaged =
     controlnetCapable && Boolean(controlnetId && controlImage) && workflow === "create" && controlStrength > 0;
-  const negativeCapable = !external && status?.supports_negative_prompt !== false;
+  const onlyMaskedSupported = (remote ?? (external ? null : status))?.supports_inpaint_only_masked === true;
+  const negativeCapable = remote
+    ? remote.supports_negative_prompt
+    : !external && status?.supports_negative_prompt !== false;
   // A model that reads no guidance here runs at its default, which the request and recipe then carry.
-  const guidanceFixed = !external && status?.loaded === true && status.supports_guidance === false;
-  const maxSteps = !external && status?.loaded === true ? maxStepsFor(status.family) : null;
+  const guidanceFixed = remote
+    ? !remote.supports_guidance
+    : !external && status?.loaded === true && status.supports_guidance === false;
+  const maxSteps = remote
+    ? maxStepsFor(remote.family)
+    : !external && status?.loaded === true
+      ? maxStepsFor(status.family)
+      : null;
   useEffect(() => {
     if (maxSteps !== null && steps > maxSteps) setSteps(maxSteps);
   }, [maxSteps, steps]);
   const effectiveGuidance = guidanceFixed
-    ? (status?.generation_defaults?.guidance ?? DEFAULT_GEN.guidance)
+    ? ((remote ? remote.defaults : status?.generation_defaults)?.guidance ?? DEFAULT_GEN.guidance)
     : guidance;
   const fastCfgShown = fastCfgAvailable(status, effectiveGuidance, Boolean(external));
   const cfgIntervalSupported = !external && status?.loaded === true && status.supports_cfg_interval === true;
   // The guidance a negative prompt needs: 0 with no model loaded or on an older backend, the old rule.
-  const negativeMinGuidance =
-    status?.loaded && status.negative_prompt_min_guidance !== undefined
+  const negativeMinGuidance = remote
+    ? remote.negative_prompt_min_guidance
+    : status?.loaded && status.negative_prompt_min_guidance !== undefined
       ? status.negative_prompt_min_guidance
       : 0;
   // A connection runs none of the local engine's Hires fix / model upscalers (the route refuses both).
@@ -2808,10 +2873,25 @@ export function ImagesPage({
     }
   }, [controlTypeOptions, controlType]);
 
+  // An older version picked from the edit history can sit past the strip's loaded pages.
+  const [olderVersion, setOlderVersion] = useState<GalleryImage | null>(null);
   const selected = useMemo(
-    () => images.find((i) => i.id === selectedId) ?? images[0] ?? null,
-    [images, selectedId],
+    () =>
+      images.find((i) => i.id === selectedId) ??
+      (olderVersion?.id === selectedId ? olderVersion : null) ??
+      images[0] ??
+      null,
+    [images, olderVersion, selectedId],
   );
+  const pickVersion = useCallback(
+    (image: GalleryImage) => {
+      setOlderVersion(image);
+      pickImage(image.id);
+    },
+    [pickImage],
+  );
+  const comparable = Boolean(selected?.sources?.init);
+  const { before, comparing, compareProps } = useSourceCompare(comparable ? (selected?.id ?? null) : null);
   const selectedSrc = selected ? srcById[selected.id] : undefined;
   const selectedThumb = selected ? thumbById[selected.id] : undefined;
   const livePreviewSrc =
@@ -3237,17 +3317,65 @@ export function ImagesPage({
     [dropFromStrip],
   );
 
+  // Counts source changes, so inputs still being read back never land on a source picked meanwhile.
+  const sourceEpoch = useRef(0);
+  const handleInitChange = useCallback((dataUrl: string | null, galleryId?: string) => {
+    sourceEpoch.current += 1;
+    setInitImage(dataUrl);
+    setInitSourceId(dataUrl ? (galleryId ?? null) : null);
+    setMaskImage(null);
+    inpaintPaint.current = editPaint.current = null;
+    setStageView("paint");
+  }, []);
+  const restoreInputs = useCallback(
+    async (image: GalleryImage, slots: NonNullable<ReturnType<typeof restorableSlots>>, detail?: { description: string }) => {
+      const epoch = sourceEpoch.current;
+      const layer = image.localized_edit;
+      try {
+        const kept = await readImageSources(image.id, slots);
+        if (epoch !== sourceEpoch.current) return;
+        handleInitChange(kept.init, image.sources?.init?.id);
+        if (kept.references.length > 0) setReferenceImages(kept.references);
+        const paint = kept.mask ?? kept.marks;
+        if (kept.init && paint) {
+          setPendingMask({ image: kept.init, dataUrl: paint, additive: false, marks: layer === "annotate" });
+        }
+        toast.success(
+          layer && !kept.marks
+            ? "Settings and images restored. Mark the area again to reproduce this image."
+            : "Settings and images restored",
+          detail,
+        );
+      } catch {
+        if (epoch !== sourceEpoch.current) return;
+        toast.warning("Settings restored, but the source image is no longer available", {
+          description: "Add it again to reproduce this image.",
+        });
+      }
+    },
+    [handleInitChange],
+  );
+
   // `via`: "import" names what was not applied in its own toast; "vary" restores silently for the Vary run.
   const restoreSettings = useCallback((image: GalleryImage, exactCaption = false, via: "restore" | "import" | "vary" = "restore"): boolean => {
     // An unsupported tab would fall back to Create and pair these settings with Create's draft.
     const reopened = recipeWorkflowTab(image.workflow);
-    if (!isWorkflowEnabled(reopened, supported)) {
+    const connection =
+      image.model_kind === "connection"
+        ? (connectedImageModels.find((m) => m.id === image.model && m.provider_name === image.provider_name) ??
+          connectedImageModels.find((m) => m.id === image.model))
+        : undefined;
+    if (connection) {
+      setExternalModelId(connectedModelId(connection));
+      setConnectionChoices(image.connection_options ?? {});
+      setSupported(connection.remote ? workflowTabsFor(connection.remote.workflows) : [...CONNECTION_WORKFLOWS]);
+    } else if (!isWorkflowEnabled(reopened, supported)) {
       toast.warning(`This image was made with ${recipeWorkflowLabel(image.workflow)}, which the loaded model cannot run`, {
         description: "Load a model that supports it, then restore its settings again.",
       });
       return false;
     }
-    const viaConnection = image.model_kind === "connection";
+    const viaConnection = isCloudRun(image);
     // Negative prompt only applies when guidance>0 (the base pass's, or Hires CFG's for the refine pass); do not
     // restore a hidden value.
     const restoredNegative =
@@ -3268,7 +3396,7 @@ export function ImagesPage({
     // Restore from the BASE batch seed, not this image's derived seed, or a replay with batch_size
     // advances it again.
     if (!viaConnection) setSeed(String(image.batch_seed ?? image.seed));
-    if (via === "restore" && !viaConnection) {
+    if (via === "restore" && image.model_kind !== "connection") {
       const precision = clipPrecisionSelection(image.transformer_quant, image.model_kind);
       if (precision) setTransformerQuant(precision);
       const encoderPrecision = clipTextEncoderPrecisionSelection(image.text_encoder_quant, image.model_kind);
@@ -3317,14 +3445,14 @@ export function ImagesPage({
     const enhanceRestore = enhanceRestoreFor(image, exactCaption);
     setPromptFor(reopened, enhanceRestore.prompt);
     if (enhanceRestore.enhance !== null) setEnhanceOverride(enhanceRestore.enhance);
-    setInitImage(null);
-    setMaskImage(null);
+    handleInitChange(null);
     setReferenceImages(
       reopened === "create" ? [] : Array.from({ length: image.reference_image_count ?? 0 }, () => ""),
     );
     if (typeof image.reference_resolution === "number") {
       setReferenceResolution(image.reference_resolution);
     }
+    if (image.snapback) setSnapback(true);
     setLocalizedMode(reopened === "edit" ? (image.localized_edit ?? null) : null);
     setLocalizedLayer(null);
     setLocalizedColors([]);
@@ -3338,7 +3466,11 @@ export function ImagesPage({
     const conditioned =
       restoreInputsNote(image) ?? CONDITIONED_WORKFLOW_INPUTS[image.workflow ?? ""];
     if (via === "vary") return true;
-    if (conditioned) {
+    // An imported file names images kept on the computer that made it, so only the gallery's own can be read back.
+    const slots = via === "restore" ? restorableSlots(image) : null;
+    if (slots) {
+      void restoreInputs(image, slots, rescaled);
+    } else if (conditioned) {
       toast.success(`Settings restored. Add ${conditioned} again to reproduce this image.`, rescaled);
     } else {
       toast.success("Settings restored to inputs", rescaled);
@@ -3366,7 +3498,7 @@ export function ImagesPage({
       toast.info(`This image was made with ${reloadModel}`, { description: recipeModelReloadNote(image, "image") });
     }
     return true;
-  }, [changeSamplerChoice, samplerOptions.length, sdCaps, setDetailerOptions, setEnhanceOverride, setPromptFor, setShiftValue, setFastCfgOn, setWorkflow, sizeLimits, status, supported, detailerReady, cfgIntervalSupported]);
+  }, [connectedImageModels, handleInitChange, restoreInputs, setSnapback, setSupported, changeSamplerChoice, samplerOptions.length, sdCaps, setDetailerOptions, setEnhanceOverride, setPromptFor, setShiftValue, setFastCfgOn, setWorkflow, sizeLimits, status, supported, detailerReady, cfgIntervalSupported]);
 
   // Like dropping an image on ComfyUI: Unsloth's recipe first, else AUTOMATIC1111 / ComfyUI metadata.
   const importFileRef = useRef<HTMLInputElement>(null);
@@ -3375,7 +3507,7 @@ export function ImagesPage({
   const onlyMaskedNotified = useRef<string | null>(null);
   useEffect(() => {
     const key =
-      status?.loaded && inpaintOnlyMasked && status.supports_inpaint_only_masked !== true
+      !external && status?.loaded && inpaintOnlyMasked && status.supports_inpaint_only_masked !== true
         ? onlyMaskedKeyOf(status)
         : null;
     if (key === null) {
@@ -4471,13 +4603,8 @@ export function ImagesPage({
     [pollLoadProgress, refreshStatus, dismissLoadToast, currentLoadAdvanced, loadToast, pickToast, engineFor, offerLoadAnywayFor, dismissLoadAnyway, dropRefusedLoras, status],
   );
 
-  const handleInitChange = useCallback((dataUrl: string | null) => {
-    setInitImage(dataUrl);
-    setMaskImage(null);
-    setMaskResetKey((k) => k + 1);
-  }, []);
   const applyEditSource = useCallback(
-    (dataUrl: string) => {
+    (dataUrl: string, galleryId?: string) => {
       // FLUX.2 klein edits through Reference; without this fallback the source lands hidden on Create.
       const target: WorkflowId | null = isWorkflowEnabled("edit", supported)
         ? "edit"
@@ -4487,7 +4614,7 @@ export function ImagesPage({
             ? "reference"
             : null;
       if (target) setWorkflow(target);
-      handleInitChange(dataUrl);
+      handleInitChange(dataUrl, galleryId);
       if (target === "edit") {
         toast.success("Image added to Edit. Describe the change and hit Generate.");
       } else if (target === "transform") {
@@ -4521,7 +4648,7 @@ export function ImagesPage({
         }
         return;
       }
-      if (claimed === editRequest.current) applyEditSource(dataUrl);
+      if (claimed === editRequest.current) applyEditSource(dataUrl, image.id);
     },
     [applyEditSource],
   );
@@ -4532,13 +4659,40 @@ export function ImagesPage({
     : status !== null && (!status.loaded || supported !== null);
   useEffect(() => {
     if (!pendingLibraryEdit || !capabilitiesKnown) return;
-    const dataUrl = useImageEditHandoffStore.getState().take();
-    if (!dataUrl) return;
+    const source = useImageEditHandoffStore.getState().take();
+    if (!source) return;
     editRequest.current += 1;
-    applyEditSource(dataUrl);
+    applyEditSource(source.dataUrl, source.galleryId);
   }, [pendingLibraryEdit, capabilitiesKnown, applyEditSource]);
+  const handleStarter = (entry: StarterEntry, option: StarterOption) => {
+    if (busy !== null) return;
+    handleModelSelect(option.id, option.meta);
+    const target = entry.workflow ?? "create";
+    setWorkflow(target);
+    setPromptFor(target, (current) => promptAfterStarter(current, entry, currentMediaCatalog().starters));
+    if (entry.width && entry.height) {
+      setWidth(entry.width);
+      setHeight(entry.height);
+    }
+  };
+  const emptyNote = (
+    <div className="flex flex-col items-center gap-3 text-muted-foreground">
+      <HugeiconsIcon icon={ImageIcon} className="size-12" strokeWidth={1.5} />
+      <p className="text-sm">
+        {status?.loaded || external ? "Enter a prompt and hit Generate." : "Select image model to create an image"}
+      </p>
+    </div>
+  );
+  const emptyStage =
+    status !== null && !status.loaded && !external && busy === null ? (
+      <StarterGallery scope="image" host={hostClass} onStart={handleStarter} fallback={emptyNote} />
+    ) : (
+      emptyNote
+    );
   const editImageItem = (image: GalleryImage) => (
-    <EditImageMenuItem onClick={() => void editGalleryImage(image)} />
+    <EditImageMenuItem
+      onClick={() => void editGalleryImage(image)}
+    />
   );
   // Refreshed after every commit, read only from tile event handlers, so new page closures never re-render a tile.
   const [stripTileActions] = useState(() => new StripTileActionsBox());
@@ -4825,7 +4979,7 @@ export function ImagesPage({
         }
       }
       // Label with the repo actually fetched (a vendor id's unsloth mirror), not the picked id.
-      const showPickToast = () => pickToast.show(downloadRepoIdFor(opts.displayRepoId ?? repoId, IMAGE_CATALOG));
+      const showPickToast = () => pickToast.show(downloadRepoIdFor(opts.displayRepoId ?? repoId, currentMediaCatalog().image));
       let pickToastId = downloadOnly ? undefined : showPickToast();
       // Read before the await: a pick made meanwhile replaces quantRevert. Download-only owns no slot.
       const ownRevert = downloadSnapshot || downloadOnly ? null : quantRevert.current;
@@ -4855,7 +5009,6 @@ export function ImagesPage({
         let { plan, entries } = await planFor(advanced);
         planned = true;
         if (controller && !superseded() && !plan.incompatible_reason) {
-          const hasCompanions = entries.some((entry) => !entry.checkpoint);
           if (plan.plan_failed && entries.length > 0) {
             pickToast.dismiss(pickToastId);
             setPlannedPrecisionOptions(null);
@@ -4870,7 +5023,7 @@ export function ImagesPage({
           if (plan.planned_te_bf16_auto && !plan.plan_failed && !pinnedPipeline) {
             advanced = { ...advanced, planned_te_bf16_auto: true, local_files_only: true };
           }
-          if (canUpgrade || hasCompanions || (reloadSnapshot && entries.length > 0)) {
+          if (canUpgrade || entries.length > 0) {
             pickToast.dismiss(pickToastId);
             pickToastId = undefined;
             const choice = await requestConsent({
@@ -5159,7 +5312,7 @@ export function ImagesPage({
     const pick = diffusionRoutePick(
       wanted,
       routedFilename ?? undefined,
-      loadSpecFor(wanted, IMAGE_CATALOG),
+      loadSpecFor(wanted, currentMediaCatalog().image),
     );
     if (pick.opts.kind === "gguf" && !pick.opts.filename) {
       void Promise.resolve().then(() => loadGgufRepoPick(pick.repoId, null, "hub", null, "auto"));
@@ -5258,6 +5411,28 @@ export function ImagesPage({
     reapplyLoad(false);
   }, [reapplyLoad]);
 
+  const reloadPending = usePendingReload({
+    loaded: status?.loaded === true,
+    loading: busy === "loading",
+    build: `${status?.resident_load_id ?? ""}|${status?.repo_id}|${status?.gguf_filename ?? ""}|${resolvedKey}`,
+    settings: [
+      cpuOffload,
+      speedMode,
+      transformerQuant,
+      textEncoderQuant,
+      attentionBackend,
+      int8Attention,
+      loraFuse,
+      memoryMode,
+      transformerCache,
+      familyOverride,
+      selectedGpu,
+      engineChoice,
+      textEncoderFiles,
+      vaeFile,
+    ].join("|"),
+  });
+
   // INT8 / FP8 builds take LoRAs only at load: reload via the Reapply path, then generate.
   const reloadWithLoras = useCallback(
     (thenGenerate: boolean) => {
@@ -5341,7 +5516,7 @@ export function ImagesPage({
         pickGuard.cancel();
         pickToast.dismissAll();
         beginPick();
-        setExternalModelId(id);
+        pickExternal(id);
         return;
       }
       if (!downloadOnlyPick) setExternalModelId(null);
@@ -5354,7 +5529,7 @@ export function ImagesPage({
       const familyOverrideRequired = meta.familyOverrideRequired === true;
       const nextFamilyOverride = familyOverrideRequired ? familyOverride : "auto";
       if (!downloadOnlyPick && !familyOverrideRequired) setFamilyOverride("auto");
-      const spec = loadSpecFor(id, IMAGE_CATALOG);
+      const spec = loadSpecFor(id, currentMediaCatalog().image);
       if (spec && spec.kind !== "gguf") {
       // Carried forward: a superseded staged pick left its optimistic state, which must not be snapshotted.
         // Download only relabels nothing and claims no revert: quantRevert is ONE slot a staged load may own.
@@ -5748,6 +5923,7 @@ export function ImagesPage({
     };
   }, [initImage]);
 
+  const loadedFamily = (external ? remote?.family : status?.family) ?? null;
   const editSize = useMemo(
     () =>
       resolveEditSize(
@@ -5756,19 +5932,32 @@ export function ImagesPage({
         matchResolution,
         { width, height },
         sizeLimits,
-        status?.family ?? null,
+        loadedFamily,
       ),
-    [editSizing, sourceDims, matchResolution, width, height, sizeLimits, status?.family],
+    [editSizing, sourceDims, matchResolution, width, height, sizeLimits, loadedFamily],
   );
-  const loadedFamily = status?.family ?? null;
   const officialPresets = useMemo(
     () => familyPresetsWithin(loadedFamily, sizeLimits),
     [loadedFamily, sizeLimits],
   );
   const presetsCopy = familyPresetsCopy(loadedFamily);
-  const showOfficialPresets = sizeLimits.maxSide > MAX_OUTPUT_DEFAULT && officialPresets.length > 0;
+  const showOfficialPresets = !external && sizeLimits.maxSide > MAX_OUTPUT_DEFAULT && officialPresets.length > 0;
   // "Picture" where the family's prompts name the inputs <Picture N> (MiniMax-H3-Image), else "Image".
-  const imageWord = inputImageWord(loadedFamily);
+  const imageWord = inputImageWord(cloud ? null : loadedFamily);
+  const painter: "inpaint" | "localized" | null = !initImage
+    ? null
+    : workflow === "inpaint"
+      ? "inpaint"
+      : workflow === "edit" && unifiedEdit && localizedMode
+        ? "localized"
+        : null;
+  const paintShown = painter !== null && stageView === "paint" && busy !== "generating";
+  const openPainter = () => {
+    setStageView("paint");
+    requestAnimationFrame(() =>
+      document.querySelector('[data-tour="images-preview"]')?.scrollIntoView({ block: "end", behavior: "smooth" }),
+    );
+  };
   const unifiedEditActive = workflow === "edit" && unifiedEdit;
   const onLocalizedLayer = useCallback((dataUrl: string | null) => setLocalizedLayer(dataUrl), []);
   const onLocalizedColors = useCallback((names: string[]) => setLocalizedColors(names), []);
@@ -5867,7 +6056,7 @@ export function ImagesPage({
           onFlip={flipDimensions}
         />
       </Field>
-      <Field
+      {(!hosted || hosted.size_limits) && <Field
         label="Resolution"
         hint={
           workflow === "transform"
@@ -5902,7 +6091,7 @@ export function ImagesPage({
             snap={(n) => snapDim(n, sizeLimits)}
           />
         </div>
-      </Field>
+      </Field>}
       {showOfficialPresets && (
         <Field label={presetsCopy.label} hint={presetsCopy.hint}>
           <Select
@@ -5932,6 +6121,18 @@ export function ImagesPage({
       )}
     </>
   );
+
+  const tierNow = { width, height, steps, guidance: effectiveGuidance };
+  const tiers = qualityTiers(imageDefaultRecipe, maxSteps ?? STEPS_REQUEST_MAX);
+  const applyTier = (id: string) => {
+    const tier = tiers.find((t) => t.id === id);
+    if (!tier) return;
+    const next = tierSettings(tier, tierNow, sizeLimits);
+    setSteps(next.steps);
+    setGuidance(next.guidance);
+    setWidth(next.width);
+    setHeight(next.height);
+  };
 
   // toQueue: the runs go to the server queue instead of running here.
   const handleGenerate = useCallback(async (toQueue = false) => {
@@ -6029,7 +6230,7 @@ export function ImagesPage({
         condStrength = strength;
         condInpaint = inpaintMaskRequestFields(
           { maskBlur, onlyMasked: inpaintOnlyMasked, padding: inpaintPadding },
-          status?.supports_inpaint_only_masked === true,
+          onlyMaskedSupported,
         );
       } else if (isExtend) {
         const built = await buildOutpaint(initImage!, extendSides, extendPct);
@@ -6061,10 +6262,10 @@ export function ImagesPage({
       return;
     }
     let baseSeed: number;
-    const seedPicked = Boolean(vary) || Boolean(seed.trim() && !external);
+    const seedPicked = Boolean(vary) || Boolean(seed.trim() && !cloud);
     if (vary) {
       baseSeed = vary.seed;
-    } else if (seed.trim() && !external) {
+    } else if (seed.trim() && !cloud) {
       const n = Number(seed);
       if (!Number.isInteger(n) || n < 0 || n > Number.MAX_SAFE_INTEGER) {
         toast.error("Seed must be a non-negative integer");
@@ -6125,6 +6326,8 @@ export function ImagesPage({
         seed: runBaseSeed,
         seed_is_random: seedPicked || compare ? undefined : true,
         batch_size: batchSize,
+        source_image_id: usesInit ? (initSourceId ?? undefined) : undefined,
+        snapback: isEdit && snapback ? true : undefined,
         // Transform/Inpaint/Extend send the source image (and mask) with a strength; the backend
         // derives output size from the image.
         init_image: condInit,
@@ -6171,7 +6374,11 @@ export function ImagesPage({
                 strength: controlStrength,
               }
             : undefined,
-        ...(external && { provider_id: external.providerId, model: external.modelId }),
+        ...(external && {
+          provider_id: external.providerId,
+          model: external.modelId,
+          ...connectionOptionsField(hosted, connectionChoices),
+        }),
       });
     };
 
@@ -6188,6 +6395,7 @@ export function ImagesPage({
     followingJob.current = null;
     localRun.current = true;
     setPickedDuringRun(false);
+    setStageView("result");
     setBusy("generating");
     setGenDone(0);
     setGenStep(null);
@@ -6277,7 +6485,7 @@ export function ImagesPage({
           gained.forEach((image) => knownIds.add(image.id));
           // No records came back: Reuse last seed takes the sent seed, unless a later queued run already set one.
           const gainedAt = Math.max(0, ...gained.map((image) => image.created_at));
-          if (!external && gainedAt >= sessionSeedAt.current) {
+          if (!cloud && gainedAt >= sessionSeedAt.current) {
             sessionSeedAt.current = gainedAt;
             setSessionSeed(compare?.sentSeed(i) ?? runBaseSeed);
           }
@@ -6320,6 +6528,7 @@ export function ImagesPage({
         setGenDone(i + 1);
       }
     } catch (err) {
+      setStageView("paint");
       // A stopped or failed batch keeps the images it had finished.
       if (batchSize > 1 && isMounted.current) refreshLoadedGallery();
       const msg = err instanceof Error ? err.message : "Image generation failed";
@@ -6371,7 +6580,7 @@ export function ImagesPage({
       setGenStep(null);
       setStopping(false);
     }
-  }, [external, loraReload, reloadWithLoras, allowOversized, livePreview, enhanceOn, upsamplerCapability, prompt, negativePrompt, negativeEngaged, restoredSampler, samplerModelKey, samplerOptions, samplerChoice, sdCaps, sdChoice, shiftControl, shiftValue, fastCfgShown, fastCfgOn, fastCfgEnd, width, height, steps, effectiveGuidance, seed, batchSize, count, workflow, initImage, maskImage, strength, maskBlur, inpaintOnlyMasked, inpaintPadding, status?.supports_inpaint_only_masked, extendPct, extendSides, upscaleFactor, upscaleStrength, upscaleModel, upscaleModels, hires, hiresCapability, referenceImages, loras, loraCapable, controlnetCapable, controlnetEngaged, controlnetId, controlImage, controlType, controlStrength, ensureSrc, loadGallery, refreshLoadedGallery, refreshStatus, unifiedEdit, multiImageEdit, localizedMode, localizedLayer, maxExtras, referenceResolution, conditioning, editSize, editSizing, sizeLimits, detailerOn, detailerReady, detailerOptions, loadedFamily]);
+  }, [external, cloud, hosted, connectionChoices, initSourceId, snapback, loraReload, reloadWithLoras, allowOversized, livePreview, enhanceOn, upsamplerCapability, prompt, negativePrompt, negativeEngaged, restoredSampler, samplerModelKey, samplerOptions, samplerChoice, sdCaps, sdChoice, shiftControl, shiftValue, fastCfgShown, fastCfgOn, fastCfgEnd, width, height, steps, effectiveGuidance, seed, batchSize, count, workflow, initImage, maskImage, strength, maskBlur, inpaintOnlyMasked, inpaintPadding, onlyMaskedSupported, extendPct, extendSides, upscaleFactor, upscaleStrength, upscaleModel, upscaleModels, hires, hiresCapability, referenceImages, loras, loraCapable, controlnetCapable, controlnetEngaged, controlnetId, controlImage, controlType, controlStrength, ensureSrc, loadGallery, refreshLoadedGallery, refreshStatus, unifiedEdit, multiImageEdit, localizedMode, localizedLayer, maxExtras, referenceResolution, conditioning, editSize, editSizing, sizeLimits, detailerOn, detailerReady, detailerOptions, loadedFamily]);
 
   // Latch FIRST, so a multi-run request stops even if the POST races the finishing run.
   const handleCancelGenerate = useCallback(async () => {
@@ -6462,7 +6671,38 @@ export function ImagesPage({
     loraReload,
     queueWaiting,
     canQueue,
+    computerProblem: lost
+      ? `${lost.provider_name} cannot make images right now. Pick another model under Run on, or wait for it.`
+      : null,
   });
+  const estimate = useMemo(() => {
+    if (detailerOn || controlnetEngaged || workflow === "upscale" || workflow === "extend") return null;
+    if (hiresRequest(hires, hiresCapability, workflow) !== undefined) return null;
+    const size =
+      workflow === "create" || workflow === "reference"
+        ? { width, height }
+        : workflow === "edit" && unifiedEdit
+          ? editSize
+          : sourceDims;
+    if (!size || (!external && !status?.loaded)) return null;
+    const history = images.filter((image) =>
+      external
+        ? image.model_kind === "connection" && image.model === external.modelId
+        : image.model_kind !== "connection" && recipeModelToReload(image, status, ggufQuantLabel) === null,
+    );
+    return estimateSeconds(
+      {
+        width: size.width,
+        height: size.height,
+        steps: maxSteps !== null ? Math.min(steps, maxSteps) : steps,
+        batch: batchSize,
+        runs: count,
+        workflow: WORKFLOW_TABS.find((tab) => tab.id === workflow)?.requires ?? "txt2img",
+      },
+      history,
+      cloud,
+    );
+  }, [cloud, batchSize, controlnetEngaged, count, detailerOn, editSize, external, height, hires, hiresCapability, images, maxSteps, sourceDims, status, steps, unifiedEdit, width, workflow]);
   const compareSdControls = sdCaps;
   const compareContext = useMemo<CompareContext>(
     () => ({
@@ -6638,7 +6878,7 @@ export function ImagesPage({
 
   useEffect(() => {
     if (external) {
-      setSupported([...CONNECTION_WORKFLOWS]);
+      setSupported(remote ? workflowTabsFor(remote.workflows) : [...CONNECTION_WORKFLOWS]);
       return;
     }
     if (!status?.loaded) {
@@ -6651,7 +6891,7 @@ export function ImagesPage({
         wf.includes(t.requires === null ? "txt2img" : t.requires),
       ).map((t) => t.id),
     );
-  }, [external, status?.loaded, status?.workflows, setSupported]);
+  }, [external, remote, status?.loaded, status?.workflows, setSupported]);
 
   useEffect(() => {
     if (supported === null || pageMode !== "create") return;
@@ -7026,7 +7266,8 @@ export function ImagesPage({
                 variant="ghost"
                 className="ml-1.5 max-w-full overflow-hidden !pl-2.5 !pr-1.5 !h-[var(--studio-chat-control-height,34px)]"
                 task={IMAGE_GEN_TASKS}
-                catalog={IMAGE_CATALOG}
+                catalog={imageCatalog}
+                rowNote={(id) => imageModelNote(id, imageCatalog, recommendedSettingsFor(id, "image"))}
                 opaqueKind={opaqueKind}
                 hubCapability="image-gen"
                 placeholder="Select image model"
@@ -7149,7 +7390,7 @@ export function ImagesPage({
                     onSelect={imagePresets.selectPreset}
                     onSave={imagePresets.savePreset}
                     onDelete={imagePresets.deletePreset}
-                    onImportFromImage={() => importFileRef.current?.click()}
+                    onImportFromFile={() => importFileRef.current?.click()}
                     onPasteParameters={() => setPasteOpen(true)}
                   />
                 </div>
@@ -7162,6 +7403,16 @@ export function ImagesPage({
                 onApply={importSettingsFromText}
               />
             </div>
+
+            <RunTarget
+              models={externalModels}
+              unreachable={unreachableComputers}
+              value={external || lost ? externalModelId : null}
+              hosted={hosted}
+              disabled={busy !== null}
+              onPick={(id) => handleModelSelect(id, { source: "external", isLora: false })}
+              onLocal={() => pickExternal(null)}
+            />
 
             {workflow === "transform" && (
               <>
@@ -7196,40 +7447,18 @@ export function ImagesPage({
                   <>
                     <Field
                       label="Mask"
-                      hint="Brush over the region to regenerate (shown in red). Those pixels are repainted from your prompt; everything else is preserved."
+                      hint="Paint over the area to regenerate on the large image. It is repainted from your prompt; everything else is preserved."
                     >
-                      <MaskCanvas
+                      <PaintPreview
                         image={initImage}
-                        brushPct={brushPct}
-                        resetKey={maskResetKey}
-                        onMaskChange={setMaskImage}
-                        applyMask={textMask}
+                        layer={maskImage}
+                        mode="mask"
+                        painting={paintShown}
+                        onOpen={openPainter}
                       />
                     </Field>
                     <MaskFromTextPanel image={initImage} onMask={onTextMask} />
-                    <SliderField
-                      label="Brush size"
-                      hint="Brush radius as a percent of the image's shorter side."
-                      value={brushPct}
-                      min={2}
-                      max={25}
-                      step={1}
-                      onChange={setBrushPct}
-                    />
                     <div className="flex gap-2">
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="sm"
-                        className="flex-1"
-                        onClick={() => {
-                          setMaskImage(null);
-                          setMaskResetKey((k) => k + 1);
-                        }}
-                      >
-                        <HugeiconsIcon icon={TrashIcon} className="size-3.5" />
-                        Clear mask
-                      </Button>
                       <Button
                         type="button"
                         variant="secondary"
@@ -7270,7 +7499,7 @@ export function ImagesPage({
                       step={1}
                       onChange={setMaskBlur}
                     />
-                    {status?.supports_inpaint_only_masked && (
+                    {onlyMaskedSupported && (
                       <>
                         <div className="flex items-center justify-between">
                           <span className="flex items-center gap-1 text-xs font-medium text-muted-foreground">
@@ -7429,22 +7658,19 @@ export function ImagesPage({
                     label="Image 1 (source)"
                     hint={
                       localizedMode === "annotate"
-                        ? "Draw outlines or marks around what to change, in the colours your instruction names."
+                        ? "Draw outlines or marks around what to change on the large image, in the colours your instruction names."
                         : localizedMode === "paint"
-                          ? "Paint the area to change in white. The model sees the white paint on the source."
-                          : "Paint the area to change. It is sent as a white-on-black mask, Image 2, right after the source."
+                          ? "Paint the area to change in white on the large image. The model sees the white paint on the source."
+                          : "Paint the area to change on the large image. It is sent as a white-on-black mask, Image 2, right after the source."
                     }
                   >
                     <div className="space-y-1.5">
-                      <LocalizedEditCanvas
+                      <PaintPreview
                         image={initImage}
+                        layer={localizedLayer}
                         mode={localizedMode}
-                        color={localizedColor}
-                        brushPct={brushPct}
-                        resetKey={localizedResetKey}
-                        onLayerChange={onLocalizedLayer}
-                        onColorsChange={onLocalizedColors}
-                        applyMask={textMask}
+                        painting={paintShown}
+                        onOpen={openPainter}
                       />
                       {localizedMode !== "annotate" && (
                         <MaskFromTextPanel image={initImage} onMask={onTextMask} />
@@ -7482,6 +7708,7 @@ export function ImagesPage({
                       value={localizedMode ?? "off"}
                       onValueChange={(v) => {
                         setLocalizedMode(v === "off" ? null : (v as LocalizedEditMode));
+                        setStageView("paint");
                         setLocalizedLayer(null);
                         setLocalizedColors([]);
                       }}
@@ -7505,46 +7732,6 @@ export function ImagesPage({
                   </Field>
                 ) : null}
                 {localizedMode && (
-                  <>
-                    {localizedMode === "annotate" && (
-                      <Field label="Annotation colour">
-                        <div className="flex gap-2">
-                          {ANNOTATION_COLORS.map((c) => (
-                            <button
-                              key={c.value}
-                              type="button"
-                              aria-label={c.name}
-                              aria-pressed={localizedColor === c.value}
-                              onClick={() => setLocalizedColor(c.value)}
-                              className={cn(
-                                "size-7 rounded-full border-2",
-                                localizedColor === c.value ? "border-foreground" : "border-transparent",
-                              )}
-                              style={{ backgroundColor: c.value }}
-                            />
-                          ))}
-                        </div>
-                      </Field>
-                    )}
-                    <SliderField
-                      label="Brush size"
-                      value={brushPct}
-                      min={1}
-                      max={25}
-                      step={1}
-                      onChange={setBrushPct}
-                    />
-                    <div className="flex gap-2">
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="sm"
-                        className="flex-1"
-                        disabled={!localizedLayer}
-                        onClick={() => setLocalizedResetKey((k) => k + 1)}
-                      >
-                        Clear
-                      </Button>
                       <Button
                         type="button"
                         variant="secondary"
@@ -7557,8 +7744,6 @@ export function ImagesPage({
                         <HugeiconsIcon icon={PlusSignIcon} data-icon="inline-start" />
                         Add region wording
                       </Button>
-                    </div>
-                  </>
                 )}
                 {renderAdditionalImages(
                   (i) => additionalImageNumber(i, localizedMode),
@@ -7624,9 +7809,37 @@ export function ImagesPage({
               </>
             )}
 
+            {workflow === "edit" && (
+              <div className="flex items-center justify-between gap-3">
+                <span className="flex items-center gap-1 text-xs font-medium text-muted-foreground">
+                  Keep unchanged areas
+                  <InfoHint>
+                    Edit models redraw the whole picture, so colours and small details drift even where you asked for
+                    nothing. This puts the source&apos;s own pixels back wherever the edit left the picture alone. Turn it
+                    off for edits that change everything, such as a new style.
+                  </InfoHint>
+                </span>
+                <Switch checked={snapback} onCheckedChange={setSnapback} aria-label="Keep unchanged areas" />
+              </div>
+            )}
+
             <Field
               label={workflow === "edit" ? "Instruction" : "Prompt"}
-              hint={external ? undefined : status?.prompt_hint || undefined}
+              hint={(external ? remote : status)?.prompt_hint || undefined}
+              action={
+                workflow === "edit" ? undefined : (
+                  <DescribeImageButton
+                    active={active}
+                    stageImage={
+                      selected
+                        ? async () =>
+                            fitImageDataUrl(await blobToDataUrl(await fetchGalleryBlob(selected.url)), DESCRIBE_IMAGE_SIDE)
+                        : null
+                    }
+                    onUse={setPrompt}
+                  />
+                )
+              }
             >
               <DeferredTextarea
                 data-type-to-activate="prompt"
@@ -7905,11 +8118,36 @@ export function ImagesPage({
               </Field>
             )}
             {/* A connection edit sends no size. */}
-            {!unifiedEditActive && !(external && workflow === "edit") && sizeControls}
+            {!unifiedEditActive && !(cloud && workflow === "edit") && sizeControls}
 
             {/* First of the one-line sliders, so it takes a bigger break than the gap gives. */}
-            {!external && (
+            {!cloud && (
               <>
+                {!external && workflow === "create" && (status?.loaded || pendingModelDefaults) && (
+                  <Field
+                    label="Quality"
+                    hint={
+                      <>
+                        Ready-made settings from the model&apos;s own recipe. They set size, steps and guidance and keep
+                        your aspect ratio.
+                        {tiers.map((tier) => (
+                          <span key={tier.id} className="mt-1 block">
+                            {tier.label}: {tier.steps} steps, about {(tier.area / 1e6).toFixed(1)} megapixels
+                          </span>
+                        ))}
+                      </>
+                    }
+                  >
+                    <PillTabs
+                      compact
+                      ariaLabel="Quality"
+                      className="w-full"
+                      value={activeTier(tiers, tierNow) ?? ""}
+                      onValueChange={applyTier}
+                      tabs={tiers.map((tier) => ({ value: tier.id, label: tier.label }))}
+                    />
+                  </Field>
+                )}
                 <div className="pt-2">
                   <SliderField
                     label="Steps"
@@ -7941,18 +8179,33 @@ export function ImagesPage({
                 />
               </>
             )}
+            {hosted && (
+              <ConnectedModelSettings
+                model={hosted}
+                values={connectionChoices}
+                onChange={(field, value) => setConnectionChoices((prev) => ({ ...prev, [field]: value }))}
+              />
+            )}
             <SliderField
-              label="Batch size"
-              hint="How many images to make at once. Faster than running them one by one, but uses more VRAM. They share a seed but each one is different."
+              label={cloud ? "Images" : "Batch size"}
+              hint={
+                cloud
+                  ? "How many images to ask for at once."
+                  : "How many images to make at once. Faster than running them one by one, but uses more VRAM. They share a seed but each one is different."
+              }
               value={batchSize}
               min={1}
-              max={32}
+              max={maxBatch}
               step={1}
               onChange={setBatchSize}
             />
             <SliderField
               label="Runs"
-              hint="How many times to repeat the generation, one after another. Each run uses the next seed, so the images differ and can be reproduced."
+              hint={
+                cloud
+                  ? "How many times to repeat the request, one after another."
+                  : "How many times to repeat the generation, one after another. Each run uses the next seed, so the images differ and can be reproduced."
+              }
               value={count}
               min={1}
               max={RUNS_SLIDER_MAX}
@@ -8022,7 +8275,7 @@ export function ImagesPage({
               options={detailerOptions}
               onOptionsChange={setDetailerOptions}
             />
-            {!external && (
+            {!cloud && (
               <>
                 <Field
                   label="Seed"
@@ -8082,9 +8335,11 @@ export function ImagesPage({
                   />
                 )}
 
-                <AdvancedDisclosure open={advancedOpen} onOpenChange={setAdvancedOpen}>
-                  {advancedControls}
-                </AdvancedDisclosure>
+                {!external && (
+                  <AdvancedDisclosure open={advancedOpen} onOpenChange={setAdvancedOpen}>
+                    {advancedControls}
+                  </AdvancedDisclosure>
+                )}
               </>
             )}
 
@@ -8095,8 +8350,10 @@ export function ImagesPage({
             onMove={handleMoveQueued}
             onClear={handleClearQueue}
           />
-          {/* The scroll mask provides the fade; leave the footer unpainted to avoid dark-mode banding. */}
-          <div className="relative z-10 flex shrink-0 flex-wrap justify-center gap-2 px-4 pt-0.5 pb-3">
+          <div className={MEDIA_GENERATE_BAR_CLASS}>
+            {reloadPending && !external && busy === null && (canReapply || residentReloadTarget(status) !== null) && (
+              <ReloadPendingNote />
+            )}
             {!external && busy === null && heldByOtherAccount(status) && (
               <p role="status" className="w-full text-center text-ui-11 leading-snug text-muted-foreground">
                 {HELD_BY_OTHER_ACCOUNT_NOTICE}
@@ -8105,6 +8362,16 @@ export function ImagesPage({
             {generateButton.notice && (
               <p role="status" data-testid="images-generate-notice" className="w-full text-center text-ui-11 leading-snug text-muted-foreground">
                 {generateButton.notice}
+              </p>
+            )}
+            {busy === null && !generateButton.disabled && estimate !== null && (
+              <p
+                data-testid="images-time-estimate"
+                title="From how long your earlier images took with this model"
+                className="w-full text-center text-ui-11 leading-snug tabular-nums text-muted-foreground"
+              >
+                {estimateLabel(estimate)}
+                {count * batchSize > 1 ? ` for ${count * batchSize} images` : ""}
               </p>
             )}
             {busy === "generating" ? (
@@ -8171,6 +8438,7 @@ export function ImagesPage({
                       >
                         <HugeiconsIcon icon={Refresh01Icon} className="size-4" />
                         Reapply
+                        {reloadPending && <span aria-hidden={true} className="size-1.5 rounded-full bg-control-accent" />}
                       </Button>
                     </TooltipTrigger>
                     <TooltipContent>Reload the current model with the advanced options</TooltipContent>
@@ -8237,7 +8505,40 @@ export function ImagesPage({
               <img src={viewerSrc} alt={viewerImage.prompt} className="size-full object-contain" />
             </MediaViewer>
           )}
-          <div className="hover-scrollbar relative flex flex-1 items-center justify-center overflow-auto p-6 px-10 @[50rem]:pt-[calc(60px*var(--ui-space-scale,1))]">
+          {painter && initImage && (
+            <PaintStage
+              key={painter}
+              image={initImage}
+              mode={painter === "inpaint" ? "mask" : (localizedMode ?? "mask")}
+              hidden={!paintShown}
+              memoryRef={painter === "inpaint" ? inpaintPaint : editPaint}
+              applyMask={pendingMask}
+              onMaskApplied={onMaskApplied}
+              onLayerChange={painter === "inpaint" ? setMaskImage : onLocalizedLayer}
+              onColorsChange={painter === "inpaint" ? undefined : onLocalizedColors}
+            />
+          )}
+          <div
+            className={cn(
+              "hover-scrollbar relative flex flex-1 items-center justify-center overflow-auto p-6 px-10 @[50rem]:pt-[calc(60px*var(--ui-space-scale,1))]",
+              paintShown && "hidden",
+            )}
+          >
+            {painter && !paintShown && busy !== "generating" && (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                className="absolute bottom-4 left-4 z-10 h-10 gap-1.5 rounded-full px-4 shadow-lg"
+                onClick={openPainter}
+              >
+                <HugeiconsIcon icon={PaintbrushIcon} className="size-3.5" />
+                {painter === "inpaint" ? "Edit mask" : "Edit region"}
+              </Button>
+            )}
+            {selected && !stagePreviewSrc && (
+              <EditHistory image={selected} images={images} thumbs={thumbById} onPick={pickVersion} />
+            )}
             {stagePreviewSrc ? (
               <img
                 src={stagePreviewSrc}
@@ -8249,7 +8550,7 @@ export function ImagesPage({
             ) : selected && selectedSrc ? (
               <>
                 <img
-                  src={selectedSrc}
+                  src={(comparing && before) || selectedSrc}
                   alt={selected.prompt}
                   style={TRANSPARENCY_CHECKER}
                   role="button"
@@ -8282,6 +8583,18 @@ export function ImagesPage({
                     <HugeiconsIcon icon={ExpandArrowsIcon} strokeWidth={1.5} className="size-4" />
                   </Button>
                   <RecipePopover image={selected} onRestore={restoreSettings} active={active} />
+                  {comparable && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="gap-1.5 aria-pressed:bg-muted"
+                      title="Hold to see the image this was made from"
+                      {...compareProps}
+                    >
+                      <HugeiconsIcon icon={ViewIcon} strokeWidth={1.75} className="size-4" />
+                      Before
+                    </Button>
+                  )}
                   <DropdownMenu>
                     <DropdownMenuTrigger asChild={true}>
                       <Button size="sm" variant="ghost" className="gap-1.5">
@@ -8373,14 +8686,7 @@ export function ImagesPage({
                 </div>
               </>
             ) : busy === "generating" ? null : (
-              <div className="flex flex-col items-center gap-3 text-muted-foreground">
-                <HugeiconsIcon icon={ImageIcon} className="size-12" strokeWidth={1.5} />
-                <p className="text-sm">
-                  {status?.loaded || external
-                    ? "Enter a prompt and hit Generate."
-                    : "Select image model to create an image"}
-                </p>
-              </div>
+              emptyStage
             )}
 
             {busy === "generating" && (
