@@ -6052,6 +6052,23 @@ class DiffusionGenerateRequest(BaseModel):
         None,
         description = "Localized edit layer for the edit workflow on a unified-edit model.",
     )
+    snapback: Optional[bool] = Field(
+        None,
+        description = "Edit workflow: put the original pixels back where the picture barely changed. Leave it off "
+        "for edits meant to change the whole picture's color or light.",
+    )
+    connection_options: Optional[Dict[str, str]] = Field(
+        None,
+        description = "Settings of a connected OpenAI or Gemini image model, as listed by "
+        "GET /images/connected-models (for example {'quality': 'high'}). Another computer running Unsloth takes "
+        "this request's own fields instead.",
+    )
+    source_image_id: Optional[str] = Field(
+        None,
+        max_length = 64,
+        description = "Gallery id of the image init_image came from, recorded so the edit's history can be "
+        "followed. Without it the uploaded input images are kept next to the gallery until the image is deleted.",
+    )
     loras: Optional[list[LoraSpec]] = Field(
         None,
         max_length = 8,
@@ -6190,7 +6207,8 @@ class DiffusionGenerateRequest(BaseModel):
         "connection's /images/generations as `model` and the results are saved to the gallery. "
         "With `workflow` edit, init_image (then reference_images) and the prompt go to its "
         "/images/edits instead. No size is sent with an edit, so width and height are not used and "
-        "the server picks the output size. No other image-input workflow runs on a connection.",
+        "the server picks the output size. No other image-input workflow runs on a connection, except on another "
+        "computer running Unsloth (a Remote Unsloth connection), which takes every field of this request.",
     )
     model: Optional[str] = Field(
         None, description = "Model name on the connection named by `provider_id`."
@@ -6442,6 +6460,25 @@ class GalleryImage(BaseModel):
     localized_edit: Optional[str] = Field(
         None, description = "Localized edit convention used: annotate, paint or mask"
     )
+    snapback: Optional[bool] = Field(
+        None, description = "True when unchanged areas were restored from the source image"
+    )
+    connection_options: Optional[Dict[str, str]] = Field(
+        None, description = "Settings a connected image model ran with, such as quality"
+    )
+    provider_name: Optional[str] = Field(
+        None, description = "The other computer that drew it, by its connection's name"
+    )
+    provider_type: Optional[str] = Field(None, description = "That connection's type")
+    sources: Optional[Dict[str, Any]] = Field(
+        None,
+        description = "Which input images were kept: init, mask and references, each a gallery id or a content "
+        "key. Fetch one from /images/gallery/{id}/source/{slot}.",
+    )
+    parent_id: Optional[str] = Field(
+        None,
+        description = "The gallery image this one was edited from; set by the versions route only",
+    )
     sampler: Optional[str] = Field(
         None, description = "Sampler id the image ran with; null = the model's shipped scheduler"
     )
@@ -6684,8 +6721,8 @@ class DiffusionGenerateProgressResponse(BaseModel):
     eta_seconds: Optional[float] = Field(None, description = "Estimated seconds remaining")
     phase: Optional[str] = Field(
         None,
-        description = "enhance (FLUX.3 prompt upsampling, before the run) | encode | denoise | decode; null "
-        "from engines that report no phase (sd.cpp)",
+        description = "waiting (another computer has not started this image yet) | enhance (FLUX.3 prompt "
+        "upsampling, before the run) | encode | denoise | decode; null from engines that report no phase (sd.cpp)",
     )
     preview: Optional[str] = Field(
         None, description = "Live latent preview of the image being denoised, as a JPEG data URL"
@@ -6889,6 +6926,98 @@ class ChatImageModelRow(BaseModel):
     gguf_filename: Optional[str] = None
     quant: Optional[str] = None
     loaded: bool = False
+
+
+class ConnectedImageChoice(BaseModel):
+    field: str = Field(..., description = "Key in connection_options")
+    label: str
+    options: list[str]
+    default: str
+    hint: str = ""
+
+
+class ConnectedImageSizeLimits(BaseModel):
+    multiple: int
+    max_side: int
+    max_pixels: int
+
+
+class RemoteImageDefaults(BaseModel):
+    steps: int = Field(9, ge = 1, le = 100)
+    guidance: float = Field(0.0, ge = 0.0, le = 20.0)
+    width: int = Field(1024, ge = 256, le = MAX_REQUEST_SIDE)
+    height: int = Field(1024, ge = 256, le = MAX_REQUEST_SIDE)
+
+
+class RemoteImageConditioning(BaseModel):
+    max_condition_images: int = Field(1, ge = 1, le = MAX_REQUEST_IMAGES)
+    alpha: bool = False
+    dimension_multiple: int = Field(16, ge = 1, le = 256)
+    max_output_side: int = Field(2048, ge = 256, le = MAX_REQUEST_SIDE)
+    max_output_pixels: int = Field(2048 * 2048, ge = 256 * 256)
+    reference_resolutions: list[int] = Field(default_factory = list)
+    edit_output_resolution: Optional[int] = None
+    unified_edit: bool = False
+    multi_image_edit: bool = False
+    localized_edit_modes: list[Literal["annotate", "paint", "mask"]] = Field(default_factory = list)
+    notes: list[str] = Field(default_factory = list, max_length = 10)
+
+
+class RemoteImageModel(BaseModel):
+    id: str = Field(..., min_length = 1, max_length = 300)
+    label: str = Field(..., min_length = 1, max_length = 300)
+    family: Optional[str] = Field(None, max_length = 100)
+    workflows: list[str] = Field(default_factory = lambda: ["txt2img"], max_length = 32)
+    defaults: RemoteImageDefaults = Field(default_factory = RemoteImageDefaults)
+    conditioning: RemoteImageConditioning = Field(default_factory = RemoteImageConditioning)
+    max_images: int = Field(1, ge = 1, le = 32)
+    supports_negative_prompt: bool = False
+    negative_prompt_min_guidance: Optional[float] = None
+    supports_guidance: bool = True
+    supports_inpaint_only_masked: bool = False
+    prompt_hint: Optional[str] = Field(None, max_length = 1000)
+
+    @field_validator("conditioning", mode = "before")
+    @classmethod
+    def _no_conditioning(cls, value: Any) -> Any:
+        return {} if value is None else value
+
+
+class ConnectedImageModel(BaseModel):
+    provider_id: str
+    provider_name: str
+    provider_type: str
+    id: str = Field(..., description = "Model id, sent as `model` with provider_id")
+    label: str
+    note: str
+    max_images: int = Field(..., description = "Most images one request may ask for")
+    max_inputs: int = Field(..., description = "Most input images an edit takes")
+    choices: list[ConnectedImageChoice] = Field(default_factory = list)
+    size_limits: Optional[ConnectedImageSizeLimits] = Field(
+        None, description = "Bounds for width and height; null when only their shape is used"
+    )
+    remote: Optional[RemoteImageModel] = Field(
+        None,
+        description = "Set for a model on another computer running Unsloth: it takes the settings of a local model",
+    )
+
+
+class UnreachableImageComputer(BaseModel):
+    provider_id: str
+    provider_name: str
+    problem: str = Field(..., description = "Why its image model cannot be used now")
+
+
+class ConnectedImageModelsResponse(BaseModel):
+    models: list[ConnectedImageModel] = Field(default_factory = list)
+    unreachable: list[UnreachableImageComputer] = Field(
+        default_factory = list,
+        description = "Other computers running Unsloth whose image model cannot be used now",
+    )
+    checking: list[str] = Field(
+        default_factory = list,
+        description = "provider_id of the computers that have not answered yet; ask again shortly",
+    )
 
 
 class ChatImageModelsResponse(BaseModel):
@@ -8222,6 +8351,12 @@ class VideoJobDeleteResponse(BaseModel):
 class VideoLoadRequest(BaseModel):
     """Request to load a local text-to-video checkpoint."""
 
+    local_files_only: bool = Field(
+        False,
+        description = "Load only local or cached model files. Stop if a required file is missing "
+        "instead of downloading it. Applies to this video load only.",
+    )
+
     load_token: Optional[str] = Field(
         None,
         max_length = 128,
@@ -8467,6 +8602,29 @@ class VideoGenerateRequest(BaseModel):
     negative_prompt: Optional[str] = Field(
         None, description = "What to avoid (if the model supports it)"
     )
+    generator: Optional[str] = Field(
+        None,
+        max_length = 512,
+        description = "A saved connection's video model from GET /video/connected-models, as "
+        "external::<provider_id>::<model id>. The clip is then made there: no local model is "
+        "loaded, waited for or unloaded. Omit for the loaded model.",
+    )
+    connection_options: Optional[Dict[str, str]] = Field(
+        None,
+        description = "Settings of the connection's own model, as offered by "
+        "GET /video/connected-models (for example {'resolution': '1080p'}). Only read with generator.",
+    )
+    duration_s: Optional[float] = Field(
+        None,
+        gt = 0,
+        le = 600,
+        description = "Clip length in seconds, one of the model's durations. Only read with generator.",
+    )
+    aspect_ratio: Optional[str] = Field(
+        None,
+        max_length = 16,
+        description = "Clip shape, one of the model's ratios (for example 16:9). Only read with generator.",
+    )
     model: Optional[str] = Field(
         None,
         description = "Video model to generate on. Only read when media auto-switch is on, "
@@ -8664,8 +8822,10 @@ class GalleryVideo(BaseModel):
     num_frames: int = Field(..., description = "Number of frames")
     fps: int = Field(..., description = "Playback frame rate")
     duration_s: float = Field(..., description = "Clip duration in seconds")
-    steps: int = Field(..., description = "Denoising steps")
-    guidance: float = Field(..., description = "Guidance scale")
+    steps: Optional[int] = Field(
+        None, description = "Denoising steps; null when a connection's model does not say"
+    )
+    guidance: Optional[float] = Field(None, description = "Guidance scale; null as for steps")
     guidance_2: Optional[float] = Field(
         None, description = "Second-expert guidance scale (dual-expert families), if sent"
     )
@@ -8680,7 +8840,9 @@ class GalleryVideo(BaseModel):
     audio_flow_shift: Optional[float] = Field(
         None, description = "Audio-schedule sigma shift used, for families that expose it"
     )
-    seed: int = Field(..., description = "Seed used")
+    seed: Optional[int] = Field(
+        None, description = "Seed used; null when a connection's model takes none"
+    )
     has_audio: bool = Field(False, description = "Whether the MP4 carries an audio track")
     conditioning: Optional[str] = Field(
         None,
@@ -8688,10 +8850,25 @@ class GalleryVideo(BaseModel):
         "(prompt only), i2va (first frame), l2va (last frame) or fl2va (both). Absent on "
         "clips saved before keyframes existed.",
     )
-    model: Optional[str] = Field(None, description = "Model repo id that produced it")
+    model: Optional[str] = Field(
+        None, description = "Model repo id that produced it, or a connection's model name"
+    )
+    provider: Optional[str] = Field(
+        None, description = "Name of the connection that made it; null for a local clip"
+    )
+    generator: Optional[str] = Field(
+        None, description = "The request's generator, for a clip a connection made"
+    )
+    connection_options: Optional[Dict[str, str]] = Field(
+        None, description = "The connection model's own settings used, for example its resolution"
+    )
+    aspect_ratio: Optional[str] = Field(
+        None, description = "Shape asked of a connection's model, for example 16:9"
+    )
     # All optional so old sidecars still list; the repo id alone omits the checkpoint and precision.
     model_kind: Optional[str] = Field(
-        None, description = "How the model was loaded: gguf, single_file or pipeline"
+        None,
+        description = "How the model was loaded: gguf, single_file or pipeline; connection for a cloud clip",
     )
     gguf_filename: Optional[str] = Field(
         None,
@@ -8767,10 +8944,25 @@ class VideoQueueJob(BaseModel):
     created_at: int
     source: Literal["page", "api", "chat"] = "page"
     error: Optional[str] = None
+    provider: Optional[str] = Field(
+        None, description = "The connection it waits for; null for a clip on this computer"
+    )
+
+
+class HostedVideoRunning(BaseModel):
+    video_id: str
+    prompt: str
+    created_at: int
+    provider: str
+    generator: str
 
 
 class VideoQueueResponse(BaseModel):
     jobs: list[VideoQueueJob] = Field(default_factory = list)
+    running: list[HostedVideoRunning] = Field(
+        default_factory = list,
+        description = "The caller's clips being made by a connection, which can run beside a local render",
+    )
 
 
 class VideoGalleryListResponse(BaseModel):
@@ -8787,7 +8979,8 @@ class VideoGenerateProgressResponse(BaseModel):
     active: bool = Field(False, description = "Whether a generation is running")
     phase: Optional[str] = Field(
         None,
-        description = "Current phase: queued | encode | denoise | decode | export | completed | failed | null",
+        description = "Current phase: queued | encode | denoise | decode | export | completed | failed | null. "
+        "For a connection's clip: queued | submitting | rendering | downloading | saving | completed | failed",
     )
     step: int = Field(0, description = "Denoising steps completed so far")
     total: int = Field(0, description = "Total denoising steps for this run")
@@ -8807,6 +9000,41 @@ class VideoGenerateProgressResponse(BaseModel):
         None, description = "Client-safe failure detail when phase is 'failed'"
     )
     video_id: Optional[str] = Field(None, description = "The id of the clip this progress is for")
+    provider: Optional[str] = Field(
+        None,
+        description = "The connection making this clip; step and total are then its own percentage, "
+        "or 0 when it reports none",
+    )
+
+
+class ConnectedVideoModel(BaseModel):
+    provider_id: str
+    provider_name: str
+    provider_type: str
+    id: str = Field(..., description = "Model id; the generator is external::<provider_id>::<id>")
+    label: str
+    note: str
+    durations: list[int] = Field(..., description = "Clip lengths offered, in seconds")
+    default_duration: int
+    ratios: list[str]
+    default_ratio: str
+    choices: list[ConnectedImageChoice] = Field(default_factory = list)
+    supports_first_frame: bool = False
+    supports_last_frame: bool = Field(
+        False, description = "An end frame is taken together with a start frame"
+    )
+    supports_negative_prompt: bool = False
+    supports_seed: bool = False
+    has_audio: bool = False
+
+
+class ConnectedVideoModelsResponse(BaseModel):
+    models: list[ConnectedVideoModel] = Field(default_factory = list)
+
+
+class VideoFileSettings(BaseModel):
+    settings: Optional[Dict[str, Any]] = None
+    source: Optional[Literal["unsloth", "comfyui"]] = None
 
 
 class VideoLoadProgressResponse(BaseModel):

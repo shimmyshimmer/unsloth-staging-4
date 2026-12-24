@@ -542,6 +542,7 @@ from routes.llama_compat import is_engine_probe_path, router as llama_compat_rou
 from routes.unsloth_instance import router as unsloth_instance_router
 from routes.whisper import router as whisper_router
 from routes.video_restyle import router as video_restyle_router
+from routes.media_catalog_updates import router as media_catalog_updates_router
 from routes.npu import router as npu_router
 from routes.system_live import router as system_live_router
 from routes.preview import router as preview_router
@@ -1833,6 +1834,7 @@ _VIDEO_MULTIPART_UPLOAD_PATHS = (
     "/api/inference/videos",
 )
 _LIBRARY_UPLOAD_PATH = "/api/library/uploads"
+_VIDEO_READ_SETTINGS_PATH = "/api/inference/video/read-settings"
 _VIDEO_RESTYLE_UPLOAD_PATHS = (
     "/api/inference/video/restyle",
     "/api/inference/video/restyle/preview",
@@ -1860,6 +1862,7 @@ _BODY_UPLOAD_PASSTHROUGH_EXACT_PATHS = (
     *_STT_MULTIPART_UPLOAD_PATHS,
     *_VIDEO_MULTIPART_UPLOAD_PATHS,
     _LIBRARY_UPLOAD_PATH,
+    _VIDEO_READ_SETTINGS_PATH,
     *_VIDEO_RESTYLE_UPLOAD_PATHS,
     _OPENAI_FILES_UPLOAD_PATH,
 )
@@ -1877,7 +1880,7 @@ def _get_upload_passthrough_request_max_bytes(path: str) -> int:
             upload_request_limit_bytes(VIDEO_INPUT_REFERENCE_MAX_BYTES),
             VIDEO_INPUT_REFERENCE_JSON_MAX_BYTES,
         )
-    if path.rstrip("/") == _LIBRARY_UPLOAD_PATH:
+    if path.rstrip("/") in (_LIBRARY_UPLOAD_PATH, _VIDEO_READ_SETTINGS_PATH):
         return upload_request_limit_bytes(LIBRARY_UPLOAD_MAX_BYTES)
     if path.rstrip("/") in _VIDEO_RESTYLE_UPLOAD_PATHS:
         return upload_request_limit_bytes(VIDEO_RESTYLE_UPLOAD_MAX_BYTES)
@@ -2431,6 +2434,7 @@ app.include_router(inference_studio_router, prefix = "/api/inference", tags = ["
 app.include_router(video_router, prefix = "/api/inference", tags = ["inference"])
 app.include_router(video_openai_router, prefix = "/api/inference", tags = ["inference"])
 app.include_router(video_restyle_router, prefix = "/api/inference", tags = ["inference"])
+app.include_router(media_catalog_updates_router, prefix = "/api/inference", tags = ["inference"])
 app.include_router(video_openai_router, prefix = "/v1", tags = ["openai-compat"])
 
 app.include_router(inference_router, prefix = "/v1", tags = ["openai-compat"])
