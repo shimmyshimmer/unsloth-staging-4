@@ -3671,6 +3671,12 @@ async fn saved_branch_configuration_is_restored_before_use_and_follows_pending_i
             let count = stream.read(&mut buffer).await.unwrap();
             assert!(count > 0, "native request ended before its body arrived");
             request.extend_from_slice(&buffer[..count]);
+            if request.starts_with(b"GET ") {
+                // The refresh asked for the model's context window and gave up.
+                (stream, _) = mimir_test_support::accept_request(&listener).await;
+                request.clear();
+                continue;
+            }
             if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
                 let headers = std::str::from_utf8(&request[..end]).unwrap();
                 let length: usize = headers

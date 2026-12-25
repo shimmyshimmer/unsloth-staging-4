@@ -266,6 +266,23 @@ index 19b3c7eba3..9805c8bb47 100644
  }
  
  fn resolve_connection(
+diff --git a/mimir/crates/mimir-cli/src/runtime/host/shutdown_outcome_tests.rs b/mimir/crates/mimir-cli/src/runtime/host/shutdown_outcome_tests.rs
+index 793455c04f..2017593d60 100644
+--- a/mimir/crates/mimir-cli/src/runtime/host/shutdown_outcome_tests.rs
++++ b/mimir/crates/mimir-cli/src/runtime/host/shutdown_outcome_tests.rs
+@@ -3671,6 +3671,12 @@ async fn saved_branch_configuration_is_restored_before_use_and_follows_pending_i
+             let count = stream.read(&mut buffer).await.unwrap();
+             assert!(count > 0, "native request ended before its body arrived");
+             request.extend_from_slice(&buffer[..count]);
++            if request.starts_with(b"GET ") {
++                // The refresh asked for the model's context window and gave up.
++                (stream, _) = mimir_test_support::accept_request(&listener).await;
++                request.clear();
++                continue;
++            }
+             if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                 let headers = std::str::from_utf8(&request[..end]).unwrap();
+                 let length: usize = headers
 diff --git a/mimir/crates/mimir-provider/src/discovery.rs b/mimir/crates/mimir-provider/src/discovery.rs
 index ee4c3c85b6..7ec35e2a5f 100644
 --- a/mimir/crates/mimir-provider/src/discovery.rs

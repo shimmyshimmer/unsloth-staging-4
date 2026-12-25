@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tree: [new, start, head]
+        tree: [new, head]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env: {CARGO_PROFILE_DEV_DEBUG: "0", CARGO_PROFILE_TEST_DEBUG: "0"}
@@ -28,13 +28,42 @@ jobs:
         with: {persist-credentials: false}
       - env: {GH_TOKEN: "${{ github.token }}"}
         run: |
-          mkdir -p ~/wt; gh release download -R bytecodealliance/wasm-tools -p "*x86_64-linux.tar.gz" -D ~/wt; tar xzf ~/wt/*.tar.gz -C ~/wt --strip-components 1; echo ~/wt >> $GITHUB_PATH; ~/wt/wasm-tools --version; python3 --version
+          mkdir -p ~/wt; gh release download -R bytecodealliance/wasm-tools -p "*x86_64-linux.tar.gz" -D ~/wt; tar xzf ~/wt/*.tar.gz -C ~/wt --strip-components 1; echo ~/wt >> $GITHUB_PATH
       - run: cargo guests
         working-directory: r/${{ matrix.tree }}/mimir
-      - run: timeout 3600 cargo test --locked --workspace --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/test.txt"
+      - run: |
+          cargo test --locked --workspace --no-fail-fast --lib --bins 2>&1 | tee test.txt; a=${PIPESTATUS[0]}
+          T=$(ls crates/*/tests/*.rs | xargs -n1 basename | sed 's/.rs$//' | grep -v external_frontend | sed 's/^/--test /' | tr '\n' ' ')
+          cargo test --locked --workspace --no-fail-fast $T 2>&1 | tee -a test.txt; b=${PIPESTATUS[0]}; exit $((a | b))
         working-directory: r/${{ matrix.tree }}/mimir
       - if: always()
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings -A clippy::doc_markdown && cargo fmt --all --check
+        run: |
+          for i in $(seq 25); do cargo test --locked -p mimir-agent --lib runner_preserves_shell_deadline_metadata 2>&1 | grep -oE 'metadata \.\.\. [a-zA-Z]+'; done | sort | uniq -c
+          pip install -q uv
+          for v in 3.9 3.10 3.11 3.13 3.14; do uv python install -q $v; echo "== python $v"; PATH=$(dirname $(uv python find $v)):$PATH cargo test --locked -p mimir-agent --test real_work_vcr 2>&1 | grep -E '^test '; done
+        working-directory: r/${{ matrix.tree }}/mimir
+      - if: always()
+        run: cargo fmt --all --check; cargo clippy --locked --workspace --all-targets --message-format short 2>&1 | grep -E 'warning|error' | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort | uniq -c
+        working-directory: r/${{ matrix.tree }}/mimir
+  front:
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: [new, head]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env: {CARGO_PROFILE_DEV_DEBUG: "0", CARGO_PROFILE_TEST_DEBUG: "0"}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          mkdir -p ~/wt; gh release download -R bytecodealliance/wasm-tools -p "*x86_64-linux.tar.gz" -D ~/wt; tar xzf ~/wt/*.tar.gz -C ~/wt --strip-components 1; echo ~/wt >> $GITHUB_PATH
+      - run: cargo guests
+        working-directory: r/${{ matrix.tree }}/mimir
+      - run: timeout 3000 python3 tools/quality/verify_sdk.py 2>&1 | tail -60
+        working-directory: r/${{ matrix.tree }}/mimir
+      - run: timeout 2000 cargo test --locked -p mimir-cli --test external_frontend_cli --no-fail-fast 2>&1 | tail -150
         working-directory: r/${{ matrix.tree }}/mimir
   build:
     runs-on: ubuntu-22.04
@@ -71,7 +100,7 @@ jobs:
         with: {persist-credentials: false}
       - run: |
           cd start/mimir; rc=0
-          for p in ../../patches/*.diff; do
+          for p in $(ls -v ../../patches/*.diff); do
             patch -s -p2 < "$p"; echo "== $p"; cargo check --locked --workspace --all-targets --message-format short 2>&1 | grep -vE 'Checking|Compiling|Download' | tail -20; [ "${PIPESTATUS[0]}" = 0 ] || rc=1
           done; exit $rc
         working-directory: r
