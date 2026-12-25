@@ -17,10 +17,9 @@ jobs:
       fail-fast: false
       max-parallel: 16
       matrix:
-        arm: ["65628", e3, n3]
+        arm: ["65628", q6, e6, na6, nb6]
         ctx: [8192, 16384]
-        task: [six_reports, lists10, correction, trail12]
-        exclude: [{arm: "65628", ctx: 8192}]
+        task: [six_reports, lists10, correction]
     runs-on: ubuntu-24.04
     timeout-minutes: 100
     steps:

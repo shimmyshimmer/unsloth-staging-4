@@ -24,8 +24,11 @@ def sampling(repo, think):
 
 
 def one(binary, px, ctx, task, seed, a, keep, think):
-    prompt, files, score = make(task, seed); root = Path(tempfile.mkdtemp(prefix="mimir_")); proj, ag = root / "project", root / "agent"; proj.mkdir(); ag.mkdir()
+    prompt, files, score = make(task, seed) if not task.startswith("r_") else ("", {}, None); root = Path(tempfile.mkdtemp(prefix="mimir_")); proj, ag = root / "project", root / "agent"; proj.mkdir(); ag.mkdir()
     for f, text in files.items(): (proj / f).parent.mkdir(parents=True, exist_ok=True); (proj / f).write_text(text)
+    if score is None:  # the coding and look-up tasks of mtasks.py
+        import mtasks; prompt = mtasks.make(task[2:], str(proj), seed); check = mtasks.TASKS[task[2:]][2]
+        score = lambda answer, folder: (lambda ok, note: (int(ok), 1, [] if ok else [note[:200]]))(*check(folder, answer))
     model = {"name": "m", "limit": {"context": ctx}, "input": ["text"], "reasoning": True, "reasoningOptions": [{"type": "toggle"}]}
     if a.plain: model = {"name": "m", "limit": {"context": ctx}, "input": ["text"]}
     if a.no_limit: del model["limit"]
@@ -38,7 +41,7 @@ def one(binary, px, ctx, task, seed, a, keep, think):
     try: p.wait(a.limit)
     except subprocess.TimeoutExpired: timeout = True; os.killpg(p.pid, signal.SIGTERM); time.sleep(2); p.poll() is None and os.killpg(p.pid, signal.SIGKILL); p.wait()
     secs = time.time() - t; log = list(px.log); main = [r for r in log if r["kind"] == "main"]; summ = [r for r in log if r["kind"] != "main"]; out = (root / "out").read_text(errors="replace"); err = (root / "err").read_text(errors="replace")
-    answer = main[-1]["text"] if main else ""; right, n, miss = score(answer, str(proj)); S = lambda rs, k: sum(r.get(k) or 0 for r in rs)
+    answer = main[-1]["text"] if main else ""; made = "" if task.startswith("r_") else "\n".join(f.read_text(errors="replace")[:20000] for f in sorted(proj.rglob("*")) if f.is_file() and ".mimir" not in f.parts and str(f.relative_to(proj)) not in files); right, n, miss = score(answer + "\n" + made, str(proj)); S = lambda rs, k: sum(r.get(k) or 0 for r in rs)
     calls = [json.dumps(c) for r in main for c in r["calls"]]
     row = dict(ctx=ctx, task=task, seed=seed, think=think, right=right, n=n, miss=miss, secs=round(secs, 1), rc=p.returncode, timeout=timeout, requests=len(main), calls=len(calls), again=len(calls) - len(set(calls)), compactions=out.count('"phase":"Applied"'), skipped=out.count('"phase":"Skipped"'), check_s=round(sum(int(x) for x in re.findall(r'"phase":"(?:Applied|Skipped)"[^{]*?"duration_ms":(\d+)', out)) / 1000, 1), http400=sum(r.get("http") == 400 for r in log), empty=sum(not r["text"].strip() and not r["calls"] for r in main), cut=sum(r["fin"] == "length" for r in main),
                first=(main[0].get("cache") or 0) + (main[0].get("read") or 0) if main else 0, cache=S(main, "cache"), read=S(main, "read"), wrote=S(main, "wrote"), sums=len(summ), sum_read=S(summ, "read"), sum_wrote=S(summ, "wrote"), sum_s=round(S(summ, "s"), 1), inspects=sum('session_id' in c for c in calls), sum_think=S(summ, "think"), sum_over=sum((r.get("s") or 0) >= 29 or "broken" in r for r in summ), sum_texts=[[r["kind"], r["fin"], r["temp"], r["on"], r["think"], r["text"][:400]] for r in summ][:12], sum_empty=sum(not r["text"].strip() for r in summ), sum_cut=sum(r["fin"] == "length" for r in summ), answer=answer[-900:], err=err[-500:], steps=[[r["kind"][0], r.get("http"), r.get("cache"), r.get("read"), r.get("wrote"), r["max_tokens"], r["fin"], [c[0] + " " + c[1][:90] for c in r["calls"]], r.get("s"), r["think"]] for r in log])
