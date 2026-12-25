@@ -1,46 +1,3 @@
-diff --git a/mimir/crates/mimir-agent/src/contract.rs b/mimir/crates/mimir-agent/src/contract.rs
-index 7a4064fd7d..ddc870eb23 100644
---- a/mimir/crates/mimir-agent/src/contract.rs
-+++ b/mimir/crates/mimir-agent/src/contract.rs
-@@ -40,6 +40,9 @@ impl ContractBlock {
-     }
- }
- 
-+/// The section of guidance that holds for the next request only.
-+pub(crate) const REQUEST_LOCAL_GUIDANCE: &str = "request_local_guidance";
-+
- /// Runtime guidance for the next request, retained in the runtime section
- /// that matches its lifetime (see `section`).
- #[derive(Debug, Clone, PartialEq, Eq)]
-@@ -88,7 +91,7 @@ impl RequestGuidance {
-             | Self::TextToolCall
-             | Self::StatusReminder
-             | Self::PlanIntent(_)
--            | Self::Custom(_) => "request_local_guidance",
-+            | Self::Custom(_) => REQUEST_LOCAL_GUIDANCE,
-         }
-     }
- 
-diff --git a/mimir/crates/mimir-agent/src/runner/retained_context.rs b/mimir/crates/mimir-agent/src/runner/retained_context.rs
-index bf824736ca..f41ae230a2 100644
---- a/mimir/crates/mimir-agent/src/runner/retained_context.rs
-+++ b/mimir/crates/mimir-agent/src/runner/retained_context.rs
-@@ -168,9 +168,14 @@ pub(super) fn pending_update(history: &[Message], sections: Vec<ContractBlock>)
-         .into_iter()
-         .map(|section| (section.name, section.content))
-         .collect();
-+    // After a reply without tool results, unchanged guidance is said again: the
-+    // request would end with the reply, which servers refuse or take as a prefix.
-+    let after_reply = matches!(history.last(), Some(Message::Assistant(_)));
-     let mut changed = BTreeMap::new();
-     for (name, content) in &current {
--        if baseline.get(name) != Some(content) {
-+        if baseline.get(name) != Some(content)
-+            || (after_reply && name == crate::contract::REQUEST_LOCAL_GUIDANCE)
-+        {
-             changed.insert(name.clone(), Some(content.clone()));
-         }
-     }
 diff --git a/mimir/crates/mimir-agent/src/runner/run_loop.rs b/mimir/crates/mimir-agent/src/runner/run_loop.rs
 index 9baeabe6b3..683f904109 100644
 --- a/mimir/crates/mimir-agent/src/runner/run_loop.rs
@@ -122,10 +79,10 @@ index 76e3cee8ec..0d60000f3c 100644
 +include!("replies.rs");
 diff --git a/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs b/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs
 new file mode 100644
-index 0000000000..812cf84232
+index 0000000000..b665a554b2
 --- /dev/null
 +++ b/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,143 @@
 +// SPDX-License-Identifier: AGPL-3.0-only
 +// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 +
@@ -232,27 +189,6 @@ index 0000000000..812cf84232
 +    });
 +    events.push(StreamEvent::MessageStop);
 +    events
-+}
-+
-+#[tokio::test]
-+async fn every_cut_reply_is_followed_by_a_message_to_go_on() {
-+    let mut replies = (0..3)
-+        .map(|_| reply(vec![answer("Once upon")], StopReason::MaxTokens))
-+        .collect::<Vec<_>>();
-+    replies.push(reply(vec![answer(" a time.")], StopReason::EndTurn));
-+    let provider = ReplyScriptProvider::new(replies);
-+    let captured = provider.clone();
-+    let agent = Agent::builder().provider(provider).build().unwrap();
-+
-+    run_agent(&agent, RunInput::new("Tell a story")).await.unwrap();
-+
-+    let requests = captured.requests();
-+    assert_eq!(requests.len(), 4);
-+    for request in &requests[1..] {
-+        let last = request.messages.last().expect("messages");
-+        assert!(matches!(last, Message::System(_)), "{last:?}");
-+        assert!(last.model_text().contains("Continue from exactly"), "{last:?}");
-+    }
 +}
 +
 +#[tokio::test]
@@ -407,105 +343,3 @@ index 32be95ea87..5fce312193 100644
              turn: 1,
              message_count: 1,
              origin,
-diff --git a/mimir/crates/mimir-provider/src/openai/request.rs b/mimir/crates/mimir-provider/src/openai/request.rs
-index ea09015246..1e63a69963 100644
---- a/mimir/crates/mimir-provider/src/openai/request.rs
-+++ b/mimir/crates/mimir-provider/src/openai/request.rs
-@@ -73,7 +73,14 @@ fn chat_messages(
-                 if let Some(reasoning) = reasoning {
-                     api_message["reasoning_content"] = serde_json::json!(reasoning);
-                 }
--                messages.push(api_message);
-+                match messages.last_mut() {
-+                    Some(last)
-+                        if last["role"] == "assistant" && last.get("tool_calls").is_none() =>
-+                    {
-+                        join_assistant_message(last, api_message);
-+                    }
-+                    _ => messages.push(api_message),
-+                }
-             }
-             Message::System(_) => append_host_update(&mut messages, &message.model_text()),
-             Message::ToolResult(result) => {
-@@ -109,6 +116,23 @@ fn chat_messages(
-     messages
- }
- 
-+/// Pieces of one reply travel as one message: servers refuse two assistant
-+/// messages in a row at the end of a request.
-+fn join_assistant_message(last: &mut serde_json::Value, mut next: serde_json::Value) {
-+    for field in ["reasoning_content", "content"] {
-+        let Some(serde_json::Value::String(text)) = next.get_mut(field).map(std::mem::take) else {
-+            continue;
-+        };
-+        match last.get_mut(field) {
-+            Some(serde_json::Value::String(content)) => content.push_str(&text),
-+            _ => last[field] = text.into(),
-+        }
-+    }
-+    if let Some(tool_calls) = next.get_mut("tool_calls") {
-+        last["tool_calls"] = tool_calls.take();
-+    }
-+}
-+
- /// Host updates never travel as mid-conversation `system` messages: Gemma and
- /// Mistral templates reject them, gpt-oss drops them, and DeepSeek templates
- /// hoist them into the prompt head, which invalidates the cached prefix. The
-@@ -399,6 +423,57 @@ mod tests {
-         assert_eq!(body["messages"][0]["reasoning_content"], "thinking");
-     }
- 
-+    #[test]
-+    fn pieces_of_one_reply_travel_as_one_message() {
-+        let piece = |thought: &str, text: &str| {
-+            Message::assistant_blocks(vec![
-+                ContentBlock::Thinking {
-+                    thinking: thought.to_string(),
-+                    signature: String::new(),
-+                    kind: ThinkingKind::Hidden,
-+                    duration_ms: 0,
-+
-+                    provider_metadata: ProviderMetadata::default(),
-+                },
-+                ContentBlock::Text {
-+                    text: text.to_string(),
-+                    provider_metadata: ProviderMetadata::default(),
-+                },
-+            ])
-+        };
-+        let call = Message::assistant_blocks(vec![ContentBlock::ToolCall {
-+            raw_arguments: None,
-+            id: "call-1".to_string(),
-+            name: "read_file".to_string(),
-+            arguments: serde_json::json!({}),
-+            invocation: None,
-+            provider_data: serde_json::Value::Null,
-+            provider_metadata: ProviderMetadata::default(),
-+        }]);
-+        let mut request = CompletionRequest::new("local");
-+        request.messages = vec![
-+            Message::user("Tell a story"),
-+            piece("A tale", "Once "),
-+            piece(" of old.", "upon a"),
-+            Message::assistant(" time."),
-+            call,
-+            Message::tool_result("call-1", "read_file", "1|x", false),
-+            Message::assistant("The end."),
-+        ];
-+
-+        let body = build_body(&request, "local", true, None, false);
-+
-+        let messages = body["messages"].as_array().unwrap();
-+        let roles = messages
-+            .iter()
-+            .map(|message| message["role"].as_str().unwrap())
-+            .collect::<Vec<_>>();
-+        assert_eq!(roles, ["user", "assistant", "tool", "assistant"]);
-+        assert_eq!(messages[1]["content"], "Once upon a time.");
-+        assert_eq!(messages[1]["reasoning_content"], "A tale of old.");
-+        assert_eq!(messages[1]["tool_calls"][0]["id"], "call-1");
-+    }
-+
-     #[test]
-     fn omit_reasoning_content_when_replay_is_disabled() {
-         let mut request = CompletionRequest::new("openai");

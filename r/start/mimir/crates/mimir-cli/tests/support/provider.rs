@@ -6,6 +6,11 @@
 //! to the test, which answers it; anything else (including local port probes)
 //! gets a 404.
 
+#![allow(
+    dead_code,
+    reason = "each integration-test crate uses a different subset of this shared provider"
+)]
+
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},

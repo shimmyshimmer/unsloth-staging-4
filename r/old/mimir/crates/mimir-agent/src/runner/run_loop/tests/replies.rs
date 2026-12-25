@@ -185,16 +185,16 @@ async fn thoughts_alone_end_the_run_after_two_in_a_row() {
 }
 
 #[tokio::test]
-async fn every_cut_reply_is_followed_by_a_message_to_go_on() {
+async fn after_a_cut_thought_the_hint_to_go_on_is_repeated() {
     let mut replies = (0..3)
-        .map(|_| reply(vec![answer("Once upon")], StopReason::MaxTokens))
+        .map(|_| reply(vec![thought("First I")], StopReason::MaxTokens))
         .collect::<Vec<_>>();
-    replies.push(reply(vec![answer(" a time.")], StopReason::EndTurn));
+    replies.push(reply(vec![answer("Done.")], StopReason::EndTurn));
     let provider = ReplyScriptProvider::new(replies);
     let captured = provider.clone();
     let agent = Agent::builder().provider(provider).build().unwrap();
 
-    run_agent(&agent, RunInput::new("Tell a story")).await.unwrap();
+    run_agent(&agent, RunInput::new("Think it over")).await.unwrap();
 
     let requests = captured.requests();
     assert_eq!(requests.len(), 4);

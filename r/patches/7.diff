@@ -1,183 +1,83 @@
-diff --git a/mimir/crates/mimir-tools/src/catalog.rs b/mimir/crates/mimir-tools/src/catalog.rs
-index e2c7643971..dfe40eaa31 100644
---- a/mimir/crates/mimir-tools/src/catalog.rs
-+++ b/mimir/crates/mimir-tools/src/catalog.rs
-@@ -68,6 +68,7 @@ pub struct ToolDescriptor {
-     contract: ToolContract,
-     validator: Arc<jsonschema::Validator>,
-     normalization: crate::input_normalization::Policy,
-+    extra_options: crate::input_normalization::ExtraOptions,
-     permission_level: PermissionLevel,
+diff --git a/mimir/crates/mimir-agent/src/runner/stop.rs b/mimir/crates/mimir-agent/src/runner/stop.rs
+index 3a0c59334b..541db0672a 100644
+--- a/mimir/crates/mimir-agent/src/runner/stop.rs
++++ b/mimir/crates/mimir-agent/src/runner/stop.rs
+@@ -44,6 +44,7 @@ impl StopPolicy {
+ 
+     /// The model called tools, so corrections count from zero again.
+     pub(super) fn tools_called(&mut self) {
++        self.text_tool_call_nudged = false;
+         self.bare_thoughts = 0;
+     }
+ 
+@@ -87,7 +88,7 @@ impl StopPolicy {
+ 
+     /// Whether a final answer that only writes a tool call as text, which a
+     /// local server's tool parser missed, gets one corrective nudge instead of
+-    /// ending the run. Once per run, so a model that keeps doing it still ends.
++    /// ending the run. Once until a tool runs, so a model that keeps doing it still ends.
+     pub(super) fn nudge_text_tool_call(&mut self, answer: &str, tool_names: &[String]) -> bool {
+         if self.text_tool_call_nudged || !is_text_tool_call(answer, tool_names) {
+             return false;
+@@ -129,7 +130,8 @@ impl StopPolicy {
+ 
+ /// An answer that is only a tool-call envelope: `<tool_call>…</tool_call>`,
+ /// `<function=…>…</function>`, or a JSON object naming a known tool with its
+-/// arguments, optionally in a code fence.
++/// arguments, optionally in a code fence. Text may precede a tagged envelope
++/// that names a known tool.
+ fn is_text_tool_call(answer: &str, tool_names: &[String]) -> bool {
+     let mut text = answer.trim();
+     if let Some(fenced) = text.strip_prefix("```")
+@@ -138,9 +140,20 @@ fn is_text_tool_call(answer: &str, tool_names: &[String]) -> bool {
+         text = body.split_once('\n').map_or("", |(_, body)| body).trim();
+     }
+     let tags = text.to_ascii_lowercase();
+-    if (tags.starts_with("<tool_call>") && tags.ends_with("</tool_call>"))
+-        || (tags.starts_with("<function=") && tags.ends_with("</function>"))
+-    {
++    if [
++        ("<tool_call>", "</tool_call>"),
++        ("<function=", "</function>"),
++    ]
++    .into_iter()
++    .any(|(open, close)| {
++        tags.ends_with(close)
++            && tags.find(open).is_some_and(|start| {
++                start == 0
++                    || tool_names
++                        .iter()
++                        .any(|tool| tags[start..].contains(&tool.to_ascii_lowercase()))
++            })
++    }) {
+         return true;
+     }
+     serde_json::from_str::<serde_json::Value>(text).is_ok_and(|call| {
+@@ -250,3 +263,27 @@ fn append_canonical_object(map: &serde_json::Map<String, serde_json::Value>, out
+     }
+     out.push('}');
  }
- 
-@@ -107,6 +108,7 @@ impl ToolDescriptor {
-             },
-             contract,
-             permission_level: tool.permission_level(),
-+            extra_options: extra_options(tool),
-         })
-     }
- 
-@@ -128,11 +130,12 @@ impl ToolDescriptor {
-     /// repair produced a fully valid input.
-     #[must_use]
-     pub fn normalize_input(&self, input: serde_json::Value) -> (serde_json::Value, Vec<String>) {
--        crate::input_normalization::normalize(
-+        crate::input_normalization::normalize_with_extras(
-             &self.validator,
-             &self.contract.schema,
-             input,
-             self.normalization,
-+            self.extra_options,
-         )
-     }
- 
-@@ -153,6 +156,20 @@ impl ToolDescriptor {
-     }
- }
- 
-+/// Tools of other owners keep their schemas as strict as they wrote them.
-+fn extra_options(tool: &dyn Tool) -> crate::input_normalization::ExtraOptions {
-+    use crate::input_normalization::ExtraOptions;
-+    use crate::tool_names::{EDIT_FILE, GLOB, GREP, READ_FILE, SHELL, WRITE_FILE};
 +
-+    if ![EDIT_FILE, GLOB, GREP, READ_FILE, SHELL, WRITE_FILE].contains(&tool.name()) {
-+        return ExtraOptions::Reject;
-+    }
-+    match tool.permission_level() {
-+        PermissionLevel::None | PermissionLevel::ReadOnly => ExtraOptions::Plain,
-+        PermissionLevel::Write | PermissionLevel::Execute => ExtraOptions::Remarks,
-+    }
-+}
-+
- /// One immutable deny-only structural predicate.
- #[derive(Clone)]
- pub struct ToolFilter {
-diff --git a/mimir/crates/mimir-tools/src/input_normalization.rs b/mimir/crates/mimir-tools/src/input_normalization.rs
-index 6b37da2af2..00a5e5bc3d 100644
---- a/mimir/crates/mimir-tools/src/input_normalization.rs
-+++ b/mimir/crates/mimir-tools/src/input_normalization.rs
-@@ -45,6 +45,76 @@ impl Policy {
-     }
- }
- 
-+/// Undeclared options a built-in tool leaves out of a call instead of refusing it.
-+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-+pub(crate) enum ExtraOptions {
-+    Reject,
-+    /// Only remarks about the call. Any other name could have meant something
-+    /// for a tool that changes things, such as a directory to run in.
-+    Remarks,
-+    /// Any plain value, for tools that only read.
-+    Plain,
-+}
-+
-+impl ExtraOptions {
-+    const REMARKS: [&str; 6] = [
-+        "description",
-+        "explanation",
-+        "reason",
-+        "purpose",
-+        "comment",
-+        "title",
-+    ];
-+
-+    fn allows(self, key: &str, value: &Value) -> bool {
-+        match self {
-+            Self::Reject => false,
-+            Self::Remarks => value.is_string() && Self::REMARKS.contains(&key),
-+            Self::Plain => !value.is_array() && !value.is_object(),
-+        }
-+    }
-+}
-+
-+/// As [`normalize`], then leaves out undeclared options when that alone makes
-+/// an input valid that no repair could.
-+pub(crate) fn normalize_with_extras(
-+    validator: &Validator,
-+    schema: &Value,
-+    input: Value,
-+    policy: Policy,
-+    extras: ExtraOptions,
-+) -> (Value, Vec<String>) {
-+    let (input, repairs) = normalize(validator, schema, input, policy);
-+    if extras == ExtraOptions::Reject || !repairs.is_empty() || validator.is_valid(&input) {
-+        return (input, repairs);
-+    }
-+    let mut facts = ValidationFacts::default();
-+    for error in validator.iter_errors(&input) {
-+        collect_facts(&error, &mut facts);
-+    }
-+    let mut candidate = input.clone();
-+    let mut left_out = Vec::new();
-+    if let Some(call) = candidate.as_object_mut() {
-+        for (_, keys) in facts.forbidden.iter().filter(|(at, _)| at.is_empty()) {
-+            for key in keys {
-+                if call.get(key).is_some_and(|value| extras.allows(key, value)) {
-+                    call.remove(key);
-+                    left_out.push(format!("unknown option \"{key}\" ignored"));
-+                }
-+            }
-+        }
-+    }
-+    if left_out.is_empty() {
-+        return (input, Vec::new());
-+    }
-+    let (candidate, mut repairs) = normalize(validator, schema, candidate, policy);
-+    if !validator.is_valid(&candidate) {
-+        return (input, Vec::new());
-+    }
-+    repairs.extend(left_out);
-+    (candidate, repairs)
-+}
-+
- /// Normalization passes before giving up. Every applied repair either
- /// removes validation errors or moves stray fields one schema level deeper,
- /// so real inputs finish far below this bound.
-@@ -856,4 +926,46 @@ mod tests {
-         let (value, _) = normalize(&validator, &schema, json!({"items": "1"}), Policy::Schema);
-         assert_eq!(value, json!({"items": [1]}));
-     }
++#[cfg(test)]
++mod tests {
++    use super::*;
 +
 +    #[test]
-+    fn undeclared_options_are_left_out_only_where_that_is_harmless() {
-+        let schema = json!({
-+            "type": "object",
-+            "additionalProperties": false,
-+            "properties": {"command": {"type": "string"}, "limit": {"type": "integer"}},
-+            "required": ["command"]
-+        });
-+        let validator = jsonschema::validator_for(&schema).unwrap();
-+        let run = |input: Value, extras| {
-+            normalize_with_extras(&validator, &schema, input, Policy::Schema, extras)
-+        };
-+        let remark = json!({"command": "ls", "description": "List"});
-+        assert_eq!(
-+            run(remark.clone(), ExtraOptions::Remarks),
-+            (
-+                json!({"command": "ls"}),
-+                vec!["unknown option \"description\" ignored".to_string()]
-+            )
-+        );
-+        assert!(run(remark, ExtraOptions::Reject).1.is_empty());
-+        // The usual repairs still apply to the rest of the call.
-+        let (value, repairs) = run(
-+            json!({"command": "ls", "limit": "5", "reason": "x"}),
-+            ExtraOptions::Remarks,
-+        );
-+        assert_eq!(value, json!({"command": "ls", "limit": 5}));
-+        assert_eq!(repairs.len(), 2, "{repairs:?}");
-+        for (input, extras) in [
-+            // It would run in another directory than asked.
-+            (json!({"command": "ls", "cwd": "/a"}), ExtraOptions::Remarks),
-+            // A misspelled required name stays an error.
-+            (json!({"comand": "ls"}), ExtraOptions::Plain),
-+            (json!({"command": 1, "x": 1}), ExtraOptions::Plain),
-+            (json!({"command": "ls", "more": [1]}), ExtraOptions::Plain),
-+        ] {
-+            assert_eq!(run(input.clone(), extras), (input, Vec::new()));
-+        }
-+        let (value, _) = run(json!({"command": "ls", "x": 1}), ExtraOptions::Plain);
-+        assert_eq!(value, json!({"command": "ls"}));
++    fn a_call_written_after_text_is_a_text_tool_call() {
++        let tools = ["shell".to_string()];
++        let call = "<tool_call>\n{\"name\": \"shell\", \"arguments\": {}}\n</tool_call>";
++        assert!(is_text_tool_call(call, &tools));
++        assert!(is_text_tool_call(&format!("Let me look.\n{call}"), &tools));
++        assert!(!is_text_tool_call(&format!("{call}\nThat ran it."), &tools));
++        // Text about the format names no tool of this session.
++        assert!(!is_text_tool_call(
++            "Models write <tool_call>{...}</tool_call>",
++            &tools
++        ));
++        let mut policy = StopPolicy::new();
++        assert!(policy.nudge_text_tool_call(call, &tools));
++        assert!(!policy.nudge_text_tool_call(call, &tools));
++        policy.tools_called();
++        assert!(policy.nudge_text_tool_call(call, &tools));
 +    }
- }
++}

@@ -1,316 +1,179 @@
 diff --git a/mimir/crates/mimir-agent/src/contract.rs b/mimir/crates/mimir-agent/src/contract.rs
-index ddc870eb23..2033f2d336 100644
+index 7a4064fd7d..ddc870eb23 100644
 --- a/mimir/crates/mimir-agent/src/contract.rs
 +++ b/mimir/crates/mimir-agent/src/contract.rs
-@@ -50,6 +50,7 @@ pub enum RequestGuidance {
-     RepeatedToolErrors,
-     MaxTokenContinuation,
-     TextToolCall,
-+    BareThought,
-     StatusReminder,
+@@ -40,6 +40,9 @@ impl ContractBlock {
+     }
+ }
  
-     AcceptancePacks {
-@@ -69,6 +70,7 @@ impl RequestGuidance {
-             Self::RepeatedToolErrors => "repeated_tool_errors",
-             Self::MaxTokenContinuation => "max_token_continuation",
-             Self::TextToolCall => "text_tool_call",
-+            Self::BareThought => "bare_thought",
-             Self::StatusReminder => "status_reminder",
- 
-             Self::AcceptancePacks { .. } => "acceptance_packs",
-@@ -89,6 +91,7 @@ impl RequestGuidance {
-             Self::RepeatedToolErrors
-             | Self::MaxTokenContinuation
++/// The section of guidance that holds for the next request only.
++pub(crate) const REQUEST_LOCAL_GUIDANCE: &str = "request_local_guidance";
++
+ /// Runtime guidance for the next request, retained in the runtime section
+ /// that matches its lifetime (see `section`).
+ #[derive(Debug, Clone, PartialEq, Eq)]
+@@ -88,7 +91,7 @@ impl RequestGuidance {
              | Self::TextToolCall
-+            | Self::BareThought
              | Self::StatusReminder
              | Self::PlanIntent(_)
-             | Self::Custom(_) => REQUEST_LOCAL_GUIDANCE,
-@@ -105,6 +108,7 @@ impl RequestGuidance {
-             }
-             Self::MaxTokenContinuation => "Continue from exactly where you stopped.".to_string(),
-             Self::TextToolCall => "Your last message wrote a tool call as text, so nothing ran. Call tools through the tool-calling interface; text is shown to the user as your answer.".to_string(),
-+            Self::BareThought => "Your last reply held only reasoning: nothing ran and the user saw nothing. Continue the task and reason further if needed.".to_string(),
-             Self::StatusReminder => "If additional work already remains and this non-trivial task has no stable work-status snapshot, or its active milestone has actually changed, refresh the complete snapshot with `update_status` before continuing. If the work is otherwise complete or the current snapshot remains accurate, finish or continue normally without calling it. Never replace an otherwise-ready final response with a status-only tool call.".to_string(),
- 
-             Self::AcceptancePacks { text, .. } | Self::PlanIntent(text) | Self::Custom(text) => text.clone(),
-diff --git a/mimir/crates/mimir-agent/src/runner/guidance.rs b/mimir/crates/mimir-agent/src/runner/guidance.rs
-index eaf48bfb72..0d76c172fc 100644
---- a/mimir/crates/mimir-agent/src/runner/guidance.rs
-+++ b/mimir/crates/mimir-agent/src/runner/guidance.rs
-@@ -29,6 +29,10 @@ impl GuidanceQueue {
-         self.push(RequestGuidance::TextToolCall);
+-            | Self::Custom(_) => "request_local_guidance",
++            | Self::Custom(_) => REQUEST_LOCAL_GUIDANCE,
+         }
      }
  
-+    pub(super) fn push_bare_thought(&mut self) {
-+        self.push(RequestGuidance::BareThought);
-+    }
-+
-     pub(super) fn push_status_reminder(&mut self) {
-         self.push(RequestGuidance::StatusReminder);
-     }
-diff --git a/mimir/crates/mimir-agent/src/runner/model_turn.rs b/mimir/crates/mimir-agent/src/runner/model_turn.rs
-index bc8574d172..fd1800c055 100644
---- a/mimir/crates/mimir-agent/src/runner/model_turn.rs
-+++ b/mimir/crates/mimir-agent/src/runner/model_turn.rs
-@@ -20,7 +20,8 @@ use super::{
-     cancel,
-     context_events::{
-         emit_agent_event, emit_context_snapshot, emit_model_request_start,
--        emit_required_agent_event, emit_status, record_completed_model_turn,
-+        emit_required_agent_event, emit_status, record_auxiliary_usage_event,
-+        record_completed_model_turn,
-     },
-     context_frame,
-     guidance::{GuidanceQueue, guidance_trace_names},
-@@ -392,6 +393,23 @@ struct ModelTurnState {
-     retry_count: u32,
-     stream_retry_count: u32,
-     overflow_checkpoint_attempted: bool,
-+    empty_replies: u32,
-+}
-+
-+/// Times one request is sent again when its reply holds nothing at all.
-+const EMPTY_REPLY_LIMIT: u32 = 2;
-+
-+fn is_empty_reply(response: &CompletionResponse) -> bool {
-+    response.stop_reason == mimir_types::StopReason::EndTurn
-+        && response
-+            .message
-+            .content_blocks()
-+            .iter()
-+            .all(|block| match block {
-+                mimir_types::ContentBlock::Text { text, .. } => text.trim().is_empty(),
-+                mimir_types::ContentBlock::Thinking { thinking, .. } => thinking.trim().is_empty(),
-+                _ => false,
-+            })
- }
- 
- impl ModelTurnState {
-@@ -585,6 +603,7 @@ async fn prepare_model_turn(
-         retry_count: 0,
-         stream_retry_count: 0,
-         overflow_checkpoint_attempted: false,
-+        empty_replies: 0,
-     };
- 
-     let before_checkpoint_tokens = request_input_tokens(&state.request_bundle, &state.analysis);
-@@ -751,6 +770,14 @@ async fn advance_model_turn(
-     )
-     .await?
-     {
-+        ModelAttemptOutcome::Complete(response)
-+            if is_empty_reply(&response) && state.empty_replies < EMPTY_REPLY_LIMIT =>
+diff --git a/mimir/crates/mimir-agent/src/runner/retained_context.rs b/mimir/crates/mimir-agent/src/runner/retained_context.rs
+index bf824736ca..10a39b1e40 100644
+--- a/mimir/crates/mimir-agent/src/runner/retained_context.rs
++++ b/mimir/crates/mimir-agent/src/runner/retained_context.rs
+@@ -168,9 +168,16 @@ pub(super) fn pending_update(history: &[Message], sections: Vec<ContractBlock>)
+         .into_iter()
+         .map(|section| (section.name, section.content))
+         .collect();
++    // A cut answer at the end of a request is a prefix the model goes on from. A
++    // thought alone is none, so unchanged guidance is said again after it.
++    let after_thought = history.last().is_some_and(|last| {
++        matches!(last, Message::Assistant(_)) && last.model_text().trim().is_empty()
++    });
+     let mut changed = BTreeMap::new();
+     for (name, content) in &current {
+-        if baseline.get(name) != Some(content) {
++        if baseline.get(name) != Some(content)
++            || (after_thought && name == crate::contract::REQUEST_LOCAL_GUIDANCE)
 +        {
-+            // The same request again: it is still in the server's prompt cache.
-+            state.empty_replies += 1;
-+            record_auxiliary_usage_event(agent, event_tx, &response.usage).await;
-+            Ok(None)
-+        }
-         ModelAttemptOutcome::Complete(mut response) => {
-             attach_request_token_anchor(&mut response, &state.request_bundle, &state.analysis);
-             attach_prompt_cache_key(&mut response, &state.request_bundle.request);
-diff --git a/mimir/crates/mimir-agent/src/runner/run_loop.rs b/mimir/crates/mimir-agent/src/runner/run_loop.rs
-index 683f904109..98ee0ebc2f 100644
---- a/mimir/crates/mimir-agent/src/runner/run_loop.rs
-+++ b/mimir/crates/mimir-agent/src/runner/run_loop.rs
-@@ -1126,11 +1126,24 @@ async fn handle_stop_reason_base(
-                 state.guidance.push_text_tool_call();
-                 return Ok(TurnAction::ContinueImmediately);
-             }
--            let Some(task) = agent
-+            let task = agent
-                 .runtime
-                 .tool_extensions
--                .get::<mimir_types::GoalContext>()
--            else {
-+                .get::<mimir_types::GoalContext>();
-+            // An active goal starts another round by itself.
-+            let goal_active = task
-+                .as_ref()
-+                .and_then(|task| task.controller.snapshot())
-+                .is_some_and(|record| record.phase == mimir_types::GoalPhase::Active);
-+            if !goal_active
-+                && state
-+                    .stop_policy
-+                    .continue_after_bare_thought(&response.message)
-+            {
-+                state.guidance.push_bare_thought();
-+                return Ok(TurnAction::ContinueImmediately);
-+            }
-+            let Some(task) = task else {
-                 return Ok(stop_decision_action(StopPolicy::handle_end_turn()));
-             };
-             let Some(record) = task.controller.snapshot() else {
-@@ -1244,6 +1257,7 @@ async fn run_tool_calls(
-     execution: &ExecutionController,
-     cut_last_call: bool,
- ) -> Result<TurnAction> {
-+    state.stop_policy.tools_called();
- 
-     let first_new_tool_call = state.tool_calls.len();
-     tool_pipeline::execute_tool_calls(
+             changed.insert(name.clone(), Some(content.clone()));
+         }
+     }
 diff --git a/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs b/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs
-index 812cf84232..288747bf90 100644
+index b665a554b2..ce35ff6c01 100644
 --- a/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs
 +++ b/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs
-@@ -72,6 +72,19 @@ fn block(index: usize, block_type: &str, call: Option<&str>, body: StreamEvent)
-     ]
- }
- 
-+fn thought(text: &str) -> Vec<StreamEvent> {
-+    block(
-+        0,
-+        "thinking",
-+        None,
-+        StreamEvent::ThinkingDelta {
-+            index: 0,
-+            thinking: text.into(),
-+            kind: ThinkingKind::Full,
-+        },
-+    )
-+}
-+
- fn answer(text: &str) -> Vec<StreamEvent> {
-     block(
-         0,
-@@ -106,6 +119,71 @@ fn reply(blocks: Vec<Vec<StreamEvent>>, stop_reason: StopReason) -> Vec<StreamEv
+@@ -106,6 +106,27 @@ fn reply(blocks: Vec<Vec<StreamEvent>>, stop_reason: StopReason) -> Vec<StreamEv
      events
  }
  
 +#[tokio::test]
-+async fn a_thought_alone_goes_on_and_stays_in_the_history() {
-+    let provider = ReplyScriptProvider::new([
-+        reply(vec![thought("I should read the file.")], StopReason::EndTurn),
-+        reply(vec![answer("The file is empty.")], StopReason::EndTurn),
-+    ]);
++async fn after_a_cut_thought_the_hint_to_go_on_is_repeated() {
++    let mut replies = (0..3)
++        .map(|_| reply(vec![thought("First I")], StopReason::MaxTokens))
++        .collect::<Vec<_>>();
++    replies.push(reply(vec![answer("Done.")], StopReason::EndTurn));
++    let provider = ReplyScriptProvider::new(replies);
 +    let captured = provider.clone();
 +    let agent = Agent::builder().provider(provider).build().unwrap();
 +
-+    let output = run_agent(&agent, RunInput::new("What is in the file?"))
-+        .await
-+        .unwrap();
++    run_agent(&agent, RunInput::new("Think it over")).await.unwrap();
 +
-+    assert_eq!(output.text(), "The file is empty.");
 +    let requests = captured.requests();
-+    assert_eq!(requests.len(), 2);
-+    assert!(
-+        crate::runner::retained_context::text(&requests[1]).contains("held only reasoning")
-+    );
-+    assert!(requests[1].messages.iter().any(|message| {
-+        message.content_blocks().iter().any(|block| {
-+            matches!(block, mimir_types::ContentBlock::Thinking { thinking, .. }
-+                if thinking == "I should read the file.")
-+        })
-+    }));
-+}
-+
-+#[tokio::test]
-+async fn an_empty_reply_is_asked_again_unchanged_at_most_twice() {
-+    for empties in [1, 5] {
-+        let replies = (0..empties)
-+            .map(|_| reply(Vec::new(), StopReason::EndTurn))
-+            .chain([reply(vec![answer("Hi.")], StopReason::EndTurn)]);
-+        let provider = ReplyScriptProvider::new(replies);
-+        let captured = provider.clone();
-+        let agent = Agent::builder().provider(provider).build().unwrap();
-+
-+        let output = run_agent(&agent, RunInput::new("Hello")).await.unwrap();
-+
-+        let requests = captured.requests();
-+        assert_eq!(output.text(), if empties == 1 { "Hi." } else { "" });
-+        assert_eq!(requests.len(), if empties == 1 { 2 } else { 3 });
-+        assert!(requests.iter().all(|request| request.messages == requests[0].messages));
++    assert_eq!(requests.len(), 4);
++    for request in &requests[1..] {
++        let last = request.messages.last().expect("messages");
++        assert!(matches!(last, Message::System(_)), "{last:?}");
++        assert!(last.model_text().contains("Continue from exactly"), "{last:?}");
 +    }
-+}
-+
-+#[tokio::test]
-+async fn thoughts_alone_end_the_run_after_two_in_a_row() {
-+    let provider = ReplyScriptProvider::new(
-+        (0..3).map(|_| reply(vec![thought("Hm.")], StopReason::EndTurn)),
-+    );
-+    let captured = provider.clone();
-+    let agent = Agent::builder().provider(provider).build().unwrap();
-+
-+    run_agent(&agent, RunInput::new("Hello")).await.unwrap();
-+
-+    let requests = captured.requests();
-+    assert_eq!(requests.len(), 3);
-+    assert!(
-+        requests
-+            .iter()
-+            .all(|request| !matches!(request.messages.last(), Some(Message::Assistant(_))))
-+    );
 +}
 +
  #[tokio::test]
- async fn every_cut_reply_is_followed_by_a_message_to_go_on() {
-     let mut replies = (0..3)
-diff --git a/mimir/crates/mimir-agent/src/runner/stop.rs b/mimir/crates/mimir-agent/src/runner/stop.rs
-index b2b8a27a9a..3a0c59334b 100644
---- a/mimir/crates/mimir-agent/src/runner/stop.rs
-+++ b/mimir/crates/mimir-agent/src/runner/stop.rs
-@@ -6,11 +6,15 @@ use std::fmt::Write as _;
- 
- use sha2::{Digest, Sha256};
- 
-+use mimir_types::ContentBlock;
-+
- use crate::FinishedTool;
- 
- use super::guidance::GuidanceQueue;
- 
- const MAX_TOKENS_RETRY_LIMIT: u32 = 3;
-+/// Replies in a row holding only a thought after which the model is asked to go on.
-+const BARE_THOUGHT_LIMIT: u32 = 2;
- const DOOM_LOOP_WINDOW: usize = 6;
- const DOOM_LOOP_IDENTICAL_FAILURES: usize = 3;
- // Tool inputs can contain long commands or generated JSON. Keep signatures bounded so
-@@ -30,6 +34,7 @@ pub(super) struct StopPolicy {
-     max_tokens_retries: u32,
-     doom_loop_warned: bool,
-     text_tool_call_nudged: bool,
-+    bare_thoughts: u32,
+ async fn a_reply_cut_inside_a_call_runs_the_complete_calls_before_it() {
+     let provider = ReplyScriptProvider::new([
+diff --git a/mimir/crates/mimir-provider/src/openai/request.rs b/mimir/crates/mimir-provider/src/openai/request.rs
+index ea09015246..1e63a69963 100644
+--- a/mimir/crates/mimir-provider/src/openai/request.rs
++++ b/mimir/crates/mimir-provider/src/openai/request.rs
+@@ -73,7 +73,14 @@ fn chat_messages(
+                 if let Some(reasoning) = reasoning {
+                     api_message["reasoning_content"] = serde_json::json!(reasoning);
+                 }
+-                messages.push(api_message);
++                match messages.last_mut() {
++                    Some(last)
++                        if last["role"] == "assistant" && last.get("tool_calls").is_none() =>
++                    {
++                        join_assistant_message(last, api_message);
++                    }
++                    _ => messages.push(api_message),
++                }
+             }
+             Message::System(_) => append_host_update(&mut messages, &message.model_text()),
+             Message::ToolResult(result) => {
+@@ -109,6 +116,23 @@ fn chat_messages(
+     messages
  }
  
- impl StopPolicy {
-@@ -37,10 +42,25 @@ impl StopPolicy {
-         Self::default()
-     }
- 
-+    /// The model called tools, so corrections count from zero again.
-+    pub(super) fn tools_called(&mut self) {
-+        self.bare_thoughts = 0;
-+    }
-+
-     pub(super) fn reset_max_tokens(&mut self) {
-         self.max_tokens_retries = 0;
-     }
- 
-+    /// Whether the model goes on after a reply that was a thought alone, rather
-+    /// than the run ending without an answer.
-+    pub(super) fn continue_after_bare_thought(&mut self, message: &mimir_types::Message) -> bool {
-+        if !is_bare_thought(message) || self.bare_thoughts >= BARE_THOUGHT_LIMIT {
-+            return false;
++/// Pieces of one reply travel as one message: servers refuse two assistant
++/// messages in a row at the end of a request.
++fn join_assistant_message(last: &mut serde_json::Value, mut next: serde_json::Value) {
++    for field in ["reasoning_content", "content"] {
++        let Some(serde_json::Value::String(text)) = next.get_mut(field).map(std::mem::take) else {
++            continue;
++        };
++        match last.get_mut(field) {
++            Some(serde_json::Value::String(content)) => content.push_str(&text),
++            _ => last[field] = text.into(),
 +        }
-+        self.bare_thoughts += 1;
-+        true
 +    }
-+
-     pub(super) const fn handle_end_turn() -> StopDecision {
-         StopDecision::Break
-     }
-@@ -131,6 +151,13 @@ fn is_text_tool_call(answer: &str, tool_names: &[String]) -> bool {
-     })
- }
- 
-+fn is_bare_thought(message: &mimir_types::Message) -> bool {
-+    let blocks = message.content_blocks();
-+    !message.has_tool_call()
-+        && !blocks.iter().any(|block| matches!(block, ContentBlock::Text { text, .. } if !text.trim().is_empty()))
-+        && blocks.iter().any(|block| matches!(block, ContentBlock::Thinking { thinking, .. } if !thinking.trim().is_empty()))
++    if let Some(tool_calls) = next.get_mut("tool_calls") {
++        last["tool_calls"] = tool_calls.take();
++    }
 +}
 +
- fn failed_invocation_key(tool_call: &FinishedTool) -> Option<String> {
-     if !tool_call.is_error {
-         return None;
+ /// Host updates never travel as mid-conversation `system` messages: Gemma and
+ /// Mistral templates reject them, gpt-oss drops them, and DeepSeek templates
+ /// hoist them into the prompt head, which invalidates the cached prefix. The
+@@ -399,6 +423,57 @@ mod tests {
+         assert_eq!(body["messages"][0]["reasoning_content"], "thinking");
+     }
+ 
++    #[test]
++    fn pieces_of_one_reply_travel_as_one_message() {
++        let piece = |thought: &str, text: &str| {
++            Message::assistant_blocks(vec![
++                ContentBlock::Thinking {
++                    thinking: thought.to_string(),
++                    signature: String::new(),
++                    kind: ThinkingKind::Hidden,
++                    duration_ms: 0,
++
++                    provider_metadata: ProviderMetadata::default(),
++                },
++                ContentBlock::Text {
++                    text: text.to_string(),
++                    provider_metadata: ProviderMetadata::default(),
++                },
++            ])
++        };
++        let call = Message::assistant_blocks(vec![ContentBlock::ToolCall {
++            raw_arguments: None,
++            id: "call-1".to_string(),
++            name: "read_file".to_string(),
++            arguments: serde_json::json!({}),
++            invocation: None,
++            provider_data: serde_json::Value::Null,
++            provider_metadata: ProviderMetadata::default(),
++        }]);
++        let mut request = CompletionRequest::new("local");
++        request.messages = vec![
++            Message::user("Tell a story"),
++            piece("A tale", "Once "),
++            piece(" of old.", "upon a"),
++            Message::assistant(" time."),
++            call,
++            Message::tool_result("call-1", "read_file", "1|x", false),
++            Message::assistant("The end."),
++        ];
++
++        let body = build_body(&request, "local", true, None, false);
++
++        let messages = body["messages"].as_array().unwrap();
++        let roles = messages
++            .iter()
++            .map(|message| message["role"].as_str().unwrap())
++            .collect::<Vec<_>>();
++        assert_eq!(roles, ["user", "assistant", "tool", "assistant"]);
++        assert_eq!(messages[1]["content"], "Once upon a time.");
++        assert_eq!(messages[1]["reasoning_content"], "A tale of old.");
++        assert_eq!(messages[1]["tool_calls"][0]["id"], "call-1");
++    }
++
+     #[test]
+     fn omit_reasoning_content_when_replay_is_disabled() {
+         let mut request = CompletionRequest::new("openai");

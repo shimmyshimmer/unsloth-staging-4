@@ -168,13 +168,15 @@ pub(super) fn pending_update(history: &[Message], sections: Vec<ContractBlock>) 
         .into_iter()
         .map(|section| (section.name, section.content))
         .collect();
-    // After a reply without tool results, unchanged guidance is said again: the
-    // request would end with the reply, which servers refuse or take as a prefix.
-    let after_reply = matches!(history.last(), Some(Message::Assistant(_)));
+    // A cut answer at the end of a request is a prefix the model goes on from. A
+    // thought alone is none, so unchanged guidance is said again after it.
+    let after_thought = history.last().is_some_and(|last| {
+        matches!(last, Message::Assistant(_)) && last.model_text().trim().is_empty()
+    });
     let mut changed = BTreeMap::new();
     for (name, content) in &current {
         if baseline.get(name) != Some(content)
-            || (after_reply && name == crate::contract::REQUEST_LOCAL_GUIDANCE)
+            || (after_thought && name == crate::contract::REQUEST_LOCAL_GUIDANCE)
         {
             changed.insert(name.clone(), Some(content.clone()));
         }

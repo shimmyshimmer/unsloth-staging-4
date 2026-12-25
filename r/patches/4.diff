@@ -1,297 +1,316 @@
-diff --git a/mimir/crates/mimir-agent/src/runner/tool_invocation.rs b/mimir/crates/mimir-agent/src/runner/tool_invocation.rs
-index b87dab2cc1..50507bb98d 100644
---- a/mimir/crates/mimir-agent/src/runner/tool_invocation.rs
-+++ b/mimir/crates/mimir-agent/src/runner/tool_invocation.rs
-@@ -693,8 +693,14 @@ async fn run_single_tool(
-     {
-         result = ToolResult::error(error);
+diff --git a/mimir/crates/mimir-agent/src/contract.rs b/mimir/crates/mimir-agent/src/contract.rs
+index ddc870eb23..2033f2d336 100644
+--- a/mimir/crates/mimir-agent/src/contract.rs
++++ b/mimir/crates/mimir-agent/src/contract.rs
+@@ -50,6 +50,7 @@ pub enum RequestGuidance {
+     RepeatedToolErrors,
+     MaxTokenContinuation,
+     TextToolCall,
++    BareThought,
+     StatusReminder,
+ 
+     AcceptancePacks {
+@@ -69,6 +70,7 @@ impl RequestGuidance {
+             Self::RepeatedToolErrors => "repeated_tool_errors",
+             Self::MaxTokenContinuation => "max_token_continuation",
+             Self::TextToolCall => "text_tool_call",
++            Self::BareThought => "bare_thought",
+             Self::StatusReminder => "status_reminder",
+ 
+             Self::AcceptancePacks { .. } => "acceptance_packs",
+@@ -89,6 +91,7 @@ impl RequestGuidance {
+             Self::RepeatedToolErrors
+             | Self::MaxTokenContinuation
+             | Self::TextToolCall
++            | Self::BareThought
+             | Self::StatusReminder
+             | Self::PlanIntent(_)
+             | Self::Custom(_) => REQUEST_LOCAL_GUIDANCE,
+@@ -105,6 +108,7 @@ impl RequestGuidance {
+             }
+             Self::MaxTokenContinuation => "Continue from exactly where you stopped.".to_string(),
+             Self::TextToolCall => "Your last message wrote a tool call as text, so nothing ran. Call tools through the tool-calling interface; text is shown to the user as your answer.".to_string(),
++            Self::BareThought => "Your last reply held only reasoning: nothing ran and the user saw nothing. Continue the task and reason further if needed.".to_string(),
+             Self::StatusReminder => "If additional work already remains and this non-trivial task has no stable work-status snapshot, or its active milestone has actually changed, refresh the complete snapshot with `update_status` before continuing. If the work is otherwise complete or the current snapshot remains accurate, finish or continue normally without calling it. Never replace an otherwise-ready final response with a status-only tool call.".to_string(),
+ 
+             Self::AcceptancePacks { text, .. } | Self::PlanIntent(text) | Self::Custom(text) => text.clone(),
+diff --git a/mimir/crates/mimir-agent/src/runner/guidance.rs b/mimir/crates/mimir-agent/src/runner/guidance.rs
+index eaf48bfb72..0d76c172fc 100644
+--- a/mimir/crates/mimir-agent/src/runner/guidance.rs
++++ b/mimir/crates/mimir-agent/src/runner/guidance.rs
+@@ -29,6 +29,10 @@ impl GuidanceQueue {
+         self.push(RequestGuidance::TextToolCall);
      }
-+    let shown = result.full_output.is_some().then(|| result.content.clone());
-     (executed_input, result) =
-         run_tool_post_execution(interception, &request, executed_input, result, pre.context).await;
-+    // An interceptor that rewrote the shown text may have removed something
-+    // from it on purpose, so the unedited output is not saved.
-+    if shown.is_some_and(|shown| shown != result.content) {
-+        result.full_output = None;
+ 
++    pub(super) fn push_bare_thought(&mut self) {
++        self.push(RequestGuidance::BareThought);
 +    }
-     request.presentation = tool.presentation(&executed_input);
-     finish_tool_execution(request, executed_input, result, start)
- }
-diff --git a/mimir/crates/mimir-agent/src/runner/tool_output/projection.rs b/mimir/crates/mimir-agent/src/runner/tool_output/projection.rs
-index 2d616485e4..6f20babe35 100644
---- a/mimir/crates/mimir-agent/src/runner/tool_output/projection.rs
-+++ b/mimir/crates/mimir-agent/src/runner/tool_output/projection.rs
-@@ -258,6 +258,11 @@ pub(in crate::runner) async fn project_tool_output_with_runtime(
-             None => unchanged_projection(raw, retention),
-         };
++
+     pub(super) fn push_status_reminder(&mut self) {
+         self.push(RequestGuidance::StatusReminder);
      }
-+    if let Some(full) = result.full_output.as_deref()
-+        && let Some(artifact) = write_raw_output_artifact_with_runtime(runtime, full).await
-+    {
-+        return shortened_by_tool_projection(raw, full, artifact, retention);
-+    }
-     if raw.chars().count() <= MAX_MODEL_TEXT_CHARS {
-         return unchanged_projection(raw, retention);
-     }
-@@ -290,6 +295,36 @@ pub(in crate::runner) async fn project_tool_output_with_runtime(
-         retention,
-     }
- }
-+/// The tool kept the parts of its output it shows; the whole goes to a file.
-+fn shortened_by_tool_projection(
-+    shown: &str,
-+    full: &str,
-+    artifact: RawOutputArtifact,
-+    retention: ToolRetentionFacts,
-+) -> ToolOutputProjection {
-+    let hint = artifact_hint(&artifact);
-+    let target = MAX_MODEL_TEXT_CHARS.saturating_sub(hint.chars().count().saturating_add(2));
-+    let shown = generic_excerpt(shown, target);
-+    let reduction = OutputReduction::new(
-+        OutputReductionKind::GenericExcerpt,
-+        "tool-excerpt",
-+        "the tool shows the start and end of its output",
-+        full.len(),
-+        shown.len(),
-+        true,
-+    );
-+    ToolOutputProjection {
-+        display: ToolDisplayProjection {
-+            text: full.to_string(),
-+            availability: ToolDisplayAvailability::RawArtifactPreferred,
-+        },
-+        model_text: format!("{}\n\n{hint}", shown.trim_end()),
-+        raw_artifact: Some(artifact),
-+        reductions: vec![reduction],
-+        retention,
-+    }
+diff --git a/mimir/crates/mimir-agent/src/runner/model_turn.rs b/mimir/crates/mimir-agent/src/runner/model_turn.rs
+index bc8574d172..fd1800c055 100644
+--- a/mimir/crates/mimir-agent/src/runner/model_turn.rs
++++ b/mimir/crates/mimir-agent/src/runner/model_turn.rs
+@@ -20,7 +20,8 @@ use super::{
+     cancel,
+     context_events::{
+         emit_agent_event, emit_context_snapshot, emit_model_request_start,
+-        emit_required_agent_event, emit_status, record_completed_model_turn,
++        emit_required_agent_event, emit_status, record_auxiliary_usage_event,
++        record_completed_model_turn,
+     },
+     context_frame,
+     guidance::{GuidanceQueue, guidance_trace_names},
+@@ -392,6 +393,23 @@ struct ModelTurnState {
+     retry_count: u32,
+     stream_retry_count: u32,
+     overflow_checkpoint_attempted: bool,
++    empty_replies: u32,
 +}
 +
- fn exact_recoverable_projection(
-     raw: &str,
-     artifact: RawOutputArtifact,
-diff --git a/mimir/crates/mimir-agent/src/runner/tool_runtime_tests.rs b/mimir/crates/mimir-agent/src/runner/tool_runtime_tests.rs
-index 5fce312193..e8c008e2cd 100644
---- a/mimir/crates/mimir-agent/src/runner/tool_runtime_tests.rs
-+++ b/mimir/crates/mimir-agent/src/runner/tool_runtime_tests.rs
-@@ -3696,6 +3696,70 @@ mod tests {
-             .expect("released nested publication must not block cleanup");
-     }
++/// Times one request is sent again when its reply holds nothing at all.
++const EMPTY_REPLY_LIMIT: u32 = 2;
++
++fn is_empty_reply(response: &CompletionResponse) -> bool {
++    response.stop_reason == mimir_types::StopReason::EndTurn
++        && response
++            .message
++            .content_blocks()
++            .iter()
++            .all(|block| match block {
++                mimir_types::ContentBlock::Text { text, .. } => text.trim().is_empty(),
++                mimir_types::ContentBlock::Thinking { thinking, .. } => thinking.trim().is_empty(),
++                _ => false,
++            })
+ }
  
-+    struct ShorteningTool;
-+
-+    #[async_trait]
-+    impl Tool for ShorteningTool {
-+        fn name(&self) -> &str {
-+            "Shortening"
-+        }
-+
-+        fn input_schema(&self) -> serde_json::Value {
-+            json!({"type": "object"})
-+        }
-+
-+        async fn execute(&self, _input: serde_json::Value, _ctx: &ToolContext) -> ToolResult {
-+            let mut result = ToolResult::success("first\n[... 1 lines omitted ...]\nlast");
-+            result.full_output = Some("first\ntoken=abc\nlast".to_string());
-+            result
-+        }
-+    }
-+
-+    #[tokio::test]
-+    async fn output_a_tool_shortened_is_saved_whole_unless_an_interceptor_rewrote_it() {
-+        let temp = tempfile::tempdir().unwrap();
-+        let parent = temp.path().canonicalize().unwrap();
-+        for rewrites in [false, true] {
-+            let interception = crate::AgentInterception::default();
-+            let _rewrite = rewrites.then(|| {
-+                interception.intercept_tool_post_execution(
-+                    crate::InterceptionOwner::native("redact"),
-+                    crate::InterceptionPlacement::Normal,
-+                    |mut value| async move {
-+                        value.result.content = value.result.content.replace("last", "[removed]");
-+                        Ok(value)
-+                    },
-+                )
-+            });
-+            let root = parent.join(format!("artifacts-{rewrites}"));
-+            let agent = Agent::builder()
-+                .provider(mimir_test_support::NoopProvider::new())
-+                .tool(ShorteningTool)
-+                .agent_interception(interception)
-+                .memory(mimir_memory::JsonlSessionStore::new(
-+                    parent.join(format!("sessions-{rewrites}")),
-+                ))
-+                .session_id("shortened")
-+                .tool_output_artifact_dir(&root)
-+                .build()
-+                .unwrap();
-+            let finished = agent
-+                .execute_tool_once("Shortening", json!({}))
-+                .await
-+                .unwrap();
-+            assert_eq!(
-+                finished
-+                    .model_result
-+                    .contains("Full raw tool output artifact"),
-+                !rewrites,
-+                "{}",
-+                finished.model_result
-+            );
-+            assert_eq!(finished.result.contains("token=abc"), !rewrites);
-+            assert!(finished.model_result.contains("lines omitted"));
-+        }
-+    }
-+
-     #[tokio::test]
-     async fn nested_invocation_cannot_finish_a_goal() {
-         let agent = Agent::builder()
-diff --git a/mimir/crates/mimir-tools/src/result.rs b/mimir/crates/mimir-tools/src/result.rs
-index 2c4454c18b..8142756ea7 100644
---- a/mimir/crates/mimir-tools/src/result.rs
-+++ b/mimir/crates/mimir-tools/src/result.rs
-@@ -12,6 +12,8 @@ use crate::tool_presentation::ToolPresentationOverride;
- #[derive(Debug, Clone)]
- pub struct ToolResult {
-     pub content: String,
-+    /// The whole output when `content` holds only its start and end.
-+    pub full_output: Option<String>,
- 
-     pub model_content: Option<Vec<ContentBlock>>,
-     pub is_error: bool,
-@@ -62,6 +64,7 @@ impl ToolResult {
-     pub fn success(content: impl Into<String>) -> Self {
-         Self {
-             content: content.into(),
-+            full_output: None,
-             is_error: false,
- 
-             model_content: None,
-@@ -80,6 +83,7 @@ impl ToolResult {
-     pub fn error(content: impl Into<String>) -> Self {
-         Self {
-             content: content.into(),
-+            full_output: None,
-             is_error: true,
- 
-             model_content: None,
-diff --git a/mimir/crates/mimir-tools/src/shell.rs b/mimir/crates/mimir-tools/src/shell.rs
-index a3fda96bb9..6a16f19254 100644
---- a/mimir/crates/mimir-tools/src/shell.rs
-+++ b/mimir/crates/mimir-tools/src/shell.rs
-@@ -882,17 +882,19 @@ async fn drain_session(
-             Err(error) => return ToolResult::error(error),
-         }
-     } else {
--        String::new()
-+        TerminalOutput::default()
+ impl ModelTurnState {
+@@ -585,6 +603,7 @@ async fn prepare_model_turn(
+         retry_count: 0,
+         stream_retry_count: 0,
+         overflow_checkpoint_attempted: false,
++        empty_replies: 0,
      };
  
--    terminal_result(
-+    let mut result = terminal_result(
-         ctx,
-         original,
--        output,
-+        output.text,
-         initial_response,
-         wait_info,
-         early_wait_outcome,
--    )
-+    );
-+    result.full_output = output.full;
-+    result
- }
- 
- fn terminal_result(
-@@ -1046,10 +1048,23 @@ fn terminal_result_content(
+     let before_checkpoint_tokens = request_input_tokens(&state.request_bundle, &state.analysis);
+@@ -751,6 +770,14 @@ async fn advance_model_turn(
      )
+     .await?
+     {
++        ModelAttemptOutcome::Complete(response)
++            if is_empty_reply(&response) && state.empty_replies < EMPTY_REPLY_LIMIT =>
++        {
++            // The same request again: it is still in the server's prompt cache.
++            state.empty_replies += 1;
++            record_auxiliary_usage_event(agent, event_tx, &response.usage).await;
++            Ok(None)
++        }
+         ModelAttemptOutcome::Complete(mut response) => {
+             attach_request_token_anchor(&mut response, &state.request_bundle, &state.analysis);
+             attach_prompt_cache_key(&mut response, &state.request_bundle.request);
+diff --git a/mimir/crates/mimir-agent/src/runner/run_loop.rs b/mimir/crates/mimir-agent/src/runner/run_loop.rs
+index 683f904109..98ee0ebc2f 100644
+--- a/mimir/crates/mimir-agent/src/runner/run_loop.rs
++++ b/mimir/crates/mimir-agent/src/runner/run_loop.rs
+@@ -1126,11 +1126,24 @@ async fn handle_stop_reason_base(
+                 state.guidance.push_text_tool_call();
+                 return Ok(TurnAction::ContinueImmediately);
+             }
+-            let Some(task) = agent
++            let task = agent
+                 .runtime
+                 .tool_extensions
+-                .get::<mimir_types::GoalContext>()
+-            else {
++                .get::<mimir_types::GoalContext>();
++            // An active goal starts another round by itself.
++            let goal_active = task
++                .as_ref()
++                .and_then(|task| task.controller.snapshot())
++                .is_some_and(|record| record.phase == mimir_types::GoalPhase::Active);
++            if !goal_active
++                && state
++                    .stop_policy
++                    .continue_after_bare_thought(&response.message)
++            {
++                state.guidance.push_bare_thought();
++                return Ok(TurnAction::ContinueImmediately);
++            }
++            let Some(task) = task else {
+                 return Ok(stop_decision_action(StopPolicy::handle_end_turn()));
+             };
+             let Some(record) = task.controller.snapshot() else {
+@@ -1244,6 +1257,7 @@ async fn run_tool_calls(
+     execution: &ExecutionController,
+     cut_last_call: bool,
+ ) -> Result<TurnAction> {
++    state.stop_policy.tools_called();
+ 
+     let first_new_tool_call = state.tool_calls.len();
+     tool_pipeline::execute_tool_calls(
+diff --git a/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs b/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs
+index ce35ff6c01..dbb37e57c8 100644
+--- a/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs
++++ b/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs
+@@ -72,6 +72,19 @@ fn block(index: usize, block_type: &str, call: Option<&str>, body: StreamEvent)
+     ]
  }
  
-+#[derive(Default)]
-+struct TerminalOutput {
-+    text: String,
-+    /// Everything read when `text` leaves lines out.
-+    full: Option<String>,
++fn thought(text: &str) -> Vec<StreamEvent> {
++    block(
++        0,
++        "thinking",
++        None,
++        StreamEvent::ThinkingDelta {
++            index: 0,
++            thinking: text.into(),
++            kind: ThinkingKind::Full,
++        },
++    )
 +}
 +
-+impl From<String> for TerminalOutput {
-+    fn from(text: String) -> Self {
-+        Self { text, full: None }
+ fn answer(text: &str) -> Vec<StreamEvent> {
+     block(
+         0,
+@@ -106,6 +119,71 @@ fn reply(blocks: Vec<Vec<StreamEvent>>, stop_reason: StopReason) -> Vec<StreamEv
+     events
+ }
+ 
++#[tokio::test]
++async fn a_thought_alone_goes_on_and_stays_in_the_history() {
++    let provider = ReplyScriptProvider::new([
++        reply(vec![thought("I should read the file.")], StopReason::EndTurn),
++        reply(vec![answer("The file is empty.")], StopReason::EndTurn),
++    ]);
++    let captured = provider.clone();
++    let agent = Agent::builder().provider(provider).build().unwrap();
++
++    let output = run_agent(&agent, RunInput::new("What is in the file?"))
++        .await
++        .unwrap();
++
++    assert_eq!(output.text(), "The file is empty.");
++    let requests = captured.requests();
++    assert_eq!(requests.len(), 2);
++    assert!(
++        crate::runner::retained_context::text(&requests[1]).contains("held only reasoning")
++    );
++    assert!(requests[1].messages.iter().any(|message| {
++        message.content_blocks().iter().any(|block| {
++            matches!(block, mimir_types::ContentBlock::Thinking { thinking, .. }
++                if thinking == "I should read the file.")
++        })
++    }));
++}
++
++#[tokio::test]
++async fn an_empty_reply_is_asked_again_unchanged_at_most_twice() {
++    for empties in [1, 5] {
++        let replies = (0..empties)
++            .map(|_| reply(Vec::new(), StopReason::EndTurn))
++            .chain([reply(vec![answer("Hi.")], StopReason::EndTurn)]);
++        let provider = ReplyScriptProvider::new(replies);
++        let captured = provider.clone();
++        let agent = Agent::builder().provider(provider).build().unwrap();
++
++        let output = run_agent(&agent, RunInput::new("Hello")).await.unwrap();
++
++        let requests = captured.requests();
++        assert_eq!(output.text(), if empties == 1 { "Hi." } else { "" });
++        assert_eq!(requests.len(), if empties == 1 { 2 } else { 3 });
++        assert!(requests.iter().all(|request| request.messages == requests[0].messages));
 +    }
 +}
 +
- fn drain_available_output(
-     ctx: &ToolContext,
-     original: &RetainedTerminal,
--) -> Result<String, String> {
-+) -> Result<TerminalOutput, String> {
-     let session_id = original.session_id;
-     let Some(initial) = ctx.tool_runtime.retained_terminal_state(original) else {
-         return Err(format!("Unknown retained session: {session_id}"));
-@@ -1076,6 +1091,7 @@ fn drain_available_output(
-             finished,
-             MAX_TERMINAL_READ_BYTES,
-         )
-+        .map(|(text, consumed)| (text.into(), consumed))
-     }
-     .map_err(|error| format!("Failed to read retained output: {error}"))?;
-     if !ctx
-@@ -1129,13 +1145,13 @@ fn read_terminal_output(
-     Ok((output, u64::try_from(consumed).unwrap_or(u64::MAX)))
++#[tokio::test]
++async fn thoughts_alone_end_the_run_after_two_in_a_row() {
++    let provider = ReplyScriptProvider::new(
++        (0..3).map(|_| reply(vec![thought("Hm.")], StopReason::EndTurn)),
++    );
++    let captured = provider.clone();
++    let agent = Agent::builder().provider(provider).build().unwrap();
++
++    run_agent(&agent, RunInput::new("Hello")).await.unwrap();
++
++    let requests = captured.requests();
++    assert_eq!(requests.len(), 3);
++    assert!(
++        requests
++            .iter()
++            .all(|request| !matches!(request.messages.last(), Some(Message::Assistant(_))))
++    );
++}
++
+ #[tokio::test]
+ async fn after_a_cut_thought_the_hint_to_go_on_is_repeated() {
+     let mut replies = (0..3)
+diff --git a/mimir/crates/mimir-agent/src/runner/stop.rs b/mimir/crates/mimir-agent/src/runner/stop.rs
+index b2b8a27a9a..3a0c59334b 100644
+--- a/mimir/crates/mimir-agent/src/runner/stop.rs
++++ b/mimir/crates/mimir-agent/src/runner/stop.rs
+@@ -6,11 +6,15 @@ use std::fmt::Write as _;
+ 
+ use sha2::{Digest, Sha256};
+ 
++use mimir_types::ContentBlock;
++
+ use crate::FinishedTool;
+ 
+ use super::guidance::GuidanceQueue;
+ 
+ const MAX_TOKENS_RETRY_LIMIT: u32 = 3;
++/// Replies in a row holding only a thought after which the model is asked to go on.
++const BARE_THOUGHT_LIMIT: u32 = 2;
+ const DOOM_LOOP_WINDOW: usize = 6;
+ const DOOM_LOOP_IDENTICAL_FAILURES: usize = 3;
+ // Tool inputs can contain long commands or generated JSON. Keep signatures bounded so
+@@ -30,6 +34,7 @@ pub(super) struct StopPolicy {
+     max_tokens_retries: u32,
+     doom_loop_warned: bool,
+     text_tool_call_nudged: bool,
++    bare_thoughts: u32,
  }
  
--/// Reads all `len` unread bytes of a finished command and keeps the first and
--/// last lines within the head and tail budgets, consuming everything.
-+/// Reads all `len` unread bytes of a finished command, consuming everything.
-+/// The text keeps the first and last lines within the head and tail budgets.
- fn read_terminal_head_and_tail(
-     path: &Path,
-     start: u64,
-     len: u64,
--) -> std::io::Result<(String, u64)> {
-+) -> std::io::Result<(TerminalOutput, u64)> {
-     let mut file = OpenOptions::new().read(true).open(path)?;
-     file.seek(SeekFrom::Start(start))?;
-     let mut bytes = Vec::new();
-@@ -1143,7 +1159,7 @@ fn read_terminal_head_and_tail(
-     let consumed = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-     if bytes.len() <= FINISHED_OUTPUT_HEAD_BYTES + FINISHED_OUTPUT_TAIL_BYTES {
-         let output = normalize_terminal_output(&String::from_utf8_lossy(&bytes));
--        return Ok((output, consumed));
-+        return Ok((output.into(), consumed));
+ impl StopPolicy {
+@@ -37,10 +42,25 @@ impl StopPolicy {
+         Self::default()
      }
-     // Cut at line ends so neither part starts or ends mid-line.
-     let head_end = bytes[..FINISHED_OUTPUT_HEAD_BYTES]
-@@ -1159,14 +1175,19 @@ fn read_terminal_head_and_tail(
-     let omitted_lines = omitted.split(|byte| *byte == b'\n').count() - 1;
-     let head = normalize_terminal_output(&String::from_utf8_lossy(&bytes[..head_end]));
-     let tail = normalize_terminal_output(&String::from_utf8_lossy(&bytes[tail_start..]));
--    let output = format!(
--        "{head}{}[... {omitted_lines} lines omitted. Narrow the command's output to what you need, for example with `2>&1 | grep -n PATTERN` or `2>&1 | tail -n 50`. ...]\n{tail}",
-+    let text = format!(
-+        "{head}{}[... {omitted_lines} lines omitted ...]\n{tail}",
-         if head.ends_with('\n') || head.is_empty() {
-             ""
-         } else {
-             "\n"
-         },
-     );
-+    let full = normalize_terminal_output(&String::from_utf8_lossy(&bytes));
-+    let output = TerminalOutput {
-+        text,
-+        full: Some(full),
-+    };
-     Ok((output, consumed))
+ 
++    /// The model called tools, so corrections count from zero again.
++    pub(super) fn tools_called(&mut self) {
++        self.bare_thoughts = 0;
++    }
++
+     pub(super) fn reset_max_tokens(&mut self) {
+         self.max_tokens_retries = 0;
+     }
+ 
++    /// Whether the model goes on after a reply that was a thought alone, rather
++    /// than the run ending without an answer.
++    pub(super) fn continue_after_bare_thought(&mut self, message: &mimir_types::Message) -> bool {
++        if !is_bare_thought(message) || self.bare_thoughts >= BARE_THOUGHT_LIMIT {
++            return false;
++        }
++        self.bare_thoughts += 1;
++        true
++    }
++
+     pub(super) const fn handle_end_turn() -> StopDecision {
+         StopDecision::Break
+     }
+@@ -131,6 +151,13 @@ fn is_text_tool_call(answer: &str, tool_names: &[String]) -> bool {
+     })
  }
  
-@@ -2516,7 +2537,10 @@ mod tests {
-             "{content}"
-         );
-         assert!(content.ends_with("\n19999\n20000\n"), "{content}");
--        assert!(content.contains(" lines omitted. Narrow the command's output"));
-+        assert!(content.contains(" lines omitted ...]"), "{content}");
-+        assert!(!content.contains("Narrow"), "{content}");
-+        let whole = (1..=20_000).fold(String::new(), |all, line| format!("{all}{line}\n"));
-+        assert_eq!(result.full_output.as_deref(), Some(whole.as_str()));
-         let total = FINISHED_OUTPUT_HEAD_BYTES + FINISHED_OUTPUT_TAIL_BYTES;
-         assert!(content.len() < total + 512, "{}", content.len());
-     }
++fn is_bare_thought(message: &mimir_types::Message) -> bool {
++    let blocks = message.content_blocks();
++    !message.has_tool_call()
++        && !blocks.iter().any(|block| matches!(block, ContentBlock::Text { text, .. } if !text.trim().is_empty()))
++        && blocks.iter().any(|block| matches!(block, ContentBlock::Thinking { thinking, .. } if !thinking.trim().is_empty()))
++}
++
+ fn failed_invocation_key(tool_call: &FinishedTool) -> Option<String> {
+     if !tool_call.is_error {
+         return None;

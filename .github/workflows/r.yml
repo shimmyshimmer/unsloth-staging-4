@@ -16,19 +16,26 @@ defaults:
     shell: bash
 jobs:
   test:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: [new, start, head]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env: {CARGO_PROFILE_DEV_DEBUG: "0", CARGO_PROFILE_TEST_DEBUG: "0"}
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
-      - run: timeout 1800 cargo test --locked --workspace --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/test.txt"
-        working-directory: r/new/mimir
+      - env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          mkdir -p ~/wt; gh release download -R bytecodealliance/wasm-tools -p "*x86_64-linux.tar.gz" -D ~/wt; tar xzf ~/wt/*.tar.gz -C ~/wt --strip-components 1; echo ~/wt >> $GITHUB_PATH; ~/wt/wasm-tools --version; python3 --version
+      - run: cargo guests
+        working-directory: r/${{ matrix.tree }}/mimir
+      - run: timeout 3600 cargo test --locked --workspace --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/test.txt"
+        working-directory: r/${{ matrix.tree }}/mimir
       - if: always()
         run: cargo clippy --locked --workspace --all-targets -- -D warnings -A clippy::doc_markdown && cargo fmt --all --check
-        working-directory: r/new/mimir
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with: {name: r-test, path: "${{ runner.temp }}/test.txt", retention-days: 1}
+        working-directory: r/${{ matrix.tree }}/mimir
   build:
     runs-on: ubuntu-22.04
     timeout-minutes: 60
@@ -53,7 +60,7 @@ jobs:
         with: {persist-credentials: false}
       - run: |
           set +e
-          cargo test --locked -p mimir-agent -p mimir-tools -p mimir-provider -p mimir-memory --lib --no-fail-fast -- replies a_thought_alone an_empty_reply thoughts_alone a_reply_cut every_cut pieces_of local_servers_report instructions completed_large_output a_kept_process a_result_says 2>&1 | tee old.txt
+          cargo test --locked -p mimir-agent -p mimir-tools -p mimir-provider -p mimir-memory --lib --no-fail-fast -- replies a_thought_alone an_empty_reply thoughts_alone a_reply_cut after_a_cut pieces_of local_servers_report instructions completed_large_output a_kept_process a_result_says 2>&1 | tee old.txt
           grep -q 'test result' old.txt
         working-directory: r/old/mimir
   steps:
