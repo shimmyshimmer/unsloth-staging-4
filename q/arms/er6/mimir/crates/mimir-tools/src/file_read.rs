@@ -18,6 +18,9 @@ use serde_json::Value;
 use std::fmt::Write as _;
 use std::path::Path;
 
+/// How the notice about files a read had no room for begins.
+pub const BUDGET_REACHED: &str = "Output budget reached:";
+
 pub struct ReadFileTool;
 
 /// The largest page one `read_file` call returns, scaled to the model's context
@@ -152,7 +155,7 @@ impl Tool for ReadFileTool {
         let mut failed_paths = Vec::new();
         for (index, requested_path) in input.paths.iter().enumerate() {
             if remaining_chars < 512 {
-                sections.push(format!("Output budget reached: {} paths not attempted, starting at paths[{}]. Read those paths separately.", input.paths.len() - index, index));
+                sections.push(format!("{BUDGET_REACHED} {} paths not attempted, starting at paths[{}]. Read those paths separately.", input.paths.len() - index, index));
                 break;
             }
             match read_one_file(requested_path, &input, ctx, page, &mut remaining_chars).await {

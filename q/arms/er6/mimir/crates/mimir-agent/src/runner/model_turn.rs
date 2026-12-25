@@ -82,15 +82,15 @@ fn fit_request_output_budget(
 /// A reply shorter than this cannot carry a tool call or an answer.
 const MIN_REPLY_TOKENS: u64 = 1_024;
 
-/// Tokens the input must give up so that the smallest useful reply fits: a
-/// sixteenth of the window, at most `MIN_REPLY_TOKENS`.
+/// Tokens the input must give up so that the smallest useful reply fits: an
+/// eighth of the window, at most `MIN_REPLY_TOKENS`.
 fn missing_reply_tokens(input_tokens: u64, context_window: u64) -> u64 {
     if context_window == 0 {
         return 0;
     }
     input_tokens
         .saturating_add(context_safety_tokens(context_window))
-        .saturating_add((context_window / 16).min(MIN_REPLY_TOKENS))
+        .saturating_add((context_window / 8).min(MIN_REPLY_TOKENS))
         .saturating_sub(context_window)
 }
 
@@ -1305,9 +1305,9 @@ mod tests {
     #[test]
     fn a_request_keeps_room_for_a_useful_reply() {
         assert_eq!(missing_reply_tokens(1_000_000, 0), 0);
-        // 8,192 less the reserve of 512 and a reply of 512.
-        assert_eq!(missing_reply_tokens(7_168, 8_192), 0);
-        assert_eq!(missing_reply_tokens(7_500, 8_192), 332);
+        // 8,192 less the reserve of 512 and a reply of 1,024.
+        assert_eq!(missing_reply_tokens(6_656, 8_192), 0);
+        assert_eq!(missing_reply_tokens(7_000, 8_192), 344);
         assert_eq!(missing_reply_tokens(29_696, 32_768), 0);
         assert_eq!(missing_reply_tokens(30_000, 32_768), 304);
         assert_eq!(missing_reply_tokens(125_952, 131_072), 0);

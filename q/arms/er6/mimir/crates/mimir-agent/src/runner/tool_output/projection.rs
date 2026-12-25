@@ -492,25 +492,41 @@ pub(in crate::runner) fn project_largest_file_read_for_pressure(
 
 pub(super) const CLEARED_OUTPUT_NOTE: &str = "[Older output cleared to fit the context window. Rerun the command or read the file again if you still need it, with narrower output.]";
 
-/// Where to read on after the rows of a file read that are still shown.
-fn read_on_note(shown: &str) -> Option<String> {
+fn file_heading(line: &str) -> Option<&str> {
+    line.strip_prefix("--- ")
+        .and_then(|line| line.strip_suffix(" ---"))
+}
+
+/// Where to read on after the rows of a file read that are still shown, and
+/// which of its files are not shown.
+fn read_on_note(shown: &str, cut: &str) -> Option<String> {
     let mut path = None;
     let mut last = None;
     for line in shown.lines() {
-        if let Some(named) = line
-            .strip_prefix("--- ")
-            .and_then(|line| line.strip_suffix(" ---"))
-        {
+        if let Some(named) = file_heading(line) {
             path = Some(named);
         } else if let Some((number, _)) = mimir_tools::source_rows::split_numbered_row(line) {
             last = path.map(|path| (path, number));
         }
     }
     let (path, number) = last?;
-    Some(format!(
+    let mut note = format!(
         "[This page ends here, the window has no room for more rows. Next read: read_file({})]",
         serde_json::json!({"paths": [path], "start_line": number + 1})
-    ))
+    );
+    let hidden = cut.lines().filter_map(file_heading).collect::<Vec<_>>();
+    if !hidden.is_empty() {
+        note.push_str(&format!("\n[Not shown: {}]", hidden.join(", ")));
+    }
+    // The read itself can have left out files as well.
+    if let Some(notice) = cut
+        .lines()
+        .find(|line| line.starts_with(mimir_tools::file_read::BUDGET_REACHED))
+    {
+        note.push('\n');
+        note.push_str(notice);
+    }
+    Some(note)
 }
 
 /// Last resort when a request still exceeds the window after checkpointing:
@@ -536,18 +552,27 @@ pub(in crate::runner) fn clear_oldest_tool_output_for_pressure(
         if text.ends_with(CLEARED_OUTPUT_NOTE) || text.len() <= CLEARED_OUTPUT_NOTE.len() * 2 {
             continue;
         }
-        let keep = text
-            .len()
-            .saturating_sub(required_savings_bytes.saturating_add(CLEARED_OUTPUT_NOTE.len() + 1));
-        let head = text
-            .get(..text.floor_char_boundary(keep))
-            .and_then(|head| head.rfind('\n').map(|end| &head[..end]))
-            .unwrap_or_default();
+        let head = |note: usize| {
+            let keep = text
+                .len()
+                .saturating_sub(required_savings_bytes.saturating_add(note + 1));
+            text.get(..text.floor_char_boundary(keep))
+                .and_then(|head| head.rfind('\n').map(|end| &head[..end]))
+                .unwrap_or_default()
+        };
         let is_read = matches!(
             ToolOutputProfile::from_details(&result.details),
             Some(ToolOutputProfile::FileRead(_))
         );
-        let next_page = is_read.then(|| read_on_note(head)).flatten();
+        let next_page = |head: &str| {
+            is_read
+                .then(|| read_on_note(head, &text[head.len()..]))
+                .flatten()
+        };
+        // The note takes room of its own, so it is written twice.
+        let first = next_page(head(CLEARED_OUTPUT_NOTE.len()));
+        let head = head(first.map_or(CLEARED_OUTPUT_NOTE.len(), |note| note.len()));
+        let next_page = next_page(head);
         let note = next_page.as_deref().unwrap_or(CLEARED_OUTPUT_NOTE);
         let replacement = if head.is_empty() {
             note.to_string()
@@ -724,11 +749,14 @@ mod tests {
     fn a_shortened_read_says_where_to_read_on() {
         let shown = "--- a.csv ---\n[Lines: 1-2 of 2]\n1\tx\n2\ty\n\n--- b.csv ---\n[Lines: 5-90 of 90]\n5\tp\n6\tq";
         assert_eq!(
-            read_on_note(shown).as_deref(),
+            read_on_note(shown, "7\tr\n").as_deref(),
             Some(
                 r#"[This page ends here, the window has no room for more rows. Next read: read_file({"paths":["b.csv"],"start_line":7})]"#
             )
         );
-        assert_eq!(read_on_note("--- a.csv ---\n[Lines: 1-2 of 2]"), None);
+        assert_eq!(read_on_note("--- a.csv ---\n[Lines: 1-2 of 2]", ""), None);
+        let cut = "7\tr\n\n--- c.csv ---\n[Lines: 1-1 of 1]\n1\ts\n\nOutput budget reached: 2 paths not attempted, starting at paths[3]. Read those paths separately.";
+        let note = read_on_note(shown, cut).expect("a note");
+        assert!(note.contains("\n[Not shown: c.csv]\nOutput budget reached: 2 paths"));
     }
 }

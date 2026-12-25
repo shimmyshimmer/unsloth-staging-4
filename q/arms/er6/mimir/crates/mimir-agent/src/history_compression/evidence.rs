@@ -20,6 +20,9 @@ const SOURCE_CHARS: usize = 160;
 const LINES_PER_RESULT: usize = 8;
 /// A request word in more than this share of the lines tells none apart.
 const COMMON_SHARE: usize = 4;
+/// A line that more files or commands show is a standing phrase. One that fewer
+/// show is quoted once, from the newest.
+const COMMON_SOURCES: usize = 2;
 /// From this many lines of one shape on they are rows of a table or a log.
 const ROWS_ALIKE: usize = 5;
 
@@ -234,14 +237,17 @@ fn choose_lines(
         .flat_map(|text| words(text))
         .collect::<HashSet<_>>();
     let mut uses = HashMap::<String, usize>::new();
-    let mut copies = HashMap::<&str, usize>::new();
+    // The newest result with a line, and the files or commands that show it.
+    let mut holders = HashMap::<&str, (usize, HashSet<&str>)>::new();
     let mut total = 0usize;
     let shared = folded
         .iter()
-        .map(|result| {
-            let seen = result.lines.iter().collect::<HashSet<_>>();
-            for line in seen {
-                *copies.entry(line).or_default() += 1;
+        .enumerate()
+        .map(|(index, result)| {
+            for line in &result.lines {
+                let (newest, sources) = holders.entry(line).or_default();
+                *newest = index;
+                sources.insert(result.path.as_ref().unwrap_or(&result.source));
             }
             result
                 .lines
@@ -282,7 +288,10 @@ fn choose_lines(
         for shape in &shapes {
             *alike.entry(shape).or_default() += 1;
         }
-        let own = |line: &usize| copies[result.lines[*line].as_str()] == 1;
+        let own = |line: &usize| {
+            let (newest, sources) = &holders[result.lines[*line].as_str()];
+            *newest == index && sources.len() <= COMMON_SOURCES
+        };
         let (mut rows, mut asked_lines): (Vec<_>, Vec<_>) = shared[index]
             .iter()
             .enumerate()
@@ -518,6 +527,20 @@ pub(super) mod tests {
         }
         assert!(text.ends_with("- shell: cat report_39.txt (result shown below)\n"));
         assert!(text.chars().count() <= evidence_budget(16_384) + 400);
+    }
+
+    #[test]
+    fn a_line_two_reads_share_is_quoted_from_the_newer_one() {
+        let originals = [
+            read(0, "head\nThe code is K-7\n"),
+            read(1, "The code is K-7\nend\n"),
+        ];
+        let text = render_evidence(&originals, &[], &["code".to_string()], 8_192);
+        assert_eq!(text.matches("The code is K-7").count(), 1, "{text}");
+        assert!(
+            text.contains("report_1.txt\n  > The code is K-7\n"),
+            "{text}"
+        );
     }
 
     #[test]
