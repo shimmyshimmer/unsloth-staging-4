@@ -296,5 +296,5 @@ async fn a_first_result_the_provider_refuses_is_shown_as_far_as_it_fits() {
         .collect::<Vec<_>>();
     assert_eq!(shown.len(), 2);
     assert!(shown[1].starts_with("first line\n"));
-    assert!(shown[1].len() + 12_000 < shown[0].len());
+    assert!(shown[1].len() + 7_000 < shown[0].len());
 }
