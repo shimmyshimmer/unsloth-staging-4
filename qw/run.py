@@ -3,7 +3,7 @@ import json, os, re, sys, urllib.request
 H = os.path.dirname(os.path.abspath(__file__)); arm, a, z, port, out = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5]; S = json.load(open(H + "/keep.json")); rows = []
 HEAD = {"today": ("DONE SO FAR", "Calls already made, oldest first, with lines quoted from results that are no longer shown. A file can be read again and a command run again."),
         "older": ("CALLS MADE SO FAR", "Oldest first, with lines quoted from results that are no longer shown. Read the file or run the command again for the rest."),
-        "new": ("DONE SO FAR", "Of a result that is no longer shown, only the lines quoted here are left.")}
+        "new": ("DONE SO FAR", "Calls already made, oldest first. Of a result that is no longer shown, only the lines quoted here are left. A file can be read again and a command run again.")}
 def whole(label):  # lines of one result in these tasks
     if label.startswith("shell"): return 91
     return sum(73 if "inbox/" in p else 46 for p in label.split(": ", 1)[1].split(", "))
@@ -13,7 +13,7 @@ def text(o, arm):
     room = window // 4 - sum(len(p) + 1 for p in parts + kept); shown = []
     for p in reversed(parts):  # newest first
         n = whole(p.split("\n")[0][2:]) - p.count("\n  > "); line = f"\n  [{n} more lines, no longer shown]"
-        if arm != "today" and n > 0 and len(line) <= room: room -= len(line); p += line
+        if arm != "today" and n >= 5 and len(line) <= room: room -= len(line); p += line
         shown.insert(0, p)
     h, note = HEAD[arm]; return f"\n## {h}\n{note}\n" + "\n".join(shown + kept) + "\n", sum("more lines, no longer" in p for p in shown), len(shown)
 def body(o, arm):

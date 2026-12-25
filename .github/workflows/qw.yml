@@ -16,8 +16,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arm: [today, older, new]
-        part: ["0 3", "3 6", "6 9", "9 12"]
+        arm: [today, new]
+        part: ["0 2", "2 4", "4 6", "6 8", "8 10", "10 12"]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
