@@ -12,8 +12,8 @@ use mimir_types::Message;
 use super::processor::{bounded, one_line};
 use crate::ToolOutputProjection;
 
-pub(super) const EVIDENCE_HEADING: &str = "CALLS MADE SO FAR";
-const EVIDENCE_NOTE: &str = "Oldest first, with lines quoted from results that are no longer shown. Read the file or run the command again for the rest.\n";
+pub(super) const EVIDENCE_HEADING: &str = "DONE SO FAR";
+const EVIDENCE_NOTE: &str = "Calls already made, oldest first, with lines quoted from results that are no longer shown. A file can be read again and a command run again.\n";
 const MAX_EVIDENCE_CHARS: usize = 32_000;
 const LINE_CHARS: usize = 320;
 const SOURCE_CHARS: usize = 160;
