@@ -168,9 +168,14 @@ pub(super) fn pending_update(history: &[Message], sections: Vec<ContractBlock>) 
         .into_iter()
         .map(|section| (section.name, section.content))
         .collect();
+    // After a reply without tool results, unchanged guidance is said again: the
+    // request would end with the reply, which servers refuse or take as a prefix.
+    let after_reply = matches!(history.last(), Some(Message::Assistant(_)));
     let mut changed = BTreeMap::new();
     for (name, content) in &current {
-        if baseline.get(name) != Some(content) {
+        if baseline.get(name) != Some(content)
+            || (after_reply && name == crate::contract::REQUEST_LOCAL_GUIDANCE)
+        {
             changed.insert(name.clone(), Some(content.clone()));
         }
     }

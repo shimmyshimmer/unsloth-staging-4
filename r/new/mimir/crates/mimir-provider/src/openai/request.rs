@@ -73,7 +73,14 @@ fn chat_messages(
                 if let Some(reasoning) = reasoning {
                     api_message["reasoning_content"] = serde_json::json!(reasoning);
                 }
-                messages.push(api_message);
+                match messages.last_mut() {
+                    Some(last)
+                        if last["role"] == "assistant" && last.get("tool_calls").is_none() =>
+                    {
+                        join_assistant_message(last, api_message);
+                    }
+                    _ => messages.push(api_message),
+                }
             }
             Message::System(_) => append_host_update(&mut messages, &message.model_text()),
             Message::ToolResult(result) => {
@@ -107,6 +114,23 @@ fn chat_messages(
         append_host_update(&mut messages, &context);
     }
     messages
+}
+
+/// Pieces of one reply travel as one message: servers refuse two assistant
+/// messages in a row at the end of a request.
+fn join_assistant_message(last: &mut serde_json::Value, mut next: serde_json::Value) {
+    for field in ["reasoning_content", "content"] {
+        let Some(serde_json::Value::String(text)) = next.get_mut(field).map(std::mem::take) else {
+            continue;
+        };
+        match last.get_mut(field) {
+            Some(serde_json::Value::String(content)) => content.push_str(&text),
+            _ => last[field] = text.into(),
+        }
+    }
+    if let Some(tool_calls) = next.get_mut("tool_calls") {
+        last["tool_calls"] = tool_calls.take();
+    }
 }
 
 /// Host updates never travel as mid-conversation `system` messages: Gemma and
@@ -397,6 +421,57 @@ mod tests {
 
         assert_eq!(body["messages"][0]["content"], "Hello");
         assert_eq!(body["messages"][0]["reasoning_content"], "thinking");
+    }
+
+    #[test]
+    fn pieces_of_one_reply_travel_as_one_message() {
+        let piece = |thought: &str, text: &str| {
+            Message::assistant_blocks(vec![
+                ContentBlock::Thinking {
+                    thinking: thought.to_string(),
+                    signature: String::new(),
+                    kind: ThinkingKind::Hidden,
+                    duration_ms: 0,
+
+                    provider_metadata: ProviderMetadata::default(),
+                },
+                ContentBlock::Text {
+                    text: text.to_string(),
+                    provider_metadata: ProviderMetadata::default(),
+                },
+            ])
+        };
+        let call = Message::assistant_blocks(vec![ContentBlock::ToolCall {
+            raw_arguments: None,
+            id: "call-1".to_string(),
+            name: "read_file".to_string(),
+            arguments: serde_json::json!({}),
+            invocation: None,
+            provider_data: serde_json::Value::Null,
+            provider_metadata: ProviderMetadata::default(),
+        }]);
+        let mut request = CompletionRequest::new("local");
+        request.messages = vec![
+            Message::user("Tell a story"),
+            piece("A tale", "Once "),
+            piece(" of old.", "upon a"),
+            Message::assistant(" time."),
+            call,
+            Message::tool_result("call-1", "read_file", "1|x", false),
+            Message::assistant("The end."),
+        ];
+
+        let body = build_body(&request, "local", true, None, false);
+
+        let messages = body["messages"].as_array().unwrap();
+        let roles = messages
+            .iter()
+            .map(|message| message["role"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(roles, ["user", "assistant", "tool", "assistant"]);
+        assert_eq!(messages[1]["content"], "Once upon a time.");
+        assert_eq!(messages[1]["reasoning_content"], "A tale of old.");
+        assert_eq!(messages[1]["tool_calls"][0]["id"], "call-1");
     }
 
     #[test]

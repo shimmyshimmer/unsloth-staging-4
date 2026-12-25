@@ -400,6 +400,57 @@ mod tests {
     }
 
     #[test]
+    fn pieces_of_one_reply_travel_as_one_message() {
+        let piece = |thought: &str, text: &str| {
+            Message::assistant_blocks(vec![
+                ContentBlock::Thinking {
+                    thinking: thought.to_string(),
+                    signature: String::new(),
+                    kind: ThinkingKind::Hidden,
+                    duration_ms: 0,
+
+                    provider_metadata: ProviderMetadata::default(),
+                },
+                ContentBlock::Text {
+                    text: text.to_string(),
+                    provider_metadata: ProviderMetadata::default(),
+                },
+            ])
+        };
+        let call = Message::assistant_blocks(vec![ContentBlock::ToolCall {
+            raw_arguments: None,
+            id: "call-1".to_string(),
+            name: "read_file".to_string(),
+            arguments: serde_json::json!({}),
+            invocation: None,
+            provider_data: serde_json::Value::Null,
+            provider_metadata: ProviderMetadata::default(),
+        }]);
+        let mut request = CompletionRequest::new("local");
+        request.messages = vec![
+            Message::user("Tell a story"),
+            piece("A tale", "Once "),
+            piece(" of old.", "upon a"),
+            Message::assistant(" time."),
+            call,
+            Message::tool_result("call-1", "read_file", "1|x", false),
+            Message::assistant("The end."),
+        ];
+
+        let body = build_body(&request, "local", true, None, false);
+
+        let messages = body["messages"].as_array().unwrap();
+        let roles = messages
+            .iter()
+            .map(|message| message["role"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(roles, ["user", "assistant", "tool", "assistant"]);
+        assert_eq!(messages[1]["content"], "Once upon a time.");
+        assert_eq!(messages[1]["reasoning_content"], "A tale of old.");
+        assert_eq!(messages[1]["tool_calls"][0]["id"], "call-1");
+    }
+
+    #[test]
     fn omit_reasoning_content_when_replay_is_disabled() {
         let mut request = CompletionRequest::new("openai");
         request.messages.push(Message::assistant_blocks(vec![

@@ -21,7 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
-      - run: cargo test --locked --workspace --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/test.txt"
+      - run: timeout 1800 cargo test --locked --workspace --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/test.txt"
         working-directory: r/new/mimir
       - if: always()
         run: cargo clippy --locked --workspace --all-targets -- -D warnings -A clippy::doc_markdown && cargo fmt --all --check
@@ -53,7 +53,7 @@ jobs:
         with: {persist-credentials: false}
       - run: |
           set +e
-          cargo test --locked -p mimir-agent -p mimir-tools -p mimir-provider -p mimir-memory --lib --no-fail-fast -- replies a_thought_alone an_empty_reply thoughts_alone a_reply_cut local_servers_report instructions completed_large_output a_kept_process a_result_says 2>&1 | tee old.txt
+          cargo test --locked -p mimir-agent -p mimir-tools -p mimir-provider -p mimir-memory --lib --no-fail-fast -- replies a_thought_alone an_empty_reply thoughts_alone a_reply_cut every_cut pieces_of local_servers_report instructions completed_large_output a_kept_process a_result_says 2>&1 | tee old.txt
           grep -q 'test result' old.txt
         working-directory: r/old/mimir
   steps:

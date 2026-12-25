@@ -40,6 +40,9 @@ impl ContractBlock {
     }
 }
 
+/// The section of guidance that holds for the next request only.
+pub(crate) const REQUEST_LOCAL_GUIDANCE: &str = "request_local_guidance";
+
 /// Runtime guidance for the next request, retained in the runtime section
 /// that matches its lifetime (see `section`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,7 +94,7 @@ impl RequestGuidance {
             | Self::BareThought
             | Self::StatusReminder
             | Self::PlanIntent(_)
-            | Self::Custom(_) => "request_local_guidance",
+            | Self::Custom(_) => REQUEST_LOCAL_GUIDANCE,
         }
     }
 

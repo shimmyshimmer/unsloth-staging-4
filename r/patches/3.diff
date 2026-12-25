@@ -1,8 +1,8 @@
 diff --git a/mimir/crates/mimir-agent/src/contract.rs b/mimir/crates/mimir-agent/src/contract.rs
-index 7a4064fd7d..2a7513e45e 100644
+index ddc870eb23..2033f2d336 100644
 --- a/mimir/crates/mimir-agent/src/contract.rs
 +++ b/mimir/crates/mimir-agent/src/contract.rs
-@@ -47,6 +47,7 @@ pub enum RequestGuidance {
+@@ -50,6 +50,7 @@ pub enum RequestGuidance {
      RepeatedToolErrors,
      MaxTokenContinuation,
      TextToolCall,
@@ -10,7 +10,7 @@ index 7a4064fd7d..2a7513e45e 100644
      StatusReminder,
  
      AcceptancePacks {
-@@ -66,6 +67,7 @@ impl RequestGuidance {
+@@ -69,6 +70,7 @@ impl RequestGuidance {
              Self::RepeatedToolErrors => "repeated_tool_errors",
              Self::MaxTokenContinuation => "max_token_continuation",
              Self::TextToolCall => "text_tool_call",
@@ -18,15 +18,15 @@ index 7a4064fd7d..2a7513e45e 100644
              Self::StatusReminder => "status_reminder",
  
              Self::AcceptancePacks { .. } => "acceptance_packs",
-@@ -86,6 +88,7 @@ impl RequestGuidance {
+@@ -89,6 +91,7 @@ impl RequestGuidance {
              Self::RepeatedToolErrors
              | Self::MaxTokenContinuation
              | Self::TextToolCall
 +            | Self::BareThought
              | Self::StatusReminder
              | Self::PlanIntent(_)
-             | Self::Custom(_) => "request_local_guidance",
-@@ -102,6 +105,7 @@ impl RequestGuidance {
+             | Self::Custom(_) => REQUEST_LOCAL_GUIDANCE,
+@@ -105,6 +108,7 @@ impl RequestGuidance {
              }
              Self::MaxTokenContinuation => "Continue from exactly where you stopped.".to_string(),
              Self::TextToolCall => "Your last message wrote a tool call as text, so nothing ran. Call tools through the tool-calling interface; text is shown to the user as your answer.".to_string(),
@@ -111,7 +111,7 @@ index bc8574d172..fd1800c055 100644
              attach_request_token_anchor(&mut response, &state.request_bundle, &state.analysis);
              attach_prompt_cache_key(&mut response, &state.request_bundle.request);
 diff --git a/mimir/crates/mimir-agent/src/runner/run_loop.rs b/mimir/crates/mimir-agent/src/runner/run_loop.rs
-index 5dff60c2d7..98ee0ebc2f 100644
+index 683f904109..98ee0ebc2f 100644
 --- a/mimir/crates/mimir-agent/src/runner/run_loop.rs
 +++ b/mimir/crates/mimir-agent/src/runner/run_loop.rs
 @@ -1126,11 +1126,24 @@ async fn handle_stop_reason_base(
@@ -142,8 +142,16 @@ index 5dff60c2d7..98ee0ebc2f 100644
                  return Ok(stop_decision_action(StopPolicy::handle_end_turn()));
              };
              let Some(record) = task.controller.snapshot() else {
+@@ -1244,6 +1257,7 @@ async fn run_tool_calls(
+     execution: &ExecutionController,
+     cut_last_call: bool,
+ ) -> Result<TurnAction> {
++    state.stop_policy.tools_called();
+ 
+     let first_new_tool_call = state.tool_calls.len();
+     tool_pipeline::execute_tool_calls(
 diff --git a/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs b/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs
-index b665a554b2..4616a5c212 100644
+index 812cf84232..288747bf90 100644
 --- a/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs
 +++ b/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs
 @@ -72,6 +72,19 @@ fn block(index: usize, block_type: &str, call: Option<&str>, body: StreamEvent)
@@ -166,7 +174,7 @@ index b665a554b2..4616a5c212 100644
  fn answer(text: &str) -> Vec<StreamEvent> {
      block(
          0,
-@@ -106,6 +119,65 @@ fn reply(blocks: Vec<Vec<StreamEvent>>, stop_reason: StopReason) -> Vec<StreamEv
+@@ -106,6 +119,71 @@ fn reply(blocks: Vec<Vec<StreamEvent>>, stop_reason: StopReason) -> Vec<StreamEv
      events
  }
  
@@ -226,12 +234,18 @@ index b665a554b2..4616a5c212 100644
 +
 +    run_agent(&agent, RunInput::new("Hello")).await.unwrap();
 +
-+    assert_eq!(captured.requests().len(), 3);
++    let requests = captured.requests();
++    assert_eq!(requests.len(), 3);
++    assert!(
++        requests
++            .iter()
++            .all(|request| !matches!(request.messages.last(), Some(Message::Assistant(_))))
++    );
 +}
 +
  #[tokio::test]
- async fn a_reply_cut_inside_a_call_runs_the_complete_calls_before_it() {
-     let provider = ReplyScriptProvider::new([
+ async fn every_cut_reply_is_followed_by_a_message_to_go_on() {
+     let mut replies = (0..3)
 diff --git a/mimir/crates/mimir-agent/src/runner/stop.rs b/mimir/crates/mimir-agent/src/runner/stop.rs
 index b2b8a27a9a..3a0c59334b 100644
 --- a/mimir/crates/mimir-agent/src/runner/stop.rs
