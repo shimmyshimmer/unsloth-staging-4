@@ -68,10 +68,10 @@ index ab79cd352c..fb5aa5d622 100644
      let web_search = mimir_tools::web_search::WebSearchTool::new(session.web_search_provider);
      add_native(std::sync::Arc::new(web_search.clone()));
 diff --git a/mimir/crates/mimir-cli/src/runtime/host.rs b/mimir/crates/mimir-cli/src/runtime/host.rs
-index 9805c8bb47..aa842ebaa6 100644
+index f4fedea9c3..823f48b49c 100644
 --- a/mimir/crates/mimir-cli/src/runtime/host.rs
 +++ b/mimir/crates/mimir-cli/src/runtime/host.rs
-@@ -738,6 +738,7 @@ impl SessionHost {
+@@ -749,6 +749,7 @@ impl SessionHost {
              &request.session_config,
              subagents.clone(),
              mcp.clone(),
@@ -79,7 +79,7 @@ index 9805c8bb47..aa842ebaa6 100644
          );
  
          let plan_store = PlanStore::for_cwd(&request.session_config.cwd);
-@@ -1088,6 +1089,7 @@ impl SessionHost {
+@@ -1099,6 +1100,7 @@ impl SessionHost {
              &session_config,
              subagents.clone(),
              mcp.clone(),

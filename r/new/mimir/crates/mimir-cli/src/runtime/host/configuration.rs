@@ -99,6 +99,16 @@ impl SessionHost {
         next_config.thinking_effort = effective.reasoning;
         effective.apply_model_preferences(&mut next_config);
         let (credentials, _) = runtime.config_store().load_auth();
+        if selected.is_some() {
+            // The session's start already told when the window is unknown.
+            let _ = crate::llm::connection::read_selected_context_window(
+                runtime.config_store(),
+                &mut next_config,
+                &credentials,
+                selected,
+            )
+            .await;
+        }
         let next_model_provider_registrations = crate::llm::connection::prepare_session_catalog(
             &mut next_config,
             runtime.model_catalog.clone(),

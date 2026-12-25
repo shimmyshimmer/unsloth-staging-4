@@ -737,11 +737,41 @@ pub async fn saved_default_connection_with_discovery<S: BuildHasher>(
         .map(|connection| (Some(connection), warnings))
 }
 
+/// Reads the context window of the model a session is about to use, before the
+/// session's catalog takes the window over. Returns a notice when a local
+/// server leaves it unknown.
+pub(crate) async fn read_selected_context_window(
+    store: &crate::config::ConfigStore,
+    session_config: &mut crate::session::SessionConfig,
+    credentials: &HashMap<String, ProviderCredential>,
+    selected: Option<(&str, &str)>,
+) -> Option<String> {
+    let saved = session_config
+        .default_provider
+        .as_deref()
+        .zip(session_config.default_model.as_deref());
+    let selection = selected
+        .or(saved)
+        .map(|(provider, model)| (provider.to_string(), model.to_string()));
+    let (provider, model) = match selection {
+        Some(selection) => selection,
+        None if session_config
+            .custom_providers
+            .values()
+            .any(|provider| is_local_server(&provider.base_url)) =>
+        {
+            let first = first_available_connection(session_config, credentials)?;
+            (first.provider_id().to_string(), first.model().to_string())
+        }
+        None => return None,
+    };
+    read_local_context_window(store, session_config, credentials, &provider, &model).await
+}
+
 /// Asks a local server which context window it runs the model with, unless the
 /// person set one in models.json. A server can be restarted with another window
-/// at any time, so a remembered answer is not enough. Returns a notice when the
-/// window stays unknown.
-pub(crate) async fn read_local_context_window(
+/// at any time, so a remembered answer is not enough.
+async fn read_local_context_window(
     store: &crate::config::ConfigStore,
     session_config: &mut crate::session::SessionConfig,
     credentials: &HashMap<String, ProviderCredential>,

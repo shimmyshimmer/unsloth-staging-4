@@ -28,7 +28,7 @@ index 917db1f96f..4f03022eec 100644
          self.agent_dir.join("cache").join("models.dev.catalog.json")
      }
 diff --git a/mimir/crates/mimir-cli/src/llm/connection.rs b/mimir/crates/mimir-cli/src/llm/connection.rs
-index 6816d4ecd8..ee817be8e9 100644
+index 6816d4ecd8..e95cdcc5f4 100644
 --- a/mimir/crates/mimir-cli/src/llm/connection.rs
 +++ b/mimir/crates/mimir-cli/src/llm/connection.rs
 @@ -17,6 +17,8 @@ use mimir_types::MimirError;
@@ -40,15 +40,45 @@ index 6816d4ecd8..ee817be8e9 100644
  
  #[derive(Debug, Clone, PartialEq)]
  pub struct ConnectionDraft {
-@@ -735,6 +737,71 @@ pub async fn saved_default_connection_with_discovery<S: BuildHasher>(
+@@ -735,6 +737,101 @@ pub async fn saved_default_connection_with_discovery<S: BuildHasher>(
          .map(|connection| (Some(connection), warnings))
  }
  
++/// Reads the context window of the model a session is about to use, before the
++/// session's catalog takes the window over. Returns a notice when a local
++/// server leaves it unknown.
++pub(crate) async fn read_selected_context_window(
++    store: &crate::config::ConfigStore,
++    session_config: &mut crate::session::SessionConfig,
++    credentials: &HashMap<String, ProviderCredential>,
++    selected: Option<(&str, &str)>,
++) -> Option<String> {
++    let saved = session_config
++        .default_provider
++        .as_deref()
++        .zip(session_config.default_model.as_deref());
++    let selection = selected
++        .or(saved)
++        .map(|(provider, model)| (provider.to_string(), model.to_string()));
++    let (provider, model) = match selection {
++        Some(selection) => selection,
++        None if session_config
++            .custom_providers
++            .values()
++            .any(|provider| is_local_server(&provider.base_url)) =>
++        {
++            let first = first_available_connection(session_config, credentials)?;
++            (first.provider_id().to_string(), first.model().to_string())
++        }
++        None => return None,
++    };
++    read_local_context_window(store, session_config, credentials, &provider, &model).await
++}
++
 +/// Asks a local server which context window it runs the model with, unless the
 +/// person set one in models.json. A server can be restarted with another window
-+/// at any time, so a remembered answer is not enough. Returns a notice when the
-+/// window stays unknown.
-+pub(crate) async fn read_local_context_window(
++/// at any time, so a remembered answer is not enough.
++async fn read_local_context_window(
 +    store: &crate::config::ConfigStore,
 +    session_config: &mut crate::session::SessionConfig,
 +    credentials: &HashMap<String, ProviderCredential>,
@@ -112,7 +142,7 @@ index 6816d4ecd8..ee817be8e9 100644
  fn environment_default_model(entry: &ProviderSpec) -> Option<String> {
      let default_model = entry.default_model.trim();
      if !default_model.is_empty() && entry.model(default_model).is_some() {
-@@ -852,3 +919,109 @@ fn is_auth_error(error: &MimirError) -> bool {
+@@ -852,3 +949,109 @@ fn is_auth_error(error: &MimirError) -> bool {
              }
      )
  }
@@ -223,60 +253,138 @@ index 6816d4ecd8..ee817be8e9 100644
 +    }
 +}
 diff --git a/mimir/crates/mimir-cli/src/runtime/host.rs b/mimir/crates/mimir-cli/src/runtime/host.rs
-index 19b3c7eba3..9805c8bb47 100644
+index 19b3c7eba3..f4fedea9c3 100644
 --- a/mimir/crates/mimir-cli/src/runtime/host.rs
 +++ b/mimir/crates/mimir-cli/src/runtime/host.rs
-@@ -1764,7 +1764,7 @@ pub(crate) async fn resolve_default_connection(
-     credentials: &HashMap<String, ProviderCredential>,
- ) -> Result<(Option<Connection>, Vec<String>)> {
-     let cancellation = tokio_util::sync::CancellationToken::new();
--    let (saved, warnings) = connection::saved_default_connection_with_discovery(
-+    let (saved, mut warnings) = connection::saved_default_connection_with_discovery(
-         store,
-         session,
-         credentials,
-@@ -1772,12 +1772,24 @@ pub(crate) async fn resolve_default_connection(
-     )
-     .await
-     .map_err(|error| eyre!(error))?;
--    if let Some(connection) = saved {
--        return Ok((Some(connection), warnings));
--    }
--    resolve_connection(session, credentials)
--        .map(|connection| (connection, warnings))
--        .map_err(|error| eyre!(error))
-+    let connection = match saved {
-+        Some(connection) => Some(connection),
-+        None => resolve_connection(session, credentials).map_err(|error| eyre!(error))?,
-+    };
-+    let Some(selected) = &connection else {
-+        return Ok((None, warnings));
-+    };
-+    let (provider, model) = (
-+        selected.provider_id().to_string(),
-+        selected.model().to_string(),
-+    );
-+    warnings.extend(
-+        connection::read_local_context_window(store, session, credentials, &provider, &model).await,
-+    );
-+    // Resolved again with the window the server reported.
-+    let refreshed =
-+        connection::connection_for_saved_model(&provider, &model, session, credentials).ok();
-+    Ok((refreshed.or(connection), warnings))
- }
- 
- fn resolve_connection(
+@@ -632,6 +632,17 @@ impl SessionHost {
+                 .map_err(|error| eyre!(error))?;
+         }
+         let requested_connection = request.connection.take();
++        warnings.extend(
++            crate::llm::connection::read_selected_context_window(
++                config_store,
++                &mut request.session_config,
++                &credentials,
++                requested_connection
++                    .as_ref()
++                    .and_then(Connection::native_selection),
++            )
++            .await,
++        );
+         let mut model_provider_registrations = crate::llm::connection::prepare_session_catalog(
+             &mut request.session_config,
+             runtime.model_catalog.clone(),
+diff --git a/mimir/crates/mimir-cli/src/runtime/host/configuration.rs b/mimir/crates/mimir-cli/src/runtime/host/configuration.rs
+index 25c3fc3ef0..4eb7d95a02 100644
+--- a/mimir/crates/mimir-cli/src/runtime/host/configuration.rs
++++ b/mimir/crates/mimir-cli/src/runtime/host/configuration.rs
+@@ -99,6 +99,16 @@ impl SessionHost {
+         next_config.thinking_effort = effective.reasoning;
+         effective.apply_model_preferences(&mut next_config);
+         let (credentials, _) = runtime.config_store().load_auth();
++        if selected.is_some() {
++            // The session's start already told when the window is unknown.
++            let _ = crate::llm::connection::read_selected_context_window(
++                runtime.config_store(),
++                &mut next_config,
++                &credentials,
++                selected,
++            )
++            .await;
++        }
+         let next_model_provider_registrations = crate::llm::connection::prepare_session_catalog(
+             &mut next_config,
+             runtime.model_catalog.clone(),
 diff --git a/mimir/crates/mimir-cli/src/runtime/host/shutdown_outcome_tests.rs b/mimir/crates/mimir-cli/src/runtime/host/shutdown_outcome_tests.rs
-index 793455c04f..2017593d60 100644
+index 793455c04f..f5c62953bd 100644
 --- a/mimir/crates/mimir-cli/src/runtime/host/shutdown_outcome_tests.rs
 +++ b/mimir/crates/mimir-cli/src/runtime/host/shutdown_outcome_tests.rs
-@@ -3671,6 +3671,12 @@ async fn saved_branch_configuration_is_restored_before_use_and_follows_pending_i
-             let count = stream.read(&mut buffer).await.unwrap();
-             assert!(count > 0, "native request ended before its body arrived");
+@@ -3448,6 +3448,69 @@ async fn shared_resolver_discovers_live_explicit_default() {
+     server.await.expect("test server should finish");
+ }
+ 
++#[tokio::test]
++async fn a_session_runs_with_the_window_its_local_server_reports() {
++    use tokio::io::{AsyncReadExt, AsyncWriteExt};
++    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
++    let server = tokio::spawn(async move {
++        while let Ok((mut stream, _)) = listener.accept().await {
++            let _ = stream.read(&mut [0; 4096]).await;
++            let body = r#"{"data":[{"id":"model-a","meta":{"n_ctx":24576}}]}"#;
++            let answer = format!(
++                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
++                body.len()
++            );
++            let _ = stream.write_all(answer.as_bytes()).await;
++        }
++    });
++    let temp = tempfile::tempdir().unwrap();
++    let mut config = SessionConfig::with_id(temp.path(), "local-window");
++    config.dir = temp.path().join("sessions");
++    config.agent_dir = temp.path().join("agent");
++    let mut provider = test_provider("model-a");
++    provider.base_url = endpoint;
++    std::sync::Arc::make_mut(&mut provider.models)[0].context_window = None;
++    for saved_default in [true, false] {
++        let mut config = config.clone();
++        if saved_default {
++            config.default_provider = Some(provider.id.clone());
++            config.default_model = Some("model-a".to_string());
++        }
++        config
++            .custom_providers
++            .insert(provider.id.clone(), provider.clone());
++        let runtime = RuntimeHost::new(
++            ConfigStore::from_agent_dir(&config.agent_dir),
++            SessionFrontend::Headless,
++        );
++        let (attachment, warnings) = runtime
++            .open_controller(
++                SessionHostOpen {
++                    session_config: config,
++                    mode: SessionMode::Build,
++                    frontend: SessionFrontend::Headless,
++                    interactive: false,
++                    connection: None,
++                    resolve_default: true,
++                    mcp_servers: Vec::new(),
++                    require_trace: false,
++                    tool_extensions: mimir_tools::Extensions::default(),
++                },
++                false,
++            )
++            .await
++            .unwrap();
++        assert_eq!(
++            attachment.controller.context_window(),
++            24_576,
++            "saved default {saved_default}: {warnings:?}"
++        );
++        attachment.release().await.unwrap();
++    }
++    server.abort();
++}
++
+ #[tokio::test]
+ #[expect(
+     clippy::too_many_lines,
+@@ -3664,13 +3727,18 @@ async fn saved_branch_configuration_is_restored_before_use_and_follows_pending_i
+         Some("model-a")
+     );
+     let server = tokio::spawn(async move {
+-        let (mut stream, _) = mimir_test_support::accept_request(&listener).await;
++        let (mut stream, _) = listener.accept().await.unwrap();
+         let mut request = Vec::new();
+         let body = loop {
+             let mut buffer = [0; 4096];
+-            let count = stream.read(&mut buffer).await.unwrap();
+-            assert!(count > 0, "native request ended before its body arrived");
++            let count = stream.read(&mut buffer).await.unwrap_or(0);
              request.extend_from_slice(&buffer[..count]);
-+            if request.starts_with(b"GET ") {
-+                // The refresh asked for the model's context window and gave up.
-+                (stream, _) = mimir_test_support::accept_request(&listener).await;
++            if count == 0 || request.starts_with(b"GET ") {
++                // A port probe, or a question for the context window that gave up.
++                (stream, _) = listener.accept().await.unwrap();
 +                request.clear();
 +                continue;
 +            }

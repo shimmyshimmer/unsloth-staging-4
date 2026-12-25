@@ -632,6 +632,17 @@ impl SessionHost {
                 .map_err(|error| eyre!(error))?;
         }
         let requested_connection = request.connection.take();
+        warnings.extend(
+            crate::llm::connection::read_selected_context_window(
+                config_store,
+                &mut request.session_config,
+                &credentials,
+                requested_connection
+                    .as_ref()
+                    .and_then(Connection::native_selection),
+            )
+            .await,
+        );
         let mut model_provider_registrations = crate::llm::connection::prepare_session_catalog(
             &mut request.session_config,
             runtime.model_catalog.clone(),
@@ -1766,7 +1777,7 @@ pub(crate) async fn resolve_default_connection(
     credentials: &HashMap<String, ProviderCredential>,
 ) -> Result<(Option<Connection>, Vec<String>)> {
     let cancellation = tokio_util::sync::CancellationToken::new();
-    let (saved, mut warnings) = connection::saved_default_connection_with_discovery(
+    let (saved, warnings) = connection::saved_default_connection_with_discovery(
         store,
         session,
         credentials,
@@ -1774,24 +1785,12 @@ pub(crate) async fn resolve_default_connection(
     )
     .await
     .map_err(|error| eyre!(error))?;
-    let connection = match saved {
-        Some(connection) => Some(connection),
-        None => resolve_connection(session, credentials).map_err(|error| eyre!(error))?,
-    };
-    let Some(selected) = &connection else {
-        return Ok((None, warnings));
-    };
-    let (provider, model) = (
-        selected.provider_id().to_string(),
-        selected.model().to_string(),
-    );
-    warnings.extend(
-        connection::read_local_context_window(store, session, credentials, &provider, &model).await,
-    );
-    // Resolved again with the window the server reported.
-    let refreshed =
-        connection::connection_for_saved_model(&provider, &model, session, credentials).ok();
-    Ok((refreshed.or(connection), warnings))
+    if let Some(connection) = saved {
+        return Ok((Some(connection), warnings));
+    }
+    resolve_connection(session, credentials)
+        .map(|connection| (connection, warnings))
+        .map_err(|error| eyre!(error))
 }
 
 fn resolve_connection(

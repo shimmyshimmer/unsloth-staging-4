@@ -3449,6 +3449,69 @@ async fn shared_resolver_discovers_live_explicit_default() {
 }
 
 #[tokio::test]
+async fn a_session_runs_with_the_window_its_local_server_reports() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let _ = stream.read(&mut [0; 4096]).await;
+            let body = r#"{"data":[{"id":"model-a","meta":{"n_ctx":24576}}]}"#;
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(answer.as_bytes()).await;
+        }
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = SessionConfig::with_id(temp.path(), "local-window");
+    config.dir = temp.path().join("sessions");
+    config.agent_dir = temp.path().join("agent");
+    let mut provider = test_provider("model-a");
+    provider.base_url = endpoint;
+    std::sync::Arc::make_mut(&mut provider.models)[0].context_window = None;
+    for saved_default in [true, false] {
+        let mut config = config.clone();
+        if saved_default {
+            config.default_provider = Some(provider.id.clone());
+            config.default_model = Some("model-a".to_string());
+        }
+        config
+            .custom_providers
+            .insert(provider.id.clone(), provider.clone());
+        let runtime = RuntimeHost::new(
+            ConfigStore::from_agent_dir(&config.agent_dir),
+            SessionFrontend::Headless,
+        );
+        let (attachment, warnings) = runtime
+            .open_controller(
+                SessionHostOpen {
+                    session_config: config,
+                    mode: SessionMode::Build,
+                    frontend: SessionFrontend::Headless,
+                    interactive: false,
+                    connection: None,
+                    resolve_default: true,
+                    mcp_servers: Vec::new(),
+                    require_trace: false,
+                    tool_extensions: mimir_tools::Extensions::default(),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            attachment.controller.context_window(),
+            24_576,
+            "saved default {saved_default}: {warnings:?}"
+        );
+        attachment.release().await.unwrap();
+    }
+    server.abort();
+}
+
+#[tokio::test]
 #[expect(
     clippy::too_many_lines,
     reason = "exercise configuration restoration across cold open, navigation, and a concurrent selection"
@@ -3664,16 +3727,15 @@ async fn saved_branch_configuration_is_restored_before_use_and_follows_pending_i
         Some("model-a")
     );
     let server = tokio::spawn(async move {
-        let (mut stream, _) = mimir_test_support::accept_request(&listener).await;
+        let (mut stream, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
         let body = loop {
             let mut buffer = [0; 4096];
-            let count = stream.read(&mut buffer).await.unwrap();
-            assert!(count > 0, "native request ended before its body arrived");
+            let count = stream.read(&mut buffer).await.unwrap_or(0);
             request.extend_from_slice(&buffer[..count]);
-            if request.starts_with(b"GET ") {
-                // The refresh asked for the model's context window and gave up.
-                (stream, _) = mimir_test_support::accept_request(&listener).await;
+            if count == 0 || request.starts_with(b"GET ") {
+                // A port probe, or a question for the context window that gave up.
+                (stream, _) = listener.accept().await.unwrap();
                 request.clear();
                 continue;
             }
