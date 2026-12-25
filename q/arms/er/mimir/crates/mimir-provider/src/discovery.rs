@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+// Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+//! Sparse metadata advertised for an exact upstream request ID.
+
+use serde::{Deserialize, Serialize};
+
+/// One model advertised by a provider's listing endpoint.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredModel {
+    /// Exact upstream model ID, never rewritten or normalized.
+    pub id: String,
+    /// Absent fields inherit metadata; explicit false or text-only values do not.
+    #[serde(default)]
+    pub metadata: DiscoveredModelMetadata,
+}
+
+/// Discovery does not infer accepted reasoning controls from capability flags.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredModelMetadata {
+    /// Display name the provider gives the model.
+    pub name: Option<String>,
+    /// Provider ranking, lowest first, when the listing orders its models.
+    pub rank: Option<u32>,
+    /// Reasoning effort labels the provider declares for the model.
+    pub reasoning_efforts: Option<Vec<String>>,
+    pub context_length: Option<u64>,
+    pub max_input_tokens: Option<u64>,
+    pub max_output_tokens: Option<u64>,
+    pub input_modalities: Option<Vec<String>>,
+    pub output_modalities: Option<Vec<String>>,
+    pub reasoning: Option<bool>,
+    pub tool_call: Option<bool>,
+}
+
+impl DiscoveredModelMetadata {
+    #[must_use]
+    pub fn vision(&self) -> Option<bool> {
+        self.input_modalities
+            .as_ref()
+            .map(|modalities| modalities.iter().any(|modality| modality == "image"))
+    }
+
+    #[must_use]
+    pub fn max_output_tokens_u32(&self) -> Option<u32> {
+        self.max_output_tokens
+            .and_then(|value| u32::try_from(value).ok())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct WireModelEntry {
+    id: String,
+    #[serde(flatten)]
+    fields: serde_json::Map<String, serde_json::Value>,
+}
+
+pub(crate) fn is_llama_server(entry: &WireModelEntry) -> bool {
+    entry
+        .fields
+        .get("owned_by")
+        .is_some_and(|owner| owner == "llamacpp")
+}
+
+pub(crate) fn parse_discovered_models(data: Vec<WireModelEntry>) -> Vec<DiscoveredModel> {
+    let mut models = data
+        .into_iter()
+        .filter_map(|entry| {
+            if entry.id.trim().is_empty() {
+                return None;
+            }
+            let fields = serde_json::Value::Object(entry.fields);
+            let number = |paths: &[&str]| {
+                paths
+                    .iter()
+                    .find_map(|path| fields.pointer(path).and_then(serde_json::Value::as_u64))
+            };
+            let modalities = |paths: &[&str]| {
+                paths.iter().find_map(|path| {
+                    let values = fields.pointer(path)?.as_array()?;
+                    values
+                        .iter()
+                        .map(|value| value.as_str().map(str::to_string))
+                        .collect::<Option<Vec<_>>>()
+                })
+            };
+            Some(DiscoveredModel {
+                id: entry.id,
+                metadata: DiscoveredModelMetadata {
+                    name: None,
+                    rank: None,
+                    reasoning_efforts: None,
+                    // llama-server reports the context of one slot as `meta.n_ctx`,
+                    // vLLM and SGLang as `max_model_len`.
+                    context_length: number(&[
+                        "/context_length",
+                        "/limit/context",
+                        "/meta/n_ctx",
+                        "/max_model_len",
+                    ])
+                    .filter(|tokens| *tokens > 0),
+                    max_input_tokens: number(&["/max_input_tokens", "/limit/input"]),
+                    max_output_tokens: number(&[
+                        "/max_output_tokens",
+                        "/top_provider/max_completion_tokens",
+                        "/limit/output",
+                    ]),
+                    input_modalities: modalities(&[
+                        "/architecture/input_modalities",
+                        "/modalities/input",
+                        "/input",
+                    ]),
+                    output_modalities: modalities(&[
+                        "/architecture/output_modalities",
+                        "/modalities/output",
+                    ]),
+                    reasoning: fields.get("reasoning").and_then(serde_json::Value::as_bool),
+                    tool_call: fields
+                        .get("tool_call")
+                        .or_else(|| fields.get("toolCall"))
+                        .and_then(serde_json::Value::as_bool),
+                },
+            })
+        })
+        .collect::<Vec<_>>();
+    models.sort_by(|a, b| a.id.cmp(&b.id));
+    models.dedup_by(|a, b| a.id == b.id);
+    models
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_servers_report_the_context_they_run_with() {
+        for (entry, expected) in [
+            (
+                serde_json::json!({"id": "m", "meta": {"n_ctx": 32768, "n_ctx_train": 262_144}}),
+                Some(32_768),
+            ),
+            (
+                serde_json::json!({"id": "m", "max_model_len": 40960}),
+                Some(40_960),
+            ),
+            (serde_json::json!({"id": "m", "meta": {"n_ctx": 0}}), None),
+            (serde_json::json!({"id": "m", "meta": null}), None),
+            (
+                serde_json::json!({"id": "m", "context_length": 8192, "max_model_len": 4096}),
+                Some(8_192),
+            ),
+        ] {
+            let models = parse_discovered_models(vec![serde_json::from_value(entry).unwrap()]);
+            assert_eq!(models[0].metadata.context_length, expected);
+        }
+    }
+}

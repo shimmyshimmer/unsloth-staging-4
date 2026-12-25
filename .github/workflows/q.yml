@@ -34,7 +34,7 @@ jobs:
       - run: cargo test --locked -p mimir-agent --no-fail-fast -- --nocapture 2>&1 | tee "$RUNNER_TEMP/test.txt" | grep -E '^test result|FAILED|failed|panicked|^error|results:' ; exit ${PIPESTATUS[0]}
         working-directory: q/arms/${{ matrix.arm }}/mimir
       - if: always()
-        run: for i in $(seq 12); do cargo test --locked -p mimir-agent --lib 2>/dev/null | grep -E '^test .*FAILED'; done | sort | uniq -c | sed 's/^/REPEAT12 /' | tee -a "$RUNNER_TEMP/test.txt"
+        run: set +e +o pipefail; for i in $(seq 12); do cargo test --locked -p mimir-agent --lib 2>/dev/null | grep -E '^test .*FAILED'; done | sort | uniq -c | sed 's/^/REPEAT12 /' | tee -a "$RUNNER_TEMP/test.txt"
         working-directory: q/arms/${{ matrix.arm }}/mimir
       - if: always()
         run: cargo clippy --locked -p mimir-agent --all-targets --no-deps -- -D warnings -A clippy::doc_markdown; a=$?; cargo fmt --all --check && exit $a
