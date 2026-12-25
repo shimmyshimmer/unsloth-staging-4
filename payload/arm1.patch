@@ -1,0 +1,1029 @@
+diff --git a/tests/test_fp8_lora_names_original_fsdp2_gloo.py b/tests/test_fp8_lora_names_original_fsdp2_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..58c00c1cfa764f6f8336e3950aed86e03c3d6785
+--- /dev/null
++++ b/tests/test_fp8_lora_names_original_fsdp2_gloo.py
+@@ -0,0 +1,92 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++"""An FSDP2 save of a LoRA trained with `load_in_fp8` names the original model too (two gloo ranks on the CPU). FSDP2,
++tensor, expert and pipeline parallel saves all write the adapter through PeftModel.save_pretrained."""
++
++import json
++import os
++
++import pytest
++
++COPY_NAME = "tiny-fp8-block-0123456789ab"
++
++
++def _rank(rank, port, copy, folder, out):
++    # The parent may have picked the GPU route for itself.
++    for name in ("UNSLOTH_DISABLE_CPU_FALLBACK", "UNSLOTH_FORCE_GPU_PATH", "UNSLOTH_IS_PRESENT"):
++        os.environ.pop(name, None)
++    os.environ.update(
++        CUDA_VISIBLE_DEVICES = "",
++        MASTER_ADDR = "127.0.0.1",
++        MASTER_PORT = str(port),
++        RANK = str(rank),
++        LOCAL_RANK = str(rank),
++        WORLD_SIZE = "2",
++        UNSLOTH_FSDP2 = "1",
++        UNSLOTH_FORCE_CPU = "1",
++    )
++    import traceback
++
++    try:
++        import torch
++        import torch.distributed as dist
++
++        import unsloth  # noqa: F401  (before transformers and peft)
++        from peft import LoraConfig, get_peft_model
++        from transformers import LlamaForCausalLM
++
++        from unsloth._fp8_adapter import record_fp8_source
++        from unsloth.models import fsdp2_native as native
++        from unsloth.models._utils import save_lora_adapter
++
++        dist.init_process_group("gloo", rank = rank, world_size = 2)
++        model = LlamaForCausalLM.from_pretrained(copy)
++        record_fp8_source(model, copy)
++        model = get_peft_model(model, LoraConfig(r = 2, target_modules = ["q_proj"]))
++        model = native.shard_model(model, native.FSDP2Config(param_dtype = torch.float32))
++        sharded = any(c.__name__ == "FSDPModule" for m in model.modules() for c in type(m).__mro__)
++        save_lora_adapter(model, folder)
++        dist.barrier()
++        dist.destroy_process_group()
++        out.put((rank, "ok" if sharded else "not sharded"))
++    except Exception:
++        out.put((rank, traceback.format_exc()))
++
++
++def test_an_fsdp2_save_names_the_original(tmp_path):
++    pytest.importorskip("peft")
++    import torch.multiprocessing as mp
++    from transformers import LlamaConfig, LlamaForCausalLM
++
++    from tests._rendezvous_port import free_port
++
++    copy = tmp_path / "unsloth-fp8-1000" / COPY_NAME
++    config = LlamaConfig(
++        vocab_size = 64,
++        hidden_size = 16,
++        intermediate_size = 32,
++        num_hidden_layers = 1,
++        num_attention_heads = 2,
++        num_key_value_heads = 2,
++    )
++    LlamaForCausalLM(config).save_pretrained(copy)
++    source = {"model_name": "org/tiny", "revision": "v1.0"}
++    (copy / "unsloth_fp8_source.json").write_text(json.dumps(source))
++
++    context = mp.get_context("spawn")
++    out, port, folder = context.Queue(), free_port(), tmp_path / "lora"
++    ranks = [
++        context.Process(target = _rank, args = (r, port, str(copy), str(folder), out)) for r in range(2)
++    ]
++    for process in ranks:
++        process.start()
++    results = dict(out.get(timeout = 300) for _ in ranks)
++    for process in ranks:
++        process.join(timeout = 60)
++    assert results == {0: "ok", 1: "ok"}, results
++    saved = json.loads((folder / "adapter_config.json").read_text())
++    assert (saved["base_model_name_or_path"], saved["revision"]) == ("org/tiny", "v1.0")
++    assert json.loads((folder / "unsloth_base_precision.json").read_text()) == {
++        "load_in_fp8": "block",
++        **source,
++    }
++    assert str(copy) not in (folder / "README.md").read_text(encoding = "utf-8")
+diff --git a/tests/test_fp8_lora_names_original_model.py b/tests/test_fp8_lora_names_original_model.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c110b4ad0e7211b3864c6d506b252136d2c637f1
+--- /dev/null
++++ b/tests/test_fp8_lora_names_original_model.py
+@@ -0,0 +1,388 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++"""`load_in_fp8` trains a LoRA on a temporary FP8 copy of the model. The saved adapter must name the original model, or
++it loads on no other machine and not after the temp folder is emptied; unsloth_base_precision.json beside it says how the base was
++converted. Adapters saved before that load through the copy's record, or stop with the fix. The copies here are plain
++tiny checkpoints: no FP8 hardware, no download."""
++
++from __future__ import annotations
++
++import functools
++import json
++import os
++import types
++
++import pytest
++
++pytest.importorskip("peft")
++loader = pytest.importorskip("unsloth.models.loader")
++
++from unsloth import _fp8_adapter as fp8  # noqa: E402
++
++COPY_NAME = "tiny-fp8-block-0123456789ab"
++
++
++def _tiny(folder):
++    from transformers import LlamaConfig, LlamaForCausalLM
++    config = LlamaConfig(
++        vocab_size = 64,
++        hidden_size = 16,
++        intermediate_size = 32,
++        num_hidden_layers = 1,
++        num_attention_heads = 2,
++        num_key_value_heads = 2,
++    )
++    LlamaForCausalLM(config).save_pretrained(folder)
++
++
++def _copy(
++    folder,
++    revision = None,
++    source = "org/tiny",
++):
++    copy = folder / "unsloth-fp8-1000" / COPY_NAME
++    _tiny(copy)
++    (copy / fp8.FP8_SOURCE_FILE).write_text(
++        json.dumps({"model_name": source, "revision": revision})
++    )
++    return str(copy)
++
++
++def _lora(copy, adapter = "default"):
++    from peft import LoraConfig, get_peft_model
++    from transformers import LlamaForCausalLM
++
++    model = LlamaForCausalLM.from_pretrained(copy)
++    fp8.record_fp8_source(model, copy)
++    config = LoraConfig(r = 2, target_modules = ["q_proj"], task_type = "CAUSAL_LM")
++    return get_peft_model(model, config, adapter_name = adapter)
++
++
++def _check(
++    folder,
++    copy,
++    revision = None,
++):
++    config = json.loads((folder / "adapter_config.json").read_text())
++    assert (config["base_model_name_or_path"], config["revision"]) == ("org/tiny", revision)
++    note = json.loads((folder / fp8.ADAPTER_BASE_RECORD).read_text())
++    assert note == {"load_in_fp8": "block", "model_name": "org/tiny", "revision": revision}
++    for path in folder.rglob("*"):
++        if path.suffix in (".json", ".md"):
++            assert copy not in path.read_text(encoding = "utf-8"), path
++
++
++@pytest.mark.parametrize("revision", [None, "v1.0"])
++def test_a_saved_adapter_names_the_original(tmp_path, revision):
++    copy = _copy(tmp_path, revision)
++    model = _lora(copy)
++    model.save_pretrained(tmp_path / "lora")
++    _check(tmp_path / "lora", copy, revision)
++    assert "base_model: org/tiny" in (tmp_path / "lora" / "README.md").read_text()
++    # save_pretrained_merged finds the 16-bit weights and their revision through the copy.
++    assert model.config._name_or_path == copy
++
++
++def test_the_copy_may_be_gone_when_the_adapter_is_saved(tmp_path):
++    import shutil
++
++    copy = _copy(tmp_path)
++    model = _lora(copy)
++    shutil.rmtree(copy)
++    model.save_pretrained(tmp_path / "lora")
++    _check(tmp_path / "lora", copy)
++
++
++def test_save_lora_and_named_adapters(tmp_path):
++    from unsloth.models._utils import save_lora_adapter
++
++    copy = _copy(tmp_path)
++    functools.partial(save_lora_adapter, _lora(copy))(tmp_path / "save_lora")
++    _check(tmp_path / "save_lora", copy)
++    _lora(copy, adapter = "mine").save_pretrained(str(tmp_path / "named"))
++    _check(tmp_path / "named" / "mine", copy)
++
++
++def test_other_ranks_write_nothing(tmp_path):
++    copy = _copy(tmp_path)
++    (tmp_path / "rank1").mkdir()
++    _lora(copy).save_pretrained(tmp_path / "rank1", is_main_process = False)
++    assert not (tmp_path / "rank1" / fp8.ADAPTER_BASE_RECORD).exists()
++
++
++def _train(
++    model,
++    folder,
++    steps,
++    resume = None,
++):
++    import torch
++    from transformers import Trainer, TrainingArguments
++
++    rows = [{"input_ids": torch.arange(8), "labels": torch.arange(8)} for _ in range(4)]
++    args = TrainingArguments(
++        output_dir = str(folder),
++        max_steps = steps,
++        save_steps = 1,
++        per_device_train_batch_size = 1,
++        report_to = [],
++        use_cpu = True,
++    )
++    trainer = Trainer(model = model, args = args, train_dataset = rows)
++    # Trainer's own loop: Unsloth replaces it on the class for GPU models.
++    trainer.train(resume_from_checkpoint = resume)
++    return trainer
++
++
++def test_checkpoints_name_the_original_and_resume(tmp_path):
++    copy = _copy(tmp_path)
++    _train(_lora(copy), tmp_path / "out", 1)
++    _check(tmp_path / "out" / "checkpoint-1", copy)
++    trainer = _train(
++        _lora(copy), tmp_path / "out", 2, resume = str(tmp_path / "out" / "checkpoint-1")
++    )
++    assert trainer.state.global_step == 2
++    _check(tmp_path / "out" / "checkpoint-2", copy)
++
++
++def test_push_to_hub_uploads_the_original_name_and_the_note(tmp_path, monkeypatch):
++    import huggingface_hub
++    import transformers.utils.hub as hub
++
++    copy, sent = _copy(tmp_path), {}
++    # Nothing here may reach the Hub, whatever route this Transformers takes.
++    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_OFFLINE", True)
++    created = lambda *_a, **_k: types.SimpleNamespace(repo_id = "some-org/lora")
++    monkeypatch.setattr(huggingface_hub.HfApi, "create_repo", created)
++    monkeypatch.setattr(hub, "create_repo", created, raising = False)
++    card = huggingface_hub.ModelCard("---\nlibrary_name: transformers\n---\n")
++    monkeypatch.setattr(hub, "create_and_tag_model_card", lambda *_a, **_k: card)
++
++    def upload(self, working_dir, *_a, **_k):
++        for name in os.listdir(working_dir):
++            if name.endswith((".json", ".md")):
++                with open(os.path.join(working_dir, name), encoding = "utf-8") as f:
++                    sent[name] = f.read()
++
++    model = _lora(copy)
++    monkeypatch.setattr(type(model), "_upload_modified_files", upload)
++    model.push_to_hub("some-org/lora")
++    assert fp8.ADAPTER_BASE_RECORD in sent
++    assert json.loads(sent["adapter_config.json"])["base_model_name_or_path"] == "org/tiny"
++    assert not [name for name, text in sent.items() if copy in text]
++
++
++def test_the_hub_accepts_the_saved_model_card(tmp_path):
++    """It refuses a card whose base_model is no repo id, and with it the upload of the folder."""
++    from huggingface_hub import ModelCard
++    from huggingface_hub.utils import validate_repo_id
++
++    _lora(_copy(tmp_path)).save_pretrained(tmp_path / "lora")
++    validate_repo_id(ModelCard.load(tmp_path / "lora" / "README.md").data.base_model)
++
++
++def test_a_local_model_is_named_by_its_own_folder(tmp_path):
++    source = str(tmp_path / "my model")
++    copy = _copy(tmp_path, source = source)
++    _lora(copy).save_pretrained(tmp_path / "lora")
++    assert (
++        json.loads((tmp_path / "lora" / "adapter_config.json").read_text())[
++            "base_model_name_or_path"
++        ]
++        == source
++    )
++    assert copy not in (tmp_path / "lora" / "README.md").read_text()
++
++
++@pytest.mark.parametrize("part", ["whole model", "text model"])
++def test_vision_models_and_a_lora_on_their_text_model(tmp_path, part):
++    import sys
++
++    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++    import _tiny_mm
++    from peft import LoraConfig, get_peft_model
++
++    from unsloth.models.vision import _carry_loader_state_to_core
++
++    copy = _copy(tmp_path)
++    model = _tiny_mm.build("gemma3", layers = 1, lora = False)
++    model.config._name_or_path = model.name_or_path = copy
++    fp8.record_fp8_source(model, copy)
++    if part == "text model":
++        core = model.model.language_model
++        _carry_loader_state_to_core(model, core, "model.language_model")
++        model = core
++    config = LoraConfig(r = 2, target_modules = ["q_proj"])
++    get_peft_model(model, config).save_pretrained(tmp_path / "lora")
++    _check(tmp_path / "lora", copy)
++
++
++def test_gguf_exports_see_the_original(tmp_path):
++    from unsloth.save import _lora_base_model_id
++    assert _lora_base_model_id(_lora(_copy(tmp_path))) == "org/tiny"
++
++
++def test_a_plain_adapter_is_untouched_and_replaces_an_old_note(tmp_path):
++    from peft import LoraConfig, get_peft_model
++    from transformers import LlamaForCausalLM
++
++    _lora(_copy(tmp_path)).save_pretrained(tmp_path / "lora")
++    plain = str(tmp_path / "plain")
++    _tiny(plain)
++    config = LoraConfig(r = 2, target_modules = ["q_proj"], task_type = "CAUSAL_LM")
++    get_peft_model(LlamaForCausalLM.from_pretrained(plain), config).save_pretrained(
++        tmp_path / "lora"
++    )
++    saved = json.loads((tmp_path / "lora" / "adapter_config.json").read_text())
++    assert saved["base_model_name_or_path"] == plain
++    assert not (tmp_path / "lora" / fp8.ADAPTER_BASE_RECORD).exists()
++
++
++@pytest.mark.parametrize(
++    "base",
++    [
++        "/tmp/unsloth-fp8-1000/tiny-fp8-row-0123456789ab",
++        "/tmp/unsloth-fp8-1000/tiny-fp8-row-0123456789ab-rev-v1_0-0123456789ab-text-only",
++        "/tmp/tiny-fp8-row",  # before the per-user folder
++        "C:\\Users\\me\\AppData\\Local\\unsloth\\fp8-cache\\tiny-fp8-row-0123456789ab",
++    ],
++)
++def test_a_copy_that_is_gone_names_the_fix(base):
++    with pytest.raises(ValueError) as error:
++        fp8.resolve_adapter_fp8_base("me/lora", base)
++    for text in ("base_model_name_or_path", "unsloth/tiny", "load_in_fp8 = True", "me/lora"):
++        assert text in str(error.value)
++
++
++@pytest.mark.parametrize("cached", [False, True])
++def test_the_message_names_the_model_when_the_copy_tells(monkeypatch, tmp_path, cached):
++    import hashlib
++
++    model = "some-org/my--model" if cached else "Qwen/Qwen3-1.7B-Base"
++    if cached:
++        monkeypatch.setattr("huggingface_hub.constants.HF_HUB_CACHE", str(tmp_path))
++        (tmp_path / "models--some-org--my--model").mkdir()
++        (tmp_path / "models--other--my--model").mkdir()
++    digest = hashlib.sha256(model.encode()).hexdigest()[:12]
++    base = f"/tmp/unsloth-fp8-1000/{model.split('/')[1]}-fp8-row-{digest}"
++    with pytest.raises(ValueError, match = f'to "{model}", the model it was trained on'):
++        fp8.resolve_adapter_fp8_base("me/lora", base)
++
++
++@pytest.mark.parametrize(
++    "base", [None, "org/tiny", "org/tiny-fp8-row", "/data/tiny", "unsloth/Qwen3-8B-FP8"]
++)
++def test_other_bases_are_left_alone(base):
++    assert fp8.resolve_adapter_fp8_base("me/lora", base) is None
++
++
++class _Reached(Exception):
++    pass
++
++
++def _saved(
++    tmp_path,
++    base,
++    note = None,
++):
++    folder = tmp_path / "adapter"
++    folder.mkdir()
++    config = {
++        "peft_type": "LORA",
++        "base_model_name_or_path": base,
++        "r": 2,
++        "target_modules": ["q_proj"],
++    }
++    (folder / "adapter_config.json").write_text(json.dumps(config))
++    if note is not None:
++        (folder / fp8.ADAPTER_BASE_RECORD).write_text(json.dumps(note))
++    return str(folder)
++
++
++def _load(monkeypatch, entry, adapter, **flags):
++    calls = []
++
++    def convert(name, mode, **kwargs):
++        calls.append((name, mode, kwargs["revision"]))
++        assert kwargs["text_only"] == bool(flags.get("text_only"))
++        raise _Reached()
++
++    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
++    monkeypatch.setattr(loader, "get_model_name", lambda name, *_a, **_k: name)
++    monkeypatch.setattr(
++        loader,
++        "_get_fp8_mode_and_check_settings",
++        lambda want, *a, **k: "row" if want is True else want,
++    )
++    monkeypatch.setattr(loader, "_offline_quantize_to_fp8", convert)
++    try:
++        getattr(loader, entry).from_pretrained(adapter, fast_inference = False, **flags)
++    except _Reached:
++        pass
++    return calls
++
++
++ENTRIES = pytest.mark.parametrize("entry", ["FastLanguageModel", "FastModel"])
++
++
++@ENTRIES
++@pytest.mark.parametrize(
++    "trained, asked, mode",
++    [("block", True, "block"), (True, True, "row"), (True, "block", "block")],
++)
++def test_a_reload_converts_the_original_again(monkeypatch, tmp_path, entry, trained, asked, mode):
++    base = str(tmp_path / "base")
++    _tiny(base)
++    note = {"load_in_fp8": trained, "model_name": base, "revision": "v1.0"}
++    adapter = _saved(tmp_path, base, note)
++    calls = _load(monkeypatch, entry, adapter, load_in_4bit = False, load_in_fp8 = asked)
++    assert calls == [(base, mode, "v1.0")]
++
++
++@ENTRIES
++def test_a_reload_in_another_precision_says_how_to_get_fp8(monkeypatch, tmp_path, entry, capsys):
++    base = str(tmp_path / "base")
++    _tiny(base)
++    adapter = _saved(tmp_path, base, {"load_in_fp8": True, "model_name": base, "revision": None})
++
++    def stop(name, *_a, **_k):  # right after the base is chosen
++        if name == base:
++            raise _Reached()
++        return False
++
++    monkeypatch.setattr(loader, "bf16_repo_loads_16bit", stop)
++    assert _load(monkeypatch, entry, adapter) == []
++    assert "load_in_4bit = False, load_in_fp8 = True" in capsys.readouterr().out
++
++
++@ENTRIES
++def test_text_only_reaches_the_conversion(monkeypatch, tmp_path, entry):
++    base = str(tmp_path / "base")
++    _tiny(base)
++    note = {"load_in_fp8": True, "model_name": base, "revision": None}
++    flags = {"load_in_4bit": False, "load_in_fp8": True, "text_only": True}
++    assert _load(monkeypatch, entry, _saved(tmp_path, base, note), **flags) == [(base, "row", None)]
++
++
++@ENTRIES
++def test_a_16bit_adapter_reloads_in_fp8_when_asked(monkeypatch, tmp_path, entry):
++    base = str(tmp_path / "base")
++    _tiny(base)
++    calls = _load(monkeypatch, entry, _saved(tmp_path, base), load_in_4bit = False, load_in_fp8 = True)
++    assert calls == [(base, "row", None)]
++
++
++@ENTRIES
++def test_an_older_adapter_loads_through_the_record_of_the_copy(monkeypatch, tmp_path, entry):
++    base = str(tmp_path / "base")
++    _tiny(base)
++    adapter = _saved(tmp_path, _copy(tmp_path, "v1.0", source = base))
++    calls = _load(monkeypatch, entry, adapter, load_in_4bit = False, load_in_fp8 = True)
++    assert calls == [(base, "block", "v1.0")]
++
++
++@ENTRIES
++@pytest.mark.parametrize("flags", [{}, {"load_in_4bit": False, "load_in_fp8": True}])
++def test_both_loaders_name_the_fix_when_the_copy_is_gone(monkeypatch, tmp_path, entry, flags):
++    adapter = _saved(tmp_path, f"/tmp/unsloth-fp8-1000/{COPY_NAME}")
++    with pytest.raises(ValueError, match = "base_model_name_or_path"):
++        _load(monkeypatch, entry, adapter, **flags)
+diff --git a/unsloth/_cpu_init.py b/unsloth/_cpu_init.py
+index 65bb6322aa313ef88c61a07c010f27cfec63458b..ad46cc48cbf8d4a61a52b5235551f29264bd00cd 100644
+--- a/unsloth/_cpu_init.py
++++ b/unsloth/_cpu_init.py
+@@ -259,6 +259,11 @@ def _cpu_adapter_info(lora_init, args, kwargs):
+             return False, None
+     if local:
+         name = os.path.join(name, hub.pop("subfolder", ""))
++    from ._fp8_adapter import resolve_adapter_fp8_base
++    from ._gguf_load import adapter_base
++
++    # Only for its message: a base that was a temporary FP8 copy and is gone.
++    resolve_adapter_fp8_base(name, adapter_base(name) if base is None else base[0])
+     return lora_init.adapter_used_fast_pissa(name, token = token, revision = revision, **hub), base
+ 
+ 
+diff --git a/unsloth/_fp8_adapter.py b/unsloth/_fp8_adapter.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef2b045c26824d19c52166044b78e71007b005ec
+--- /dev/null
++++ b/unsloth/_fp8_adapter.py
+@@ -0,0 +1,199 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++"""The base a `load_in_fp8` LoRA names. Unsloth converts a 16-bit model into a temporary FP8 copy and trains on that
++copy, so without this a saved adapter named the copy's folder and only loaded on the same machine, until the folder was
++emptied. Saved adapters name the original model, and ADAPTER_BASE_RECORD beside them says how it was converted."""
++
++import functools
++import hashlib
++import inspect
++import json
++import os
++import re
++
++__all__ = [
++    "ADAPTER_BASE_RECORD",
++    "FP8_SOURCE_FILE",
++    "fp8_copy_source",
++    "original_model_name",
++    "point_adapters_at_original",
++    "record_fp8_source",
++    "resolve_adapter_fp8_base",
++]
++
++# Inside the FP8 copy: {"model_name", "revision"} of the 16-bit model.
++FP8_SOURCE_FILE = "unsloth_fp8_source.json"
++# Beside a saved adapter: {"load_in_fp8": true (per row) | "block", "model_name", "revision"}, the values to pass to
++# from_pretrained. Unsloth Studio also writes {"load_in_4bit": "nvfp4" | "mxfp4", ...}, which nothing here reads.
++# A separate file, because PEFT warns about unknown keys inside adapter_config.json.
++ADAPTER_BASE_RECORD = "unsloth_base_precision.json"
++
++_MODEL_ATTR = "_unsloth_fp8_source"
++_MARK = "_unsloth_adapter_fp8_record"
++# <name>-fp8-<mode>[-<hash>][-rev-<revision>][-text-only], as _offline_quantize_to_fp8 names its copies (the hash came
++# with the per-user folder; older copies sit in the temp folder itself).
++_COPY_NAME = re.compile(
++    r"^(?P<name>.+)-fp8-(?P<mode>row|block)(?:-(?P<hash>[0-9a-f]{12}))?(?:-rev-[^\\/]+)?(?:-text-only)?$"
++)
++
++
++def _copy_name(path):
++    path = str(path)
++    absolute = path.startswith(("/", "\\")) or re.match(r"[A-Za-z]:[\\/]", path)
++    return _COPY_NAME.match(re.split(r"[\\/]", path.rstrip("\\/"))[-1]) if absolute else None
++
++
++def _load_in_fp8(name):
++    return "block" if name is not None and name["mode"] == "block" else True
++
++
++def _read(path):
++    try:
++        with open(path, encoding = "utf-8") as f:
++            record = json.load(f)
++    except (OSError, ValueError):
++        return None
++    return record if isinstance(record, dict) and record.get("model_name") else None
++
++
++def fp8_copy_source(path):
++    """{"load_in_fp8", "model_name", "revision", "copy"} of the model an FP8 copy was converted from, else None."""
++    if not isinstance(path, (str, os.PathLike)) or not os.path.isdir(path):
++        return None
++    record = _read(os.path.join(path, FP8_SOURCE_FILE))
++    if record is None:
++        return None
++    return {
++        "load_in_fp8": _load_in_fp8(_copy_name(os.path.abspath(path))),
++        "model_name": record["model_name"],
++        "revision": record.get("revision"),
++        "copy": os.fspath(path),
++    }
++
++
++# Publishers to try besides the models in the Hub cache; the hash in the copy's name decides.
++_PUBLISHERS = (
++    "unsloth Qwen google meta-llama mistralai microsoft openai deepseek-ai zai-org ibm-granite HuggingFaceTB nvidia "
++    "allenai LiquidAI tiiuae moonshotai"
++).split()
++
++
++def _converted_model(copy):
++    """The Hub model a copy that is gone was made from: its name holds a hash of the model's full name."""
++    name = copy["name"]
++    found = [name] + [f"{publisher}/{name}" for publisher in _PUBLISHERS]
++    try:
++        from huggingface_hub.constants import HF_HUB_CACHE
++        repos = [
++            entry[len("models--") :]
++            for entry in os.listdir(HF_HUB_CACHE)
++            if entry.startswith("models--")
++        ]
++        found += [repo.replace("--", "/", 1) for repo in repos if repo.endswith("--" + name)]
++    except (ImportError, OSError):
++        pass
++    digest = lambda model: hashlib.sha256(model.encode("utf-8")).hexdigest()[:12]
++    return next((model for model in found if digest(model) == copy["hash"]), None)
++
++
++def resolve_adapter_fp8_base(adapter_name, base):
++    """fp8_copy_source of the base an adapter names, when that base is a temporary FP8 copy (adapters saved before the
++    original was named), else None. Raises when the copy is gone: nothing else says which model it was."""
++    source = fp8_copy_source(base)
++    if source is not None or not isinstance(base, str) or os.path.exists(base):
++        return source
++    copy = _copy_name(base)
++    if copy is None:
++        return None
++    model = _converted_model(copy)
++    if model is not None:
++        fix = f'set "base_model_name_or_path" to "{model}", the model it was trained on'
++    else:
++        fix = (
++            f'set "base_model_name_or_path" to the model you trained (its name ends in `{copy["name"]}`, for example '
++            f'"unsloth/{copy["name"]}")'
++        )
++    raise ValueError(
++        f"Unsloth: the LoRA `{adapter_name}` was trained with `load_in_fp8`, and an older Unsloth saved the temporary "
++        f"FP8 copy of the base model as its base: `{base}`. That folder does not exist here. The LoRA itself is fine: "
++        f"in its adapter_config.json, {fix}, then load it again with `load_in_4bit = False, "
++        f"load_in_fp8 = {_load_in_fp8(copy)!r}`."
++    )
++
++
++def record_fp8_source(model, loaded_from):
++    """After a load from an FP8 copy: remember the original on the model, so every adapter saved from it names it."""
++    source = fp8_copy_source(loaded_from)
++    if source is None:
++        return
++    setattr(model, _MODEL_ATTR, source)
++    _install()
++
++
++def point_adapters_at_original(model, source):
++    """Name the original model in each adapter config of `model` that names its FP8 copy, or no base yet."""
++    if not source:
++        return
++    _install()
++    if not source.get("copy"):
++        return
++    for config in (getattr(model, "peft_config", None) or {}).values():
++        base = getattr(config, "base_model_name_or_path", None)
++        if not base or base == source["copy"]:
++            config.base_model_name_or_path = source["model_name"]
++            config.revision = source["revision"]
++
++
++def original_model_name(model, name):
++    """`name`, or the model it was converted from when `name` is the FP8 copy `model` was loaded from."""
++    source = getattr(model, _MODEL_ATTR, None)
++    return source["model_name"] if source and name == source["copy"] else name
++
++
++def _name_original_in_card(folder, source):
++    path = os.path.join(folder, "README.md")
++    try:
++        with open(path, encoding = "utf-8", newline = "") as f:
++            text = f.read()
++        if source["copy"] in text:
++            with open(path, "w", encoding = "utf-8", newline = "") as f:
++                f.write(text.replace(source["copy"], source["model_name"]))
++    except (OSError, UnicodeDecodeError):
++        pass
++
++
++def _install():
++    """Idempotent. On the class: push_to_hub, save_lora, checkpoints, GGUF LoRA exports and the sharded saves all
++    write their adapter through PeftModel.save_pretrained."""
++    from peft import PeftModel
++
++    save = PeftModel.save_pretrained
++    if getattr(save, _MARK, False):
++        return
++    signature = inspect.signature(save)
++
++    @functools.wraps(save)
++    def save_pretrained(self, save_directory, *args, **kwargs):
++        # PeftModel forwards attribute reads to its base.
++        source = getattr(self, _MODEL_ATTR, None)
++        point_adapters_at_original(self, source)
++        out = save(self, save_directory, *args, **kwargs)
++        bound = signature.bind_partial(self, save_directory, *args, **kwargs).arguments
++        if not bound.get("is_main_process", True):
++            return out
++        from .models.frozen_table_provenance import adapter_directories
++
++        for folder in adapter_directories(self, save_directory, bound.get("selected_adapters")):
++            record = os.path.join(folder, ADAPTER_BASE_RECORD)
++            if source is None:
++                # This folder held an FP8 LoRA before; the one just written trained on something else.
++                if os.path.isfile(record):
++                    os.remove(record)
++            elif os.path.isfile(os.path.join(folder, "adapter_config.json")):
++                with open(record, "w", encoding = "utf-8") as f:
++                    json.dump({k: v for k, v in source.items() if k != "copy"}, f, indent = 1)
++        if source is not None:
++            _name_original_in_card(os.fspath(save_directory), source)
++        return out
++
++    setattr(save_pretrained, _MARK, True)
++    PeftModel.save_pretrained = save_pretrained
+diff --git a/unsloth/models/loader.py b/unsloth/models/loader.py
+index 98e08b80e30464ca660dab03814f6a0403aca4be..4c207dae74e9c0573c50d5d4f6a83a227a1e2868 100644
+--- a/unsloth/models/loader.py
++++ b/unsloth/models/loader.py
+@@ -22,6 +22,7 @@ from ._utils import (
+     DISABLE_SDPA_MODEL_NAMES,
+ )
+ from ._custom_dtype import register_custom_dtype
++from .._fp8_adapter import point_adapters_at_original, record_fp8_source
+ from ..bnb_shim import refuse_int8 as bnb_shim_refuse_int8, vllm_blocked as bnb_shim_vllm_blocked
+ from .granite import FastGraniteModel
+ from .llama import FastLlamaModel, logger, _vllm_will_load_weights, restore_transformers_family
+@@ -84,6 +85,7 @@ from .loader_utils import (
+     OFFLOAD_EMBEDDING_AUTO,
+     _exclude_rope_inv_freq_from_ddp,
+     _get_fp8_mode_and_check_settings,
++    _adapter_fp8_source,
+     _fp8_load_as_is,
+     _fp8_checkpoint_is_prequantized,
+     _first_fp8_notice_of_this_load,
+@@ -332,6 +334,56 @@ def _revision_for_resolved_repo(
+     return None
+ 
+ 
++def _adapter_base_in_fp8(
++    base,
++    mapped,
++    source,
++    load_in_fp8,
++    fast_inference,
++    full_finetuning,
++    load_in_4bit,
++    load_in_8bit,
++    load_in_16bit,
++    *,
++    text_only = False,
++    token = None,
++    trust_remote_code = False,
++):
++    """`load_in_fp8` for the base of an adapter, as for a model loaded by name: (FP8 copy, mode), or (mapped, None)
++    when nothing is converted."""
++    revision = (source or {}).get("revision")
++    if load_in_fp8 == False:
++        if source is not None and _first_fp8_notice_of_this_load(base):
++            pinned = f" at revision `{revision}`" if revision is not None else ""
++            print(
++                f"Unsloth: this LoRA was trained on `{base}`{pinned} converted to FP8. To load it the same way, pass "
++                f"`load_in_4bit = False, load_in_fp8 = {source['load_in_fp8']!r}`."
++            )
++        return mapped, None
++    if (
++        _precision_flags_conflict(load_in_4bit, load_in_8bit, load_in_16bit, load_in_fp8)
++        or not _fp8_needs_offline_quantize(mapped, base, fast_inference)
++        or _fp8_load_as_is(base, revision, token, trust_remote_code)
++    ):
++        return mapped, None
++    if load_in_fp8 is True and (source or {}).get("load_in_fp8") == "block":
++        load_in_fp8 = "block"
++    fp8_mode = _get_fp8_mode_and_check_settings(
++        load_in_fp8, fast_inference, full_finetuning, load_in_4bit, load_in_8bit, load_in_16bit
++    )
++    return (
++        _offline_quantize_to_fp8(
++            base,
++            fp8_mode,
++            text_only = text_only,
++            revision = revision,
++            token = token,
++            trust_remote_code = trust_remote_code,
++        ),
++        fp8_mode,
++    )
++
++
+ def _record_modelscope_repo_id(model, repo_id, local_dir):
+     """A ModelScope load hands transformers the local snapshot, which becomes the model's name: PEFT copies it into adapter_config.json and the merge reads it as the base, so a 4bit snapshot refuses merged_16bit / GGUF and the adapter names a path on this machine only (#3726). Record the repo id, as a Hub load does."""
+     if repo_id is None or local_dir is None:
+@@ -2627,6 +2679,15 @@ class FastLanguageModel(FastLlamaModel):
+         if peft_config is not None:
+             # A ModelScope adapter is a downloaded folder by now: check it under its repo id.
+             _refuse_network_share_adapter_base(modelscope_repo_id or model_name, peft_config)
++            adapter_fp8_source = _adapter_fp8_source(
++                model_name,
++                peft_config,
++                load_in_fp8,
++                token = token,
++                revision = revision,
++                cache_dir = kwargs.get("cache_dir"),
++                local_files_only = local_files_only,
++            )
+         else:
+             # The snapshot the config probe pinned, which the weight load reuses.
+             _refuse_network_share_raw_adapter_base(
+@@ -2689,6 +2750,20 @@ class FastLanguageModel(FastLlamaModel):
+                     if fast_inference
+                     else kwargs.get("quantization_config", None),
+                 )
++            model_name, fp8_mode = _adapter_base_in_fp8(
++                peft_config.base_model_name_or_path,
++                model_name,
++                adapter_fp8_source,
++                load_in_fp8,
++                fast_inference,
++                full_finetuning,
++                load_in_4bit,
++                load_in_8bit,
++                load_in_16bit,
++                text_only = text_only,
++                token = token,
++                trust_remote_code = trust_remote_code,
++            )
+             # Pre-quantized models allowed? AMD Instinct GPUs need blocksize = 128 on bitsandbytes < 0.49.2, and our pre-quants use 64.
+             if not ALLOW_PREQUANTIZED_MODELS and model_name.lower().endswith(
+                 ("-unsloth-bnb-4bit", "-bnb-4bit")
+@@ -2964,6 +3039,7 @@ class FastLanguageModel(FastLlamaModel):
+         _record_hub_location(
+             model, kwargs.get("cache_dir"), kwargs.get("subfolder"), kwargs.get("variant")
+         )
++        record_fp8_source(model, model_name)
+         # Also a caller's FineGrainedFP8Config(dequantize = True) and transformers' own pre-sm89 / CPU
+         # dequantize; a no-op unless the load kept Fp8Dequantize conversions.
+         _drop_fp8_dequantize_conversions(model)
+@@ -3094,6 +3170,7 @@ class FastLanguageModel(FastLlamaModel):
+                     trust_remote_code = trust_remote_code,
+                     **peft_load_kwargs,
+                 )
++            point_adapters_at_original(model, adapter_fp8_source)
+             restore_embedding_for_trained_tokens(model)
+             if fast_pissa:
+                 record_fast_pissa(model)
+@@ -3853,6 +3930,15 @@ class FastModel(FastBaseModel):
+         if peft_config is not None:
+             # A ModelScope adapter is a downloaded folder by now: check it under its repo id.
+             _refuse_network_share_adapter_base(modelscope_repo_id or model_name, peft_config)
++            adapter_fp8_source = _adapter_fp8_source(
++                model_name,
++                peft_config,
++                load_in_fp8,
++                token = token,
++                revision = revision,
++                cache_dir = kwargs.get("cache_dir"),
++                local_files_only = local_files_only,
++            )
+         else:
+             _refuse_network_share_raw_adapter_base(
+                 modelscope_repo_id or model_name,
+@@ -4193,12 +4279,27 @@ class FastModel(FastBaseModel):
+                 model_name = get_model_name(
+                     model_name,
+                     load_in_4bit,
++                    load_in_fp8 = load_in_fp8,
+                     local_files_only = kwargs.get("local_files_only", False),
+                     cache_dir = kwargs.get("cache_dir", None),
+                     quantization_config = None
+                     if fast_inference
+                     else kwargs.get("quantization_config", None),
+                 )
++            model_name, fp8_mode = _adapter_base_in_fp8(
++                peft_config.base_model_name_or_path,
++                model_name,
++                adapter_fp8_source,
++                load_in_fp8,
++                fast_inference,
++                full_finetuning,
++                load_in_4bit,
++                load_in_8bit,
++                load_in_16bit,
++                text_only = text_only,
++                token = token,
++                trust_remote_code = trust_remote_code,
++            )
+             # Pre-quantized models allowed? AMD Instinct GPUs need blocksize = 128 on bitsandbytes < 0.49.2, and our pre-quants use 64.
+             if not ALLOW_PREQUANTIZED_MODELS and model_name.lower().endswith(
+                 ("-unsloth-bnb-4bit", "-bnb-4bit")
+@@ -4728,6 +4829,7 @@ class FastModel(FastBaseModel):
+         _record_hub_location(
+             model, kwargs.get("cache_dir"), kwargs.get("subfolder"), kwargs.get("variant")
+         )
++        record_fp8_source(model, model_name)
+ 
+         if resize_model_vocab is not None:
+             _resize_vocab(model, resize_model_vocab)
+@@ -4930,6 +5032,7 @@ class FastModel(FastBaseModel):
+                 if _clippable_linear_cls is not None:
+                     _LoraModel._create_and_replace = _original_car
+ 
++            point_adapters_at_original(model, adapter_fp8_source)
+             restore_embedding_for_trained_tokens(model)
+             model = FastBaseModel.post_patch_model(
+                 model, use_gradient_checkpointing, trust_remote_code = trust_remote_code
+diff --git a/unsloth/models/loader_utils.py b/unsloth/models/loader_utils.py
+index aa4db5071a3b73aebaba682dc76df0ce68e980d6..3e5bcfaf588921e8090e9202276885a137f1c082 100644
+--- a/unsloth/models/loader_utils.py
++++ b/unsloth/models/loader_utils.py
+@@ -10,6 +10,7 @@
+ # limitations under the License.
+ 
+ from ..device_type import DEVICE_TYPE_TORCH, clean_gpu_cache
++from .._fp8_adapter import ADAPTER_BASE_RECORD, FP8_SOURCE_FILE, resolve_adapter_fp8_base
+ from ..fsdp2_launch import fsdp_version_from_env
+ from ._cache_kwarg import get_cache_kwarg
+ import hashlib
+@@ -3452,9 +3453,6 @@ def _offline_quantize_to_fp8(
+     return new_model_name
+ 
+ 
+-FP8_SOURCE_FILE = "unsloth_fp8_source.json"
+-
+-
+ def _fp8_source_version(
+     source,
+     revision = None,
+@@ -3507,6 +3505,40 @@ def _fp8_needs_offline_quantize(resolved_name, requested_name, fast_inference):
+     return Version(vllm.__version__) < Version("0.12.0")
+ 
+ 
++def _adapter_fp8_source(
++    adapter_name,
++    peft_config,
++    load_in_fp8,
++    token = None,
++    revision = None,
++    cache_dir = None,
++    local_files_only = False,
++):
++    """{"load_in_fp8", "model_name", "revision"} when the adapter was trained on a base `load_in_fp8` converted, else
++    None. An adapter that still names the temporary copy is pointed at the original."""
++    named = peft_config.base_model_name_or_path
++    source = resolve_adapter_fp8_base(adapter_name, named)
++    if source is not None:
++        peft_config.base_model_name_or_path = source["model_name"]
++        return source
++    # A Hub adapter only costs the extra request when FP8 is asked for.
++    if load_in_fp8 == False and not os.path.isdir(adapter_name):
++        return None
++    from .._gguf_load import _adapter_config
++
++    record, _ = _adapter_config(
++        adapter_name, token, revision, cache_dir, local_files_only, filename = ADAPTER_BASE_RECORD
++    )
++    # An older record can lie in a folder that another adapter was saved to since.
++    if (
++        not record
++        or record.get("model_name") != named
++        or record.get("load_in_fp8") not in (True, "block")
++    ):
++        return None
++    return record
++
++
+ def _drop_fp8_dequantize_conversions(model):
+     """Drop reverse FP8 conversions that would save unmarked FP8 weights as a 16-bit checkpoint."""
+     try:
+diff --git a/unsloth/models/vision.py b/unsloth/models/vision.py
+index a0557463e651394367458756d312ed71d59facce..61d17c15ae82a3bdf2abdf882e9a446d44f7b8ab 100644
+--- a/unsloth/models/vision.py
++++ b/unsloth/models/vision.py
+@@ -4528,6 +4528,7 @@ _LOADER_STATE_ATTRIBUTES = (
+     "quantization_method",
+     "hf_quantizer",
+     "_is_quantized_training_enabled",
++    "_unsloth_fp8_source",
+ )
+ 
+ 
+diff --git a/unsloth/parallel_auto.py b/unsloth/parallel_auto.py
+index 483cac5a54381e06316b0370d247b4eb700b4be9..4ea71b1206bc46c19f58758727da4d48efba4c54 100644
+--- a/unsloth/parallel_auto.py
++++ b/unsloth/parallel_auto.py
+@@ -1396,7 +1396,11 @@ def _peft_base(name, call, revision):
+         )
+     except Exception:
+         return None
+-    return getattr(config, "base_model_name_or_path", None) or None
++    base = getattr(config, "base_model_name_or_path", None) or None
++    from ._fp8_adapter import fp8_copy_source
++
++    # As the loaders: an adapter that names a temporary FP8 copy loads the model it was converted from.
++    return (fp8_copy_source(base) or {}).get("model_name", base)
+ 
+ 
+ def _loader_precision():
+diff --git a/unsloth/save.py b/unsloth/save.py
+index 3741a9cb1e4074d48bee8d2952d5aabfd08a6c67..2a933aaeb6b110040ed90827bf9da15fde6eb767 100644
+--- a/unsloth/save.py
++++ b/unsloth/save.py
+@@ -6430,11 +6430,16 @@ def _move_aside_lora_adapter(save_directory):
+         suffix += 1
+         target = os.path.join(directory, f"lora_adapter_before_merge_{suffix}")
+     os.makedirs(target)
++    from ._fp8_adapter import ADAPTER_BASE_RECORD
+     from ._gguf_load import ADAPTER_GGUF_RECORD
+ 
+     moved = []
+-    # Sidecars a reload of the adapter reads: the GGUF base record and a trained MTP head.
+-    for name in _LORA_ADAPTER_FILES + (ADAPTER_GGUF_RECORD, "mtp_head.safetensors"):
++    # Sidecars a reload of the adapter reads: the GGUF or FP8 base record and a trained MTP head.
++    for name in _LORA_ADAPTER_FILES + (
++        ADAPTER_GGUF_RECORD,
++        ADAPTER_BASE_RECORD,
++        "mtp_head.safetensors",
++    ):
+         source = os.path.join(directory, name)
+         if os.path.isfile(source):
+             os.replace(source, os.path.join(target, name))
+@@ -7441,7 +7446,9 @@ def _lora_base_model_id(model):
+         base = getattr(cfg, "base_model_name_or_path", None)
+     if not base:
+         base = getattr(getattr(model, "config", None), "_name_or_path", None)
+-    return os.fspath(base) if base else ""
++    from ._fp8_adapter import original_model_name
++
++    return os.fspath(original_model_name(model, base)) if base else ""
+ 
+ 
+ # Upstream Unsloth GGUF repos ship a calibration imatrix under one of these names; the GGUF one is suffixed .gguf_file so the Hub does not list it as a model, and renamed locally.
