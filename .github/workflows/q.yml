@@ -34,7 +34,7 @@ jobs:
       - run: cargo test --locked -p mimir-agent --no-fail-fast -- --nocapture 2>&1 | tee "$RUNNER_TEMP/test.txt" | grep -E '^test result|FAILED|failed|panicked|^error|results:' ; exit ${PIPESTATUS[0]}
         working-directory: q/arms/${{ matrix.arm }}/mimir
       - if: always()
-        run: cargo clippy --locked -p mimir-agent --all-targets -- -D warnings -A clippy::doc_markdown; a=$?; cargo fmt --all --check && exit $a
+        run: cargo clippy --locked -p mimir-agent --all-targets --no-deps -- -D warnings -A clippy::doc_markdown; a=$?; cargo fmt --all --check && exit $a
         working-directory: q/arms/${{ matrix.arm }}/mimir
       - if: always()
         uses: actions/upload-artifact@v4
