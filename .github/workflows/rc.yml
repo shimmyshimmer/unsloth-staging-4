@@ -1,0 +1,51 @@
+name: rc
+on:
+  push:
+    branches: [mimir-w49]
+    paths: ["rc/**", ".github/workflows/rc.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: mimir-w49-rc
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: cargo build --locked --release -p mimir-cli --bin mimir && cp target/release/mimir "$RUNNER_TEMP/fixed" && sha256sum "$RUNNER_TEMP/fixed"
+        working-directory: r/new/mimir
+      - uses: actions/upload-artifact@v4
+        with: {name: rc-fixed, path: "${{ runner.temp }}/fixed", retention-days: 1}
+  run:
+    needs: build
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        arm: [base, fixed]
+        part:
+          - {name: cut, args: "--tasks story --seeds 1,2,3 --max-out 200 --ctx 16384 --think 0"}
+          - {name: cutthink, args: "--tasks story --seeds 1,2,3 --max-out 300 --ctx 16384 --think 1"}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@v4
+        with: {name: rc-fixed, path: bin}
+      - env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          gunzip -c rc/base.gz > bin/base; chmod +x bin/*; sha256sum bin/*
+          pip install -q huggingface_hub pytest
+          mkdir ll; gh release download b13708 -R ggml-org/llama.cpp -p "llama-b13708-bin-ubuntu-x64.tar.gz" -D ll; tar xzf ll/*.tar.gz -C ll
+          python -c "from huggingface_hub import hf_hub_download as d; print(d('unsloth/Qwen3.5-4B-GGUF','Qwen3.5-4B-UD-Q4_K_XL.gguf',local_dir='model'))"
+      - run: python rc/mimir_run.py --binary bin/${{ matrix.arm }} --server $(find $PWD/ll -name llama-server | head -1) --model model/Qwen3.5-4B-UD-Q4_K_XL.gguf --out "$RUNNER_TEMP/out" --limit 2400 --budget-min 170 ${{ matrix.part.args }}
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: "rc-${{ matrix.arm }}-${{ matrix.part.name }}", path: "${{ runner.temp }}/out", retention-days: 3}
