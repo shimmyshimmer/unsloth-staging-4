@@ -749,11 +749,13 @@ fn fit_checkpoint_budget(
         return;
     }
     let budget = context_window / ACTIVE_CHECKPOINT_WINDOW_DIVISOR;
-    // A large kept round leaves the sections half of the share, or the list of
-    // what was done shrinks to one row.
-    let kept = crate::context_analyzer::analyze_context(None, None, observation_messages)
-        .total_tokens
-        .min(budget / 2);
+    let mut kept =
+        crate::context_analyzer::analyze_context(None, None, observation_messages).total_tokens;
+    if kept >= budget {
+        // The share cannot be met. The sections get half of it, or the list of
+        // what was done would shrink to one row.
+        kept = budget / 2;
+    }
     while facts.shrink < MAX_CHECKPOINT_SHRINK {
         let rendered = Message::user(
             facts.render_for(SessionCompactionTrigger::Automatic, CheckpointKind::Active),
@@ -2046,13 +2048,7 @@ impl CheckpointFacts {
         // Trivially small deltas are already captured verbatim by the
         // deterministic task facts; an LLM call would be pure waste, the
         // same character bound short_response applies to tool outputs.
-        let written = dropped
-            .iter()
-            .map(ProjectedSessionEntry::message)
-            .filter(|message| matches!(message, Message::Assistant(_)))
-            .map(|message| message.display_text())
-            .collect::<Vec<_>>();
-        if short_turn_delta(&written) {
+        if short_turn_delta(&turns) {
             self.narrative_carried_forward |=
                 self.conversation_summary.is_some() && !turns.is_empty();
             return Ok((Usage::default(), None));

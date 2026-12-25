@@ -742,11 +742,13 @@ fn fit_checkpoint_budget(
         return;
     }
     let budget = context_window / ACTIVE_CHECKPOINT_WINDOW_DIVISOR;
-    // A large kept round leaves the sections half of the share, or the list of
-    // what was done shrinks to one row.
-    let kept = crate::context_analyzer::analyze_context(None, None, observation_messages)
-        .total_tokens
-        .min(budget / 2);
+    let mut kept =
+        crate::context_analyzer::analyze_context(None, None, observation_messages).total_tokens;
+    if kept >= budget {
+        // The share cannot be met. The sections get half of it, or the list of
+        // what was done would shrink to one row.
+        kept = budget / 2;
+    }
     while facts.shrink < MAX_CHECKPOINT_SHRINK {
         let rendered = Message::user(
             facts.render_for(SessionCompactionTrigger::Automatic, CheckpointKind::Active),
