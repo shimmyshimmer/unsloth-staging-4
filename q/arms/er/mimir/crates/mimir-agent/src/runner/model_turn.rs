@@ -1305,11 +1305,11 @@ mod tests {
     #[test]
     fn a_request_keeps_room_for_a_useful_reply() {
         assert_eq!(missing_reply_tokens(1_000_000, 0), 0);
-        // 8,192 less the reserve of 1,024 and a reply of 512.
-        assert_eq!(missing_reply_tokens(6_656, 8_192), 0);
-        assert_eq!(missing_reply_tokens(7_000, 8_192), 344);
-        assert_eq!(missing_reply_tokens(27_648, 32_768), 0);
-        assert_eq!(missing_reply_tokens(28_600, 32_768), 952);
+        // 8,192 less the reserve of 512 and a reply of 512.
+        assert_eq!(missing_reply_tokens(7_168, 8_192), 0);
+        assert_eq!(missing_reply_tokens(7_500, 8_192), 332);
+        assert_eq!(missing_reply_tokens(29_696, 32_768), 0);
+        assert_eq!(missing_reply_tokens(30_000, 32_768), 304);
         assert_eq!(missing_reply_tokens(125_952, 131_072), 0);
     }
 }
