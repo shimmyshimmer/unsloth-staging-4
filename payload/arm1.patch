@@ -1,0 +1,138 @@
+diff --git a/tests/test_cpu_dense_decode.py b/tests/test_cpu_dense_decode.py
+index 763517801d9a39a9c2b90347a97dfec8528baa61..954ffa788b476d46504b994e81f391413de37b87 100644
+--- a/tests/test_cpu_dense_decode.py
++++ b/tests/test_cpu_dense_decode.py
+@@ -14,6 +14,8 @@
+ # You should have received a copy of the GNU Affero General Public License
+ # along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ 
++import threading
++
+ import pytest
+ import torch
+ 
+@@ -202,3 +204,35 @@ def test_switching_the_stored_dtype_unpacks_no_packed_layer():
+         m.decodes = 0
+     assert [set_bf16_stored_dtype(model, dtype) for dtype in (torch.float32, torch.bfloat16)] == [1, 1]
+     assert len(packed) == 14 and {m.decodes for m in packed} == {0}
++
++
++@pytest.mark.parametrize("first_out", [0, 1])
++@pytest.mark.parametrize("which", ["dense", "fp16"])
++def test_two_answers_that_start_at_once_leave_no_wrapper(monkeypatch, which, first_out):
++    """Both have looked for layers before one of them wraps. A wrapper that stays holds the unpacked weights."""
++    from unsloth_zoo.cpu import fp16_decode as f16
++    barrier = threading.Barrier(2, timeout = 60)
++    if which == "dense":
++        model = _model("gguf").eval()
++        look = dd.dense_decode._eligible
++        monkeypatch.setattr(dd.dense_decode, "_eligible", lambda self: (look(self), barrier.wait())[0])
++        answers = [dd.dense_decode(model, 8, 2) for _ in range(2)]
++    else:
++        if not f16.fp16_decode_available():
++            pytest.skip("this torch build has no FBGEMM fp16 kernel for this CPU")
++        monkeypatch.setattr(runtime, "cpu_bf16_supported", lambda: False)
++        model = _model("gguf").train()
++        model.lm_head.to(torch.bfloat16)
++        look = f16._prepare
++        monkeypatch.setattr(f16, "_prepare", lambda *args: (look(*args), barrier.wait())[0])
++        monkeypatch.setattr(f16, "fp16_decode_wanted", lambda *args: True)
++        answers = [f16.fp16_decode(model) for _ in range(2)]
++    threads = [threading.Thread(target = answer.__enter__) for answer in answers]
++    [t.start() for t in threads]
++    [t.join(120) for t in threads]
++    wrapped = sum("forward" in m.__dict__ for m in model.modules())
++    assert wrapped == (14 if which == "dense" else 1)
++    assert sorted(len(answer._patched) for answer in answers) == [0, wrapped]
++    answers[first_out].__exit__(None, None, None)
++    answers[1 - first_out].__exit__(None, None, None)
++    assert not any("forward" in m.__dict__ for m in model.modules())
+diff --git a/unsloth_zoo/cpu/dense_decode.py b/unsloth_zoo/cpu/dense_decode.py
+index 357b8601b6a6f1f526c39b816e4e72bdea48c405..3d82732bf36cbebef19c97aa286010d492ade348 100644
+--- a/unsloth_zoo/cpu/dense_decode.py
++++ b/unsloth_zoo/cpu/dense_decode.py
+@@ -303,22 +303,27 @@ class dense_decode:
+             found, room = [], [0]
+         head = _dense_head(self.model) if found and _kept_enabled() and self.model.training else []
+         packs = _rollout_packs(self.model, found + head, self.rows)
+-        for module, kind in found + head:
+-            before = module.__dict__.get("forward")
+-            unpacked = kind == "head" or getattr(before, "_unsloth_kept_weight", (None,) * 3)[2] is not None
+-            dense = module.forward if unpacked else _dense_forward(module, kind, module.forward, room)
+-            module.forward = _kept_forward(module, kind, module.forward, dense, packs)
+-            self._patched.append((module, before))
++        from .runtime import WRAP_LOCK
++        with WRAP_LOCK:
++            for module, kind in found + head:
++                before = module.__dict__.get("forward")
++                if _kind(module) is None if kind != "head" else before is not None:
++                    continue  # another thread has wrapped it
++                unpacked = kind == "head" or getattr(before, "_unsloth_kept_weight", (None,) * 3)[2] is not None
++                dense = module.forward if unpacked else _dense_forward(module, kind, module.forward, room)
++                module.forward = _kept_forward(module, kind, module.forward, dense, packs)
++                self._patched.append((module, before))
+         self.active = len(self._patched)
+         return self
+ 
+     def __exit__(self, *exc):
+-        for module, before in self._patched:
+-            module.__dict__.pop("forward", None)
+-            if before is not None:
+-                module.forward = before
++        from .runtime import WRAP_LOCK, _trim_if_idle
++        with WRAP_LOCK:
++            for module, before in self._patched:
++                module.__dict__.pop("forward", None)
++                if before is not None:
++                    module.forward = before
+         if self._patched:
+-            from .runtime import _trim_if_idle
+             _trim_if_idle()  # glibc keeps freed blocks this size; inside Trainer.train the next step reuses them
+         self._patched = []
+         return False
+diff --git a/unsloth_zoo/cpu/fp16_decode.py b/unsloth_zoo/cpu/fp16_decode.py
+index 716dd0ea3d18055907b40ded50a8f3767ba10586..597ca5300dd7f0d489f1fd712febeb485bcfc02b 100644
+--- a/unsloth_zoo/cpu/fp16_decode.py
++++ b/unsloth_zoo/cpu/fp16_decode.py
+@@ -346,18 +346,19 @@ class fp16_decode:
+             ready = _prepare(self.model) if fp16_decode_wanted(self.model) else None
+         except Exception:
+             ready = None
+-        for module, owner, key, parts in ready or ():
+-            own = module.__dict__.get("forward", None)
+-            module.forward = _decode_forward(module, owner, key, parts, module.forward)
+-            self._patched.append((module, own))
++        from .runtime import WRAP_LOCK
++        with WRAP_LOCK:
++            for module, owner, key, parts in ready or ():
++                if "forward" not in module.__dict__:  # else another thread has wrapped it
++                    module.forward = _decode_forward(module, owner, key, parts, module.forward)
++                    self._patched.append(module)
+         self.active = bool(self._patched)
+         return self
+ 
+     def __exit__(self, *exc):
+-        for module, own in self._patched:
+-            if own is None:
++        from .runtime import WRAP_LOCK
++        with WRAP_LOCK:
++            for module in self._patched:  # _candidates leaves modules with an instance forward out
+                 module.__dict__.pop("forward", None)
+-            else:
+-                module.forward = own
+         self._patched = []
+         return False
+diff --git a/unsloth_zoo/cpu/runtime.py b/unsloth_zoo/cpu/runtime.py
+index 1b5adc85cc7a44ae8a62dccaa3af2cee9b784739..16768347c888f43389ac4f157497bab1c904be8c 100644
+--- a/unsloth_zoo/cpu/runtime.py
++++ b/unsloth_zoo/cpu/runtime.py
+@@ -1006,6 +1006,9 @@ _GLIBC_TRIM_THRESHOLD, _GLIBC_MMAP_MAX = 128 * 1024, 65536
+ _PRELOADED_ALLOCATORS = ("jemalloc", "tcmalloc", "mimalloc", "hoard", "snmalloc")
+ _GLIBC_MALLOC_ENV = ("MALLOC_MMAP_MAX_", "MALLOC_MMAP_THRESHOLD_", "MALLOC_TRIM_THRESHOLD_", "MALLOC_TOP_PAD_")
+ _HEAP_REUSE_LOCK = threading.Lock()
++# Two threads that answer at once must not wrap the same layer: the second would put the first one's wrapper back at its
++# end, and the layer would stay wrapped, with its unpacked weight in RAM.
++WRAP_LOCK = threading.Lock()
+ _ELIGIBLE_LOCK = threading.Lock()
+ _HEAP_REUSE_DEPTH = 0
+ 
