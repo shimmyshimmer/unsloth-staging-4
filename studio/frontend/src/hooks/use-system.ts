@@ -89,6 +89,8 @@ export interface SystemInfoResponse {
   repair_recommendation?: RepairRecommendation | null;
   /** Whether group offload can stream torchao weights. Absent on older backends. */
   quantised_streaming?: boolean;
+  /** `dense_quant_*` and `quantised_streaming` hold defaults, not an answer yet. Absent on older backends. */
+  media_capabilities_pending?: boolean;
   /** GiB VRAM / GiB available RAM per lower-cased repo id. Absent on older backends. */
   diffusers_offload_tiers?: Record<
     string,
@@ -329,6 +331,23 @@ export async function fetchSystemInfo({
   })();
 
   return systemFetchPromise;
+}
+
+/** Asks until the backend has answered: its first probe imports torch and diffusers, which can outlast one request.
+ *  That import goes on after the timeout, so most repeats only read: every other read here waits for a probe. */
+export async function probeMediaCapabilities(
+  signal: AbortSignal,
+  retryMs = 1000,
+): Promise<void> {
+  for (let attempt = 0; !signal.aborted; attempt++) {
+    const info = await fetchSystemInfo(
+      attempt % 4 === 0 ? { probeMedia: true } : { force: true },
+    );
+    if (info && info.media_capabilities_pending !== true) return;
+    await new Promise((resolve) =>
+      setTimeout(resolve, retryMs * 2 ** Math.min(attempt, 2)),
+    );
+  }
 }
 
 interface UseSystemInfoOptions {
