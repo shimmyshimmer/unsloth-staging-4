@@ -19,5 +19,5 @@ jobs:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
       - run: |
-          mkdir w; export CARGO_TERM_PROGRESS_WHEN=never; f=0
+          set +e; mkdir w; export CARGO_TERM_PROGRESS_WHEN=never; f=0
           for a in qe/commits/*.tar.gz; do find w -mindepth 1 -maxdepth 1 -exec rm -rf {} +; tar xzf $a -C w; (cd w/mimir && CARGO_TARGET_DIR=$PWD/../../target cargo clippy --locked -p mimir-agent -p mimir-tools --all-targets --no-deps -- -D warnings -A clippy::doc_markdown > ../../log 2>&1 && cargo fmt --all --check > ../../fmt); r=$?; echo "COMMIT $(basename $a) rc $r"; [ $r = 0 ] || { f=1; grep -E "^(error|warning)" -A6 log | head -40; head -20 fmt; }; done; exit $f
