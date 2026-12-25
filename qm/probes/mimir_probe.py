@@ -84,7 +84,7 @@ def main():
                     for task in tasks.split("/"):
                         for think, arm in [(t, b) for t in a.think.split(",") for b in bins]:
                             if time.time() - t0 > a.budget_min * 60: setup.append(f"BUDGET {file} {ctx} {task} {seed} {arm}"); continue
-                            row = dict(model=file, arm=arm, **one(bins[arm], px, ctx, task, seed, a, keep and keep / arm if seed == int(seeds.split(",")[0]) else None, think == "1")); rows.append(row); save()
+                            row = dict(model=file, arm=arm, **one(bins[arm], px, ctx, task, seed, a, keep and keep / arm, think == "1")); rows.append(row); save()
                             print({k: v for k, v in row.items() if k not in ("steps", "answer", "sum_texts")}, flush=True)
                 sp.terminate(); sp.wait(30); px.srv.shutdown()
     save(); print("DONE", len(rows), "rows", round(time.time() - t0), "s", flush=True); return 0
