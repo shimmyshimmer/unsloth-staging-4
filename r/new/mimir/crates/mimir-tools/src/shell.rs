@@ -671,6 +671,15 @@ async fn start_kept_process(input: &ShellInput, ctx: &ToolContext) -> ToolResult
     let exited = tokio::select! {
         biased;
         () = ctx.cancel_token.cancelled() => {
+            // Not reaped yet, so the number still names this group.
+            #[cfg(target_os = "linux")]
+            if let Ok(group) = i32::try_from(pid) {
+                let _ = nix::sys::signal::killpg(
+                    nix::unistd::Pid::from_raw(group),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
+            #[cfg(not(target_os = "linux"))]
             process_control::terminate_process_tree(pid).await;
             return fail("Tool execution cancelled".into());
         }

@@ -88,7 +88,7 @@ index 9805c8bb47..aa842ebaa6 100644
          let memory = Arc::new(mimir_memory::JsonlSessionStore::with_cwd(
              session_config.dir.clone(),
 diff --git a/mimir/crates/mimir-tools/src/shell.rs b/mimir/crates/mimir-tools/src/shell.rs
-index cabf0dc0fc..1d69bacdcb 100644
+index cabf0dc0fc..32bbe32a22 100644
 --- a/mimir/crates/mimir-tools/src/shell.rs
 +++ b/mimir/crates/mimir-tools/src/shell.rs
 @@ -35,6 +35,10 @@ use crate::{
@@ -179,7 +179,7 @@ index cabf0dc0fc..1d69bacdcb 100644
  pub(crate) fn shell_contract_usage() -> String {
      let mut usage = "Commands get no input; pass non-interactive flags such as --yes. cd and exported variables carry over to later commands. A command still running after yield_time_ms keeps running and returns a session_id: inspect it to wait for new output, preferring one long wait (30000-60000) over repeated short polls, and terminate it when it is no longer needed. Do not start the same command again while it runs. For a server or watcher, set timeout_seconds to how long you need it; do not detach it with nohup, setsid or &. The reported status and exit code are authoritative. Long output from a finished command keeps its start and end and says how many lines were left out.".to_string();
      if cfg!(windows) {
-@@ -554,6 +621,88 @@ async fn run_command(input: &ShellInput, ctx: &ToolContext) -> ToolResult {
+@@ -554,6 +621,97 @@ async fn run_command(input: &ShellInput, ctx: &ToolContext) -> ToolResult {
      drain_session(ctx, &launched, Duration::ZERO, true, wait_info).await
  }
  
@@ -233,6 +233,15 @@ index cabf0dc0fc..1d69bacdcb 100644
 +    let exited = tokio::select! {
 +        biased;
 +        () = ctx.cancel_token.cancelled() => {
++            // Not reaped yet, so the number still names this group.
++            #[cfg(target_os = "linux")]
++            if let Ok(group) = i32::try_from(pid) {
++                let _ = nix::sys::signal::killpg(
++                    nix::unistd::Pid::from_raw(group),
++                    nix::sys::signal::Signal::SIGKILL,
++                );
++            }
++            #[cfg(not(target_os = "linux"))]
 +            process_control::terminate_process_tree(pid).await;
 +            return fail("Tool execution cancelled".into());
 +        }
@@ -268,7 +277,7 @@ index cabf0dc0fc..1d69bacdcb 100644
  #[expect(
      clippy::too_many_lines,
      reason = "native process startup keeps pipe ownership and awaited reader cleanup together"
-@@ -2566,6 +2715,64 @@ mod tests {
+@@ -2566,6 +2724,64 @@ mod tests {
          }
      }
  
