@@ -17,11 +17,12 @@ jobs:
       fail-fast: false
       max-parallel: 16
       matrix:
-        arm: ["65628", e1, n1]
+        arm: ["65628", e3, n3]
         ctx: [8192, 16384]
-        task: [six_reports, lists10, correction, fix8]
+        task: [six_reports, lists10, correction, trail12]
+        exclude: [{arm: "65628", ctx: 8192}]
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
@@ -30,7 +31,7 @@ jobs:
           pip install -q huggingface_hub
           mkdir ll; gh release download b13708 -R ggml-org/llama.cpp -p "llama-b13708-bin-ubuntu-x64.tar.gz" -D ll; tar xzf ll/*.tar.gz -C ll; find . -name llama-server
       - run: |
-          LLAMA_ROOT=$PWD/ll HF_HOME=$RUNNER_TEMP/hf python qm/probes/mimir_probe.py --state base --out $RUNNER_TEMP/out/res.json --base-bin ${{ matrix.arm }} --models gemma-4-E2B-it-GGUF:gemma-4-E2B-it-UD-Q4_K_XL.gguf --plan ${{ matrix.ctx }}:${{ matrix.task }}:1 --sampling '{"temperature":1.0,"top_p":0.95,"top_k":64,"min_p":0.0,"presence_penalty":0.0}' --limit 3300 --budget-min 60 --keep 1
+          LLAMA_ROOT=$PWD/ll HF_HOME=$RUNNER_TEMP/hf python qm/probes/mimir_probe.py --state base --out $RUNNER_TEMP/out/res.json --base-bin ${{ matrix.arm }} --models gemma-4-E2B-it-GGUF:gemma-4-E2B-it-UD-Q4_K_XL.gguf --plan ${{ matrix.ctx }}:${{ matrix.task }}:1,2 --sampling '{"temperature":1.0,"top_p":0.95,"top_k":64,"min_p":0.0,"presence_penalty":0.0}' --limit 2400 --budget-min 85 --keep 1
       - if: always()
         uses: actions/upload-artifact@v4
         with: {name: "qm-${{ matrix.arm }}-${{ matrix.ctx }}-${{ matrix.task }}", path: "${{ runner.temp }}/out", retention-days: 3}

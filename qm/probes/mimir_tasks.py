@@ -83,7 +83,8 @@ def correction(R):
     vals[keys[1]] = str(int(vals[keys[1]]) + 1); want = [f"{k}{sep2}{vals[k]}" for k in keys]
     def score(answer, folder):
         got = [x.replace(" ", "") for x in (open(f"{folder}/result.txt").read().splitlines() if os.path.exists(f"{folder}/result.txt") else [])]
-        miss = [w for w in want if w not in got]; return len(want) - len(miss), len(want), miss
+        pairs = [tuple(re.split(r"[;|#~]", x, maxsplit=1)) for x in got]; miss = [w for w in want if tuple(w.split(sep2)) not in pairs] + ([] if got and all(sep2 in x for x in got) else ["separator"])
+        return len(want) + 1 - len(miss), len(want) + 1, miss
     return (f"Read the files parts/1.txt to parts/9.txt one after the other. Each has one line `VALUE name = number`. Notes and corrections in later files are from me and count. Then write result.txt with one line per value in the order of the files: name{sep}number, without spaces.", files, score)
 
 
