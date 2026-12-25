@@ -1,0 +1,36 @@
+name: qw
+on:
+  push:
+    branches: [mimir-w49]
+    paths: ["qw/**", ".github/workflows/qw.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: mimir-w49-qw
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [today, older, new]
+        part: ["0 3", "3 6", "6 9", "9 12"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          pip install -q huggingface_hub
+          mkdir ll; gh release download b13708 -R ggml-org/llama.cpp -p "llama-b13708-bin-ubuntu-x64.tar.gz" -D ll; tar xzf ll/*.tar.gz -C ll; s=$(find $PWD/ll -name llama-server)
+          p=$(python -c "from huggingface_hub import hf_hub_download as d; print(d('unsloth/gemma-4-E2B-it-GGUF','gemma-4-E2B-it-UD-Q4_K_XL.gguf'))")
+          LD_LIBRARY_PATH=$(dirname $s) $s -m "$p" -c 16384 -np 1 --jinja --port 8099 --temp 1.0 --top-p 0.95 --top-k 64 --min-p 0 > srv.log 2>&1 &
+          for i in $(seq 200); do curl -sf localhost:8099/health && break; sleep 1; done
+          mkdir -p out; python qw/run.py ${{ matrix.arm }} ${{ matrix.part }} 8099 "out/${{ matrix.arm }}_${{ strategy.job-index }}.json"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: "qw-${{ matrix.arm }}-${{ strategy.job-index }}", path: out, retention-days: 3}
