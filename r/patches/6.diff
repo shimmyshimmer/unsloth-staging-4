@@ -1,0 +1,83 @@
+diff --git a/mimir/crates/mimir-agent/src/runner/stop.rs b/mimir/crates/mimir-agent/src/runner/stop.rs
+index 3a0c59334b..541db0672a 100644
+--- a/mimir/crates/mimir-agent/src/runner/stop.rs
++++ b/mimir/crates/mimir-agent/src/runner/stop.rs
+@@ -44,6 +44,7 @@ impl StopPolicy {
+ 
+     /// The model called tools, so corrections count from zero again.
+     pub(super) fn tools_called(&mut self) {
++        self.text_tool_call_nudged = false;
+         self.bare_thoughts = 0;
+     }
+ 
+@@ -87,7 +88,7 @@ impl StopPolicy {
+ 
+     /// Whether a final answer that only writes a tool call as text, which a
+     /// local server's tool parser missed, gets one corrective nudge instead of
+-    /// ending the run. Once per run, so a model that keeps doing it still ends.
++    /// ending the run. Once until a tool runs, so a model that keeps doing it still ends.
+     pub(super) fn nudge_text_tool_call(&mut self, answer: &str, tool_names: &[String]) -> bool {
+         if self.text_tool_call_nudged || !is_text_tool_call(answer, tool_names) {
+             return false;
+@@ -129,7 +130,8 @@ impl StopPolicy {
+ 
+ /// An answer that is only a tool-call envelope: `<tool_call>…</tool_call>`,
+ /// `<function=…>…</function>`, or a JSON object naming a known tool with its
+-/// arguments, optionally in a code fence.
++/// arguments, optionally in a code fence. Text may precede a tagged envelope
++/// that names a known tool.
+ fn is_text_tool_call(answer: &str, tool_names: &[String]) -> bool {
+     let mut text = answer.trim();
+     if let Some(fenced) = text.strip_prefix("```")
+@@ -138,9 +140,20 @@ fn is_text_tool_call(answer: &str, tool_names: &[String]) -> bool {
+         text = body.split_once('\n').map_or("", |(_, body)| body).trim();
+     }
+     let tags = text.to_ascii_lowercase();
+-    if (tags.starts_with("<tool_call>") && tags.ends_with("</tool_call>"))
+-        || (tags.starts_with("<function=") && tags.ends_with("</function>"))
+-    {
++    if [
++        ("<tool_call>", "</tool_call>"),
++        ("<function=", "</function>"),
++    ]
++    .into_iter()
++    .any(|(open, close)| {
++        tags.ends_with(close)
++            && tags.find(open).is_some_and(|start| {
++                start == 0
++                    || tool_names
++                        .iter()
++                        .any(|tool| tags[start..].contains(&tool.to_ascii_lowercase()))
++            })
++    }) {
+         return true;
+     }
+     serde_json::from_str::<serde_json::Value>(text).is_ok_and(|call| {
+@@ -250,3 +263,27 @@ fn append_canonical_object(map: &serde_json::Map<String, serde_json::Value>, out
+     }
+     out.push('}');
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_call_written_after_text_is_a_text_tool_call() {
++        let tools = ["shell".to_string()];
++        let call = "<tool_call>\n{\"name\": \"shell\", \"arguments\": {}}\n</tool_call>";
++        assert!(is_text_tool_call(call, &tools));
++        assert!(is_text_tool_call(&format!("Let me look.\n{call}"), &tools));
++        assert!(!is_text_tool_call(&format!("{call}\nThat ran it."), &tools));
++        // Text about the format names no tool of this session.
++        assert!(!is_text_tool_call(
++            "Models write <tool_call>{...}</tool_call>",
++            &tools
++        ));
++        let mut policy = StopPolicy::new();
++        assert!(policy.nudge_text_tool_call(call, &tools));
++        assert!(!policy.nudge_text_tool_call(call, &tools));
++        policy.tools_called();
++        assert!(policy.nudge_text_tool_call(call, &tools));
++    }
++}

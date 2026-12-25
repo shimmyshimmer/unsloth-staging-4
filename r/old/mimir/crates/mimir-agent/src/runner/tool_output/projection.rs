@@ -1,0 +1,649 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+// Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use mimir_memory::contained_fs::ContainedDir;
+use mimir_tools::{ToolOutputProfile, ToolResult};
+use serde::{Deserialize, Serialize};
+
+use super::{TOOL_OUTPUT_PROJECTION_DETAILS_KEY, usize_to_u64};
+
+use super::artifacts::{
+    RawOutputArtifact, VerifiedArtifact, artifact_hint, checkpoint_artifacts_from_details,
+    runtime_artifact_hint_at_root, verified_artifact, write_raw_output_artifact_with_runtime,
+};
+use super::retention::{ToolRetentionFacts, retention_facts};
+use crate::{ArtifactFilesystem, ToolExecutionRuntime};
+
+pub(super) const MAX_MODEL_TEXT_CHARS: usize = 20_000;
+const MIN_PRESSURE_READ_BODY_CHARS: usize = 2_000;
+/// Why a model-visible result differs from the exact tool output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputReductionKind {
+    /// A hard safety limit produced a transparent head/tail excerpt.
+    GenericExcerpt,
+}
+
+impl OutputReductionKind {
+    #[must_use]
+    pub const fn is_excerpt(self) -> bool {
+        true
+    }
+}
+
+/// Provenance for one hard output bound.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputReduction {
+    pub kind: OutputReductionKind,
+    pub strategy: String,
+    pub detail: String,
+    pub original_bytes: u64,
+    pub reduced_bytes: u64,
+    pub lossy: bool,
+}
+
+impl OutputReduction {
+    #[must_use]
+    pub fn new(
+        kind: OutputReductionKind,
+        strategy: impl Into<String>,
+        detail: impl Into<String>,
+        original_bytes: usize,
+        reduced_bytes: usize,
+        lossy: bool,
+    ) -> Self {
+        Self {
+            kind,
+            strategy: strategy.into(),
+            detail: detail.into(),
+            original_bytes: usize_to_u64(original_bytes),
+            reduced_bytes: usize_to_u64(reduced_bytes),
+            lossy,
+        }
+    }
+
+    #[must_use]
+    pub const fn saved_bytes(&self) -> u64 {
+        self.original_bytes.saturating_sub(self.reduced_bytes)
+    }
+}
+/// Availability of the rich transcript projection after session restore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolDisplayAvailability {
+    Persisted,
+    RawArtifactPreferred,
+    CanonicalMessage,
+}
+
+/// User-facing tool output, independent from the model projection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDisplayProjection {
+    pub text: String,
+    pub availability: ToolDisplayAvailability,
+}
+
+/// Complete transient projection for one raw tool execution result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolOutputProjection {
+    pub display: ToolDisplayProjection,
+    pub model_text: String,
+    pub raw_artifact: Option<RawOutputArtifact>,
+    pub reductions: Vec<OutputReduction>,
+    pub retention: ToolRetentionFacts,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedToolOutputProjection {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_fallback: Option<String>,
+    display_availability: ToolDisplayAvailability,
+    raw_artifact: Option<RawOutputArtifact>,
+    reductions: Vec<OutputReduction>,
+    retention: ToolRetentionFacts,
+}
+
+/// Source selected while restoring rich transcript output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoredToolDisplaySource {
+    RawArtifact,
+    PersistedDisplay,
+    ModelProjection,
+}
+
+/// Resolved transcript text plus explicit fallback provenance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoredToolDisplay {
+    pub text: String,
+    pub source: RestoredToolDisplaySource,
+    pub artifact_path: Option<PathBuf>,
+}
+
+impl ToolOutputProjection {
+    pub const DETAILS_KEY: &'static str = TOOL_OUTPUT_PROJECTION_DETAILS_KEY;
+
+    /// Reads projection metadata using canonical tool-result message content.
+    #[must_use]
+    pub fn from_details(
+        details: &serde_json::Value,
+        model_text: impl Into<String>,
+    ) -> Option<Self> {
+        let persisted: PersistedToolOutputProjection =
+            serde_json::from_value(details.get(Self::DETAILS_KEY)?.clone()).ok()?;
+        let model_text = model_text.into();
+        Some(Self {
+            display: ToolDisplayProjection {
+                text: persisted
+                    .display_fallback
+                    .unwrap_or_else(|| model_text.clone()),
+                availability: persisted.display_availability,
+            },
+            model_text,
+            raw_artifact: persisted.raw_artifact,
+            reductions: persisted.reductions,
+            retention: persisted.retention,
+        })
+    }
+
+    /// Persists projection metadata without duplicating canonical model content.
+    pub fn write_to_details(&self, details: &mut serde_json::Value) {
+        if !details.is_object() {
+            *details = serde_json::json!({});
+        }
+        let (display_availability, display_fallback) =
+            if self.display.availability == ToolDisplayAvailability::RawArtifactPreferred {
+                (ToolDisplayAvailability::RawArtifactPreferred, None)
+            } else if self.display.text.is_empty() || self.display.text == self.model_text {
+                (ToolDisplayAvailability::CanonicalMessage, None)
+            } else {
+                (
+                    ToolDisplayAvailability::Persisted,
+                    Some(self.display.text.clone()),
+                )
+            };
+        let persisted = PersistedToolOutputProjection {
+            display_fallback,
+            display_availability,
+            raw_artifact: self.raw_artifact.clone(),
+            reductions: self.reductions.clone(),
+            retention: self.retention.clone(),
+        };
+        if let Some(map) = details.as_object_mut()
+            && let Ok(value) = serde_json::to_value(persisted)
+        {
+            map.insert(Self::DETAILS_KEY.to_string(), value);
+        }
+    }
+
+    /// Resolves rich restored display text, preferring the exact artifact when valid.
+    #[must_use]
+    pub fn restored_display_text(&self, artifact_root: Option<&Path>) -> RestoredToolDisplay {
+        let root = artifact_root.and_then(|path| ContainedDir::open(path, false).ok().flatten());
+        self.restored_display_text_from_root(root.as_ref())
+    }
+
+    fn restored_display_text_from_root(
+        &self,
+        artifact_root: Option<&ContainedDir>,
+    ) -> RestoredToolDisplay {
+        if self.display.availability == ToolDisplayAvailability::RawArtifactPreferred
+            && let (Some(root), Some(artifact)) = (artifact_root, self.raw_artifact.as_ref())
+            && let Some(VerifiedArtifact { path, bytes }) = verified_artifact(root, artifact)
+            && let Ok(text) = String::from_utf8(bytes)
+        {
+            return RestoredToolDisplay {
+                text,
+                source: RestoredToolDisplaySource::RawArtifact,
+                artifact_path: Some(path),
+            };
+        }
+        if self.display.availability == ToolDisplayAvailability::Persisted {
+            return RestoredToolDisplay {
+                text: self.display.text.clone(),
+                source: RestoredToolDisplaySource::PersistedDisplay,
+                artifact_path: None,
+            };
+        }
+        RestoredToolDisplay {
+            text: self.model_text.clone(),
+            source: RestoredToolDisplaySource::ModelProjection,
+            artifact_path: None,
+        }
+    }
+
+    fn runtime_model_text(&self, artifact_root: &ContainedDir) -> String {
+        let Some(artifact) = self.raw_artifact.as_ref() else {
+            return self.model_text.clone();
+        };
+        let persisted_hint = artifact_hint(artifact);
+        let Some(runtime_hint) = runtime_artifact_hint_at_root(artifact_root, artifact) else {
+            return self.model_text.clone();
+        };
+        let runtime_hint_chars = runtime_hint.chars().count();
+        if runtime_hint_chars.saturating_add(2) >= MAX_MODEL_TEXT_CHARS {
+            return self.model_text.clone();
+        }
+        let Some(hint_start) = self.model_text.find(&persisted_hint) else {
+            return self.model_text.clone();
+        };
+        let mut body = self.model_text.clone();
+        body.replace_range(hint_start..hint_start + persisted_hint.len(), "");
+        let body_budget = MAX_MODEL_TEXT_CHARS - runtime_hint_chars - 2;
+        let body = generic_excerpt(body.trim_end(), body_budget);
+        format!("{body}\n\n{runtime_hint}")
+    }
+}
+
+pub(in crate::runner) async fn project_tool_output_with_runtime(
+    runtime: &ToolExecutionRuntime,
+    tool_name: &str,
+    tool_input: &serde_json::Value,
+    result: &ToolResult,
+    duration: Duration,
+) -> ToolOutputProjection {
+    let raw = result.content.as_str();
+    let retention = retention_facts(tool_name, tool_input, result, duration);
+    if matches!(result.output_profile, ToolOutputProfile::FileRead(_)) {
+        if raw.chars().count() <= MAX_MODEL_TEXT_CHARS {
+            return unchanged_projection(raw, retention);
+        }
+        return match write_raw_output_artifact_with_runtime(runtime, raw).await {
+            Some(artifact) => exact_recoverable_projection(raw, artifact, retention),
+            None => unchanged_projection(raw, retention),
+        };
+    }
+    if raw.chars().count() <= MAX_MODEL_TEXT_CHARS {
+        return unchanged_projection(raw, retention);
+    }
+
+    let Some(written_artifact) = write_raw_output_artifact_with_runtime(runtime, raw).await else {
+        return unavailable_artifact_projection(raw.to_string(), Vec::new(), retention);
+    };
+    let hint = artifact_hint(&written_artifact);
+    let target = MAX_MODEL_TEXT_CHARS.saturating_sub(hint.chars().count().saturating_add(2));
+    let excerpt = generic_excerpt(raw, target);
+    let reduction = OutputReduction::new(
+        OutputReductionKind::GenericExcerpt,
+        "hard-excerpt",
+        "hard per-result safety bound",
+        raw.len(),
+        excerpt.len(),
+        true,
+    );
+    let model_text = format!("{}\n\n{hint}", excerpt.trim_end());
+    debug_assert!(model_text.chars().count() <= MAX_MODEL_TEXT_CHARS);
+
+    ToolOutputProjection {
+        display: ToolDisplayProjection {
+            text: raw.to_string(),
+            availability: ToolDisplayAvailability::RawArtifactPreferred,
+        },
+        model_text,
+        raw_artifact: Some(written_artifact),
+        reductions: vec![reduction],
+        retention,
+    }
+}
+fn exact_recoverable_projection(
+    raw: &str,
+    artifact: RawOutputArtifact,
+    retention: ToolRetentionFacts,
+) -> ToolOutputProjection {
+    ToolOutputProjection {
+        display: ToolDisplayProjection {
+            text: raw.to_string(),
+            availability: ToolDisplayAvailability::RawArtifactPreferred,
+        },
+        model_text: raw.to_string(),
+        raw_artifact: Some(artifact),
+        reductions: Vec::new(),
+        retention,
+    }
+}
+
+fn unavailable_artifact_projection(
+    model_text: String,
+    mut reductions: Vec<OutputReduction>,
+    retention: ToolRetentionFacts,
+) -> ToolOutputProjection {
+    const NOTICE: &str = "[Exact raw recovery is unavailable: this result exceeded the hard model-result budget and no raw-output artifact could be stored; the following text is a lossy bounded projection]";
+
+    let body_budget = MAX_MODEL_TEXT_CHARS.saturating_sub(NOTICE.chars().count().saturating_add(2));
+    let bounded = if model_text.chars().count() > body_budget {
+        let excerpt = generic_excerpt(&model_text, body_budget);
+        reductions.push(OutputReduction::new(
+            OutputReductionKind::GenericExcerpt,
+            "hard-excerpt",
+            "hard per-result budget without raw artifact",
+            model_text.len(),
+            excerpt.len(),
+            true,
+        ));
+        excerpt
+    } else {
+        model_text
+    };
+    let model_text = format!("{NOTICE}\n\n{}", bounded.trim_end());
+    debug_assert!(model_text.chars().count() <= MAX_MODEL_TEXT_CHARS);
+
+    ToolOutputProjection {
+        display: ToolDisplayProjection {
+            text: model_text.clone(),
+            availability: ToolDisplayAvailability::CanonicalMessage,
+        },
+        model_text,
+        raw_artifact: None,
+        reductions,
+        retention,
+    }
+}
+
+fn unchanged_projection(raw: &str, retention: ToolRetentionFacts) -> ToolOutputProjection {
+    ToolOutputProjection {
+        display: ToolDisplayProjection {
+            text: raw.to_string(),
+            availability: ToolDisplayAvailability::Persisted,
+        },
+        model_text: raw.to_string(),
+        raw_artifact: None,
+        reductions: Vec::new(),
+        retention,
+    }
+}
+
+pub(in crate::runner) fn project_largest_file_read_for_pressure(
+    messages: &mut [mimir_types::Message],
+    artifact_root: Option<&ArtifactFilesystem>,
+    required_savings_chars: usize,
+) -> Result<Option<crate::events::ToolResultCompaction>, String> {
+    let Some(filesystem) = artifact_root else {
+        return Err("raw-output artifact storage is unavailable".to_string());
+    };
+
+    let mut best = None::<(usize, usize, ToolOutputProjection, String, String)>;
+    let mut unavailable = false;
+    for (index, message) in messages.iter().enumerate() {
+        let mimir_types::Message::ToolResult(result) = message else {
+            continue;
+        };
+        if !matches!(
+            ToolOutputProfile::from_details(&result.details),
+            Some(ToolOutputProfile::FileRead(_))
+        ) {
+            continue;
+        }
+        let current = result.display_content_text();
+        let Some(projection) = ToolOutputProjection::from_details(&result.details, current.clone())
+        else {
+            unavailable = true;
+            continue;
+        };
+        if projection.model_text != current || current.chars().count() <= MAX_MODEL_TEXT_CHARS {
+            continue;
+        }
+        let Some(artifact) = projection.raw_artifact.as_ref() else {
+            unavailable = true;
+            continue;
+        };
+        if verified_artifact(&filesystem.root, artifact).is_none() {
+            unavailable = true;
+            continue;
+        }
+        let candidate = (
+            current.chars().count(),
+            index,
+            projection,
+            result.tool_call_id.clone(),
+            result.tool_name.clone(),
+        );
+        if best.as_ref().is_none_or(|best| candidate.0 > best.0) {
+            best = Some(candidate);
+        }
+    }
+
+    let Some((original_chars, index, projection, tool_call_id, tool_name)) = best else {
+        return if unavailable {
+            Err("an oversized file read has no verified raw-output artifact".to_string())
+        } else {
+            Ok(None)
+        };
+    };
+    let artifact = projection
+        .raw_artifact
+        .as_ref()
+        .expect("candidate was verified");
+    let hint = runtime_artifact_hint_at_root(&filesystem.root, artifact)
+        .ok_or_else(|| "an oversized file-read artifact could not be verified".to_string())?;
+    let minimum = hint
+        .chars()
+        .count()
+        .saturating_add(MIN_PRESSURE_READ_BODY_CHARS + 2);
+    let target = original_chars
+        .saturating_sub(required_savings_chars.max(1))
+        .max(minimum)
+        .min(original_chars.saturating_sub(1));
+    if target <= hint.chars().count().saturating_add(2) {
+        return Ok(None);
+    }
+    let body_budget = target - hint.chars().count() - 2;
+    let excerpt = file_read_excerpt(&projection.model_text, body_budget);
+    let replacement = format!("{}\n\n{hint}", excerpt.trim_end());
+    let reduction = OutputReduction::new(
+        OutputReductionKind::GenericExcerpt,
+        "request-pressure-excerpt",
+        "assembled request still exceeded context after checkpoint recovery",
+        projection.model_text.len(),
+        replacement.len(),
+        true,
+    );
+    let mimir_types::Message::ToolResult(result) = &mut messages[index] else {
+        unreachable!("candidate remains a tool result");
+    };
+    replace_tool_result_text(&mut result.content, &projection.model_text, &replacement);
+    Ok(Some(crate::events::ToolResultCompaction::from_reduction(
+        &tool_call_id,
+        &tool_name,
+        "file_read",
+        &reduction,
+        Some(artifact),
+    )))
+}
+
+pub(super) const CLEARED_OUTPUT_NOTE: &str = "[Older output cleared to fit the context window. Rerun the command or read the file again if you still need it, with narrower output.]";
+
+/// Last resort when a request still exceeds the window after checkpointing:
+/// shortens the oldest text tool output to its first lines plus a note. Only
+/// this request changes; history keeps the full output.
+pub(in crate::runner) fn clear_oldest_tool_output_for_pressure(
+    messages: &mut [mimir_types::Message],
+    required_savings_bytes: usize,
+) -> Option<crate::events::ToolResultCompaction> {
+    for message in messages {
+        let mimir_types::Message::ToolResult(result) = message else {
+            continue;
+        };
+        let mimir_types::ToolResultContent::Text(text) = &mut result.content else {
+            continue;
+        };
+        if text.ends_with(CLEARED_OUTPUT_NOTE) || text.len() <= CLEARED_OUTPUT_NOTE.len() * 2 {
+            continue;
+        }
+        let keep = text
+            .len()
+            .saturating_sub(required_savings_bytes.saturating_add(CLEARED_OUTPUT_NOTE.len() + 1));
+        let head = text
+            .get(..text.floor_char_boundary(keep))
+            .and_then(|head| head.rfind('\n').map(|end| &head[..end]))
+            .unwrap_or_default();
+        let replacement = if head.is_empty() {
+            CLEARED_OUTPUT_NOTE.to_string()
+        } else {
+            format!("{head}\n{CLEARED_OUTPUT_NOTE}")
+        };
+        let reduction = OutputReduction::new(
+            OutputReductionKind::GenericExcerpt,
+            "request-pressure-clear",
+            "assembled request still exceeded context after checkpoint recovery",
+            text.len(),
+            replacement.len(),
+            true,
+        );
+        *text = replacement;
+        return Some(crate::events::ToolResultCompaction::from_reduction(
+            &result.tool_call_id,
+            &result.tool_name,
+            "tool_output",
+            &reduction,
+            None,
+        ));
+    }
+    None
+}
+
+pub(in crate::runner) fn hydrate_artifact_recovery_paths_from_filesystem(
+    messages: &mut [mimir_types::Message],
+    artifact_root: Option<&ArtifactFilesystem>,
+) {
+    let Some(filesystem) = artifact_root else {
+        return;
+    };
+    for message in messages {
+        match message {
+            mimir_types::Message::ToolResult(result) => {
+                let model_text = result.display_content_text();
+                let Some(projection) =
+                    ToolOutputProjection::from_details(&result.details, model_text)
+                else {
+                    continue;
+                };
+                let runtime_text = projection.runtime_model_text(&filesystem.root);
+                if runtime_text != projection.model_text {
+                    replace_tool_result_text(
+                        &mut result.content,
+                        &projection.model_text,
+                        &runtime_text,
+                    );
+                }
+            }
+            mimir_types::Message::User(user) => {
+                let hints = checkpoint_artifacts_from_details(&user.details)
+                    .iter()
+                    .filter_map(|artifact| {
+                        runtime_artifact_hint_at_root(&filesystem.root, artifact)
+                    })
+                    .collect::<Vec<_>>();
+                if hints.is_empty() {
+                    continue;
+                }
+                let recovery = format!("\n\n## VERIFIED ARTIFACT RECOVERY\n{}", hints.join("\n"));
+                match &mut user.content {
+                    mimir_types::MessageContent::Text(text) => text.push_str(&recovery),
+                    mimir_types::MessageContent::Blocks(blocks) => {
+                        blocks.push(mimir_types::ContentBlock::ModelContext { text: recovery });
+                    }
+                }
+            }
+            mimir_types::Message::Assistant(_) | mimir_types::Message::System(_) => {}
+        }
+    }
+}
+fn replace_tool_result_text(
+    content: &mut mimir_types::ToolResultContent,
+    persisted_text: &str,
+    runtime_text: &str,
+) {
+    match content {
+        mimir_types::ToolResultContent::Text(text) => {
+            *text = text.replace(persisted_text, runtime_text);
+        }
+        mimir_types::ToolResultContent::Blocks(blocks) => {
+            for block in blocks {
+                if let mimir_types::ContentBlock::Text { text, .. } = block {
+                    *text = text.replace(persisted_text, runtime_text);
+                }
+            }
+        }
+    }
+}
+
+fn generic_excerpt(content: &str, target: usize) -> String {
+    if content.chars().count() <= target {
+        return content.to_string();
+    }
+    if target == 0 {
+        return String::new();
+    }
+
+    let total_chars = content.chars().count();
+    let maximum_marker = format!("\n\n[... {total_chars} chars omitted ...]\n\n");
+    let marker_budget = maximum_marker.chars().count();
+    if marker_budget >= target {
+        return content.chars().take(target).collect();
+    }
+
+    let content_budget = target - marker_budget;
+    let head_chars = content_budget.saturating_mul(7) / 10;
+    let tail_chars = content_budget.saturating_sub(head_chars);
+    let mut head_end = byte_index_after_chars(content, head_chars);
+    let mut tail_start = byte_index_after_chars(content, total_chars.saturating_sub(tail_chars));
+    // Cut at line breaks when one is near, so a row such as `12:line` is kept
+    // whole or not at all.
+    if let Some(newline) = content[..head_end].rfind('\n')
+        && newline >= head_end / 2
+    {
+        head_end = newline;
+    }
+    if let Some(newline) = content[tail_start..].find('\n')
+        && newline < (content.len() - tail_start) / 2
+    {
+        tail_start += newline + 1;
+    }
+    let omitted = content[head_end..tail_start].chars().count();
+    let excerpt = format!(
+        "{}\n\n[... {omitted} chars omitted ...]\n\n{}",
+        &content[..head_end],
+        &content[tail_start..]
+    );
+    debug_assert!(excerpt.chars().count() <= target);
+    excerpt
+}
+
+/// Keeps the leading complete rows of a file read.
+fn file_read_excerpt(content: &str, target: usize) -> String {
+    const NOTICE: &str =
+        "[Remaining rows omitted; call read_file with the needed line range to see them.]";
+    if content.chars().count() <= target {
+        return content.to_string();
+    }
+    if target <= NOTICE.len() {
+        return NOTICE.chars().take(target).collect();
+    }
+    let mut remaining = target - NOTICE.len() - 1;
+    let mut output = String::new();
+    for line in content.lines() {
+        let cost = line.chars().count() + 1;
+        if cost > remaining {
+            break;
+        }
+        output.push_str(line);
+        output.push('\n');
+        remaining -= cost;
+    }
+    // A prefix keeps every row under its own file header; a detached tail
+    // would show rows under the last header of the head instead.
+    output.push_str(NOTICE);
+    output
+}
+
+fn byte_index_after_chars(content: &str, chars: usize) -> usize {
+    content
+        .char_indices()
+        .nth(chars)
+        .map_or(content.len(), |(index, _)| index)
+}

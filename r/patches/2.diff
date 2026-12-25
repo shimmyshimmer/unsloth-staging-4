@@ -1,0 +1,346 @@
+diff --git a/mimir/crates/mimir-agent/src/runner/run_loop.rs b/mimir/crates/mimir-agent/src/runner/run_loop.rs
+index 9baeabe6b3..5dff60c2d7 100644
+--- a/mimir/crates/mimir-agent/src/runner/run_loop.rs
++++ b/mimir/crates/mimir-agent/src/runner/run_loop.rs
+@@ -1184,6 +1184,37 @@ async fn handle_stop_reason_base(
+         StopReason::ToolUse => {
+             handle_tool_use_stop(agent, event_tx, state, turn, response, execution).await
+         }
++        StopReason::MaxTokens if response.message.has_tool_call() => {
++            // The reply ended while its last block was being written. Calls
++            // before a cut call are complete and run.
++            let cut_last_call = matches!(
++                response.message.content_blocks().last(),
++                Some(mimir_types::ContentBlock::ToolCall { .. })
++            );
++            let action = run_tool_calls(
++                agent,
++                event_tx,
++                state,
++                turn,
++                response,
++                execution,
++                cut_last_call,
++            )
++            .await?;
++            // Complete calls ran, so the reply got somewhere.
++            let only_a_cut_call =
++                cut_last_call && response.message.get_tool_call_blocks().len() == 1;
++            if !only_a_cut_call {
++                state.stop_policy.reset_max_tokens();
++            }
++            Ok(
++                if !only_a_cut_call || state.stop_policy.count_max_tokens() {
++                    action
++                } else {
++                    TurnAction::Break
++                },
++            )
++        }
+         StopReason::MaxTokens => Ok(handle_max_tokens_stop(state)),
+         StopReason::StopSequence | StopReason::ContentFilter | StopReason::Error => {
+             Ok(handle_terminal_stop())
+@@ -1201,6 +1232,19 @@ async fn handle_tool_use_stop(
+     execution: &ExecutionController,
+ ) -> Result<TurnAction> {
+     state.stop_policy.reset_max_tokens();
++    run_tool_calls(agent, event_tx, state, turn, response, execution, false).await
++}
++
++async fn run_tool_calls(
++    agent: &Agent,
++    event_tx: &crate::SessionEventEmitter,
++    state: &mut StreamingRunState,
++    turn: u32,
++    response: &CompletionResponse,
++    execution: &ExecutionController,
++    cut_last_call: bool,
++) -> Result<TurnAction> {
++    state.stop_policy.tools_called();
+ 
+     let first_new_tool_call = state.tool_calls.len();
+     tool_pipeline::execute_tool_calls(
+@@ -1213,6 +1257,7 @@ async fn handle_tool_use_stop(
+             turn,
+             mode: state.mode,
+             execution,
++            cut_last_call,
+         },
+     )
+     .await?;
+diff --git a/mimir/crates/mimir-agent/src/runner/run_loop/tests/mod.rs b/mimir/crates/mimir-agent/src/runner/run_loop/tests/mod.rs
+index 76e3cee8ec..0d60000f3c 100644
+--- a/mimir/crates/mimir-agent/src/runner/run_loop/tests/mod.rs
++++ b/mimir/crates/mimir-agent/src/runner/run_loop/tests/mod.rs
+@@ -11,3 +11,5 @@ use crate::runner::{
+ include!("cancellation.rs");
+ 
+ include!("goals.rs");
++
++include!("replies.rs");
+diff --git a/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs b/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs
+new file mode 100644
+index 0000000000..b665a554b2
+--- /dev/null
++++ b/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs
+@@ -0,0 +1,143 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++/// Replays replies as raw stream events and records each request.
++#[derive(Clone)]
++struct ReplyScriptProvider {
++    replies: Arc<Mutex<VecDeque<Vec<StreamEvent>>>>,
++    requests: Arc<Mutex<Vec<CompletionRequest>>>,
++}
++
++impl ReplyScriptProvider {
++    fn new(replies: impl IntoIterator<Item = Vec<StreamEvent>>) -> Self {
++        Self {
++            replies: Arc::new(Mutex::new(replies.into_iter().collect())),
++            requests: Arc::new(Mutex::new(Vec::new())),
++        }
++    }
++
++    fn requests(&self) -> Vec<CompletionRequest> {
++        self.requests.lock().expect("reply requests").clone()
++    }
++}
++
++#[async_trait]
++impl Provider for ReplyScriptProvider {
++    fn name(&self) -> &'static str {
++        "reply-script"
++    }
++
++    fn context_window(&self, _: &str) -> u64 {
++        TEST_CONTEXT_WINDOW
++    }
++
++    fn capabilities(&self, _: &str) -> ProviderCapabilities {
++        ProviderCapabilities {
++            streaming: true,
++            tool_use: true,
++            thinking: true,
++            ..Default::default()
++        }
++    }
++
++    async fn complete(&self, request: CompletionRequest) -> Result<CompletionStream> {
++        self.requests.lock().expect("reply requests").push(request);
++        let events = self
++            .replies
++            .lock()
++            .expect("reply script")
++            .pop_front()
++            .expect("reply script exhausted");
++        let (tx, rx) = mpsc::channel(32);
++        tokio::spawn(async move {
++            for event in events {
++                let _ = tx.send(event).await;
++            }
++        });
++        Ok(CompletionStream::new(rx))
++    }
++}
++
++fn block(index: usize, block_type: &str, call: Option<&str>, body: StreamEvent) -> Vec<StreamEvent> {
++    vec![
++        StreamEvent::ContentBlockStart {
++            index,
++            block_type: block_type.into(),
++            id: call.map(|_| format!("call-{index}")),
++            name: call.map(str::to_string),
++            provider_data: serde_json::Value::Null,
++        },
++        body,
++        StreamEvent::ContentBlockStop { index },
++    ]
++}
++
++fn answer(text: &str) -> Vec<StreamEvent> {
++    block(
++        0,
++        "text",
++        None,
++        StreamEvent::TextDelta {
++            index: 0,
++            text: text.into(),
++        },
++    )
++}
++
++fn call(index: usize, name: &str, arguments: &str) -> Vec<StreamEvent> {
++    block(
++        index,
++        "tool_use",
++        Some(name),
++        StreamEvent::InputJsonDelta {
++            index,
++            partial_json: arguments.into(),
++        },
++    )
++}
++
++fn reply(blocks: Vec<Vec<StreamEvent>>, stop_reason: StopReason) -> Vec<StreamEvent> {
++    let mut events = blocks.into_iter().flatten().collect::<Vec<_>>();
++    events.push(StreamEvent::MessageDelta {
++        stop_reason: Some(stop_reason),
++        usage: Some(Usage::default()),
++    });
++    events.push(StreamEvent::MessageStop);
++    events
++}
++
++#[tokio::test]
++async fn a_reply_cut_inside_a_call_runs_the_complete_calls_before_it() {
++    let provider = ReplyScriptProvider::new([
++        reply(
++            vec![
++                call(0, "goal_mutation", "{}"),
++                call(1, "goal_mutation", r#"{"text": "unfini"#),
++            ],
++            StopReason::MaxTokens,
++        ),
++        reply(vec![answer("Done.")], StopReason::EndTurn),
++    ]);
++    let captured = provider.clone();
++    let runs = Arc::new(AtomicUsize::new(0));
++    let agent = Agent::builder()
++        .provider(provider)
++        .tool(GoalMutationTool(Arc::clone(&runs)))
++        .build()
++        .unwrap();
++
++    let output = run_agent(&agent, RunInput::new("Change both")).await.unwrap();
++
++    assert_eq!(output.text(), "Done.");
++    let requests = captured.requests();
++    let results = requests[1]
++        .messages
++        .iter()
++        .filter_map(Message::as_tool_result)
++        .map(mimir_types::ToolResultMessage::model_content_text)
++        .collect::<Vec<_>>();
++    assert_eq!(results.len(), 2, "{results:?}");
++    assert_eq!(results[0], "mutated", "{results:?}");
++    assert_eq!(runs.load(Ordering::SeqCst), 1);
++    assert!(results[1].contains("cut off before it was complete"), "{results:?}");
++}
+diff --git a/mimir/crates/mimir-agent/src/runner/stop.rs b/mimir/crates/mimir-agent/src/runner/stop.rs
+index 5ebdcfa5fa..b2b8a27a9a 100644
+--- a/mimir/crates/mimir-agent/src/runner/stop.rs
++++ b/mimir/crates/mimir-agent/src/runner/stop.rs
+@@ -49,9 +49,15 @@ impl StopPolicy {
+         StopDecision::Break
+     }
+ 
+-    pub(super) fn handle_max_tokens(&mut self, guidance: &mut GuidanceQueue) -> StopDecision {
++    /// Counts one more reply in a row that ended at the output limit; false
++    /// once they reach the retry limit.
++    pub(super) fn count_max_tokens(&mut self) -> bool {
+         self.max_tokens_retries = self.max_tokens_retries.saturating_add(1);
+-        if self.max_tokens_retries > MAX_TOKENS_RETRY_LIMIT {
++        self.max_tokens_retries <= MAX_TOKENS_RETRY_LIMIT
++    }
++
++    pub(super) fn handle_max_tokens(&mut self, guidance: &mut GuidanceQueue) -> StopDecision {
++        if !self.count_max_tokens() {
+             return StopDecision::Break;
+         }
+ 
+diff --git a/mimir/crates/mimir-agent/src/runner/tool_invocation.rs b/mimir/crates/mimir-agent/src/runner/tool_invocation.rs
+index c971860338..b87dab2cc1 100644
+--- a/mimir/crates/mimir-agent/src/runner/tool_invocation.rs
++++ b/mimir/crates/mimir-agent/src/runner/tool_invocation.rs
+@@ -83,6 +83,7 @@ impl ToolInvocationBroker {
+                 message_count: 0,
+                 origin: ToolInvocationOrigin::Plugin,
+                 mode,
++                cut_last_call: false,
+                 invocation_deadline: None,
+             },
+             nested_call_count: Arc::new(AtomicUsize::new(0)),
+@@ -115,10 +116,14 @@ pub(super) struct ToolBatchMetadata {
+     pub(super) message_count: usize,
+     pub(super) origin: ToolInvocationOrigin,
+     pub(super) mode: SessionMode,
++    /// The output limit ended the reply inside the batch's last call.
++    pub(super) cut_last_call: bool,
+ 
+     pub(super) invocation_deadline: Option<mimir_tools::InvocationDeadline>,
+ }
+ 
++const CUT_CALL: &str = "This call was cut off before it was complete and did not run.";
++
+ /// One call's request, with an invocation-local context that carries the
+ /// batch's broker and collects the call's nested artifact publications.
+ fn batch_request(
+@@ -184,6 +189,9 @@ pub(super) async fn run_tools_parallel_pinned(
+     let finish_goal_index = tool_use_blocks
+         .iter()
+         .position(|(_, name, _)| name == mimir_tools::tool_names::FINISH_GOAL);
++    let cut_index = metadata
++        .cut_last_call
++        .then(|| tool_use_blocks.len().saturating_sub(1));
+     let call_order = mimir_tools::file_access::CallOrder::new(tool_use_blocks.len());
+     let mut pending = tool_use_blocks
+         .iter()
+@@ -222,7 +230,15 @@ pub(super) async fn run_tools_parallel_pinned(
+                         );
+                     }
+                 };
+-                let result = if finish_goal_index.is_some_and(|finish| finish != index) {
++                let result = if cut_index == Some(index) {
++                    finish_tool_execution_observed(
++                        request,
++                        tool_input.clone(),
++                        ToolResult::error(CUT_CALL).with_retry_policy(ToolRetryPolicy::Refused),
++                        Instant::now(),
++                    )
++                    .await
++                } else if finish_goal_index.is_some_and(|finish| finish != index) {
+                     finish_tool_execution_observed(
+                         request,
+                         tool_input.clone(),
+diff --git a/mimir/crates/mimir-agent/src/runner/tool_pipeline.rs b/mimir/crates/mimir-agent/src/runner/tool_pipeline.rs
+index 6498a793f0..644ca2aa09 100644
+--- a/mimir/crates/mimir-agent/src/runner/tool_pipeline.rs
++++ b/mimir/crates/mimir-agent/src/runner/tool_pipeline.rs
+@@ -23,6 +23,8 @@ pub(super) struct ToolExecutionRunContext<'a> {
+     pub(super) turn: u32,
+     pub(super) mode: SessionMode,
+     pub(super) execution: &'a ExecutionController,
++    /// The output limit ended the reply inside its last call.
++    pub(super) cut_last_call: bool,
+ }
+ 
+ pub(super) async fn execute_tool_calls(
+@@ -60,6 +62,7 @@ pub(super) async fn execute_tool_calls(
+             message_count: msg_count,
+             origin: ToolInvocationOrigin::Model,
+             mode: run_context.mode,
++            cut_last_call: run_context.cut_last_call,
+ 
+             invocation_deadline,
+         },
+@@ -156,6 +159,7 @@ pub(super) async fn execute_tool_once(
+             message_count,
+             origin: ToolInvocationOrigin::User,
+             mode: SessionMode::Build,
++            cut_last_call: false,
+ 
+             invocation_deadline: None,
+         },
+diff --git a/mimir/crates/mimir-agent/src/runner/tool_runtime_tests.rs b/mimir/crates/mimir-agent/src/runner/tool_runtime_tests.rs
+index 32be95ea87..5fce312193 100644
+--- a/mimir/crates/mimir-agent/src/runner/tool_runtime_tests.rs
++++ b/mimir/crates/mimir-agent/src/runner/tool_runtime_tests.rs
+@@ -89,6 +89,7 @@ mod tests {
+     ) -> ToolBatchMetadata {
+         let mode = state.tool_ctx.session_mode;
+         ToolBatchMetadata {
++            cut_last_call: false,
+             turn: 1,
+             message_count: 1,
+             origin,

@@ -1,0 +1,297 @@
+diff --git a/mimir/crates/mimir-agent/src/runner/tool_invocation.rs b/mimir/crates/mimir-agent/src/runner/tool_invocation.rs
+index b87dab2cc1..50507bb98d 100644
+--- a/mimir/crates/mimir-agent/src/runner/tool_invocation.rs
++++ b/mimir/crates/mimir-agent/src/runner/tool_invocation.rs
+@@ -693,8 +693,14 @@ async fn run_single_tool(
+     {
+         result = ToolResult::error(error);
+     }
++    let shown = result.full_output.is_some().then(|| result.content.clone());
+     (executed_input, result) =
+         run_tool_post_execution(interception, &request, executed_input, result, pre.context).await;
++    // An interceptor that rewrote the shown text may have removed something
++    // from it on purpose, so the unedited output is not saved.
++    if shown.is_some_and(|shown| shown != result.content) {
++        result.full_output = None;
++    }
+     request.presentation = tool.presentation(&executed_input);
+     finish_tool_execution(request, executed_input, result, start)
+ }
+diff --git a/mimir/crates/mimir-agent/src/runner/tool_output/projection.rs b/mimir/crates/mimir-agent/src/runner/tool_output/projection.rs
+index 2d616485e4..6f20babe35 100644
+--- a/mimir/crates/mimir-agent/src/runner/tool_output/projection.rs
++++ b/mimir/crates/mimir-agent/src/runner/tool_output/projection.rs
+@@ -258,6 +258,11 @@ pub(in crate::runner) async fn project_tool_output_with_runtime(
+             None => unchanged_projection(raw, retention),
+         };
+     }
++    if let Some(full) = result.full_output.as_deref()
++        && let Some(artifact) = write_raw_output_artifact_with_runtime(runtime, full).await
++    {
++        return shortened_by_tool_projection(raw, full, artifact, retention);
++    }
+     if raw.chars().count() <= MAX_MODEL_TEXT_CHARS {
+         return unchanged_projection(raw, retention);
+     }
+@@ -290,6 +295,36 @@ pub(in crate::runner) async fn project_tool_output_with_runtime(
+         retention,
+     }
+ }
++/// The tool kept the parts of its output it shows; the whole goes to a file.
++fn shortened_by_tool_projection(
++    shown: &str,
++    full: &str,
++    artifact: RawOutputArtifact,
++    retention: ToolRetentionFacts,
++) -> ToolOutputProjection {
++    let hint = artifact_hint(&artifact);
++    let target = MAX_MODEL_TEXT_CHARS.saturating_sub(hint.chars().count().saturating_add(2));
++    let shown = generic_excerpt(shown, target);
++    let reduction = OutputReduction::new(
++        OutputReductionKind::GenericExcerpt,
++        "tool-excerpt",
++        "the tool shows the start and end of its output",
++        full.len(),
++        shown.len(),
++        true,
++    );
++    ToolOutputProjection {
++        display: ToolDisplayProjection {
++            text: full.to_string(),
++            availability: ToolDisplayAvailability::RawArtifactPreferred,
++        },
++        model_text: format!("{}\n\n{hint}", shown.trim_end()),
++        raw_artifact: Some(artifact),
++        reductions: vec![reduction],
++        retention,
++    }
++}
++
+ fn exact_recoverable_projection(
+     raw: &str,
+     artifact: RawOutputArtifact,
+diff --git a/mimir/crates/mimir-agent/src/runner/tool_runtime_tests.rs b/mimir/crates/mimir-agent/src/runner/tool_runtime_tests.rs
+index 5fce312193..e8c008e2cd 100644
+--- a/mimir/crates/mimir-agent/src/runner/tool_runtime_tests.rs
++++ b/mimir/crates/mimir-agent/src/runner/tool_runtime_tests.rs
+@@ -3696,6 +3696,70 @@ mod tests {
+             .expect("released nested publication must not block cleanup");
+     }
+ 
++    struct ShorteningTool;
++
++    #[async_trait]
++    impl Tool for ShorteningTool {
++        fn name(&self) -> &str {
++            "Shortening"
++        }
++
++        fn input_schema(&self) -> serde_json::Value {
++            json!({"type": "object"})
++        }
++
++        async fn execute(&self, _input: serde_json::Value, _ctx: &ToolContext) -> ToolResult {
++            let mut result = ToolResult::success("first\n[... 1 lines omitted ...]\nlast");
++            result.full_output = Some("first\ntoken=abc\nlast".to_string());
++            result
++        }
++    }
++
++    #[tokio::test]
++    async fn output_a_tool_shortened_is_saved_whole_unless_an_interceptor_rewrote_it() {
++        let temp = tempfile::tempdir().unwrap();
++        let parent = temp.path().canonicalize().unwrap();
++        for rewrites in [false, true] {
++            let interception = crate::AgentInterception::default();
++            let _rewrite = rewrites.then(|| {
++                interception.intercept_tool_post_execution(
++                    crate::InterceptionOwner::native("redact"),
++                    crate::InterceptionPlacement::Normal,
++                    |mut value| async move {
++                        value.result.content = value.result.content.replace("last", "[removed]");
++                        Ok(value)
++                    },
++                )
++            });
++            let root = parent.join(format!("artifacts-{rewrites}"));
++            let agent = Agent::builder()
++                .provider(mimir_test_support::NoopProvider::new())
++                .tool(ShorteningTool)
++                .agent_interception(interception)
++                .memory(mimir_memory::JsonlSessionStore::new(
++                    parent.join(format!("sessions-{rewrites}")),
++                ))
++                .session_id("shortened")
++                .tool_output_artifact_dir(&root)
++                .build()
++                .unwrap();
++            let finished = agent
++                .execute_tool_once("Shortening", json!({}))
++                .await
++                .unwrap();
++            assert_eq!(
++                finished
++                    .model_result
++                    .contains("Full raw tool output artifact"),
++                !rewrites,
++                "{}",
++                finished.model_result
++            );
++            assert_eq!(finished.result.contains("token=abc"), !rewrites);
++            assert!(finished.model_result.contains("lines omitted"));
++        }
++    }
++
+     #[tokio::test]
+     async fn nested_invocation_cannot_finish_a_goal() {
+         let agent = Agent::builder()
+diff --git a/mimir/crates/mimir-tools/src/result.rs b/mimir/crates/mimir-tools/src/result.rs
+index 2c4454c18b..8142756ea7 100644
+--- a/mimir/crates/mimir-tools/src/result.rs
++++ b/mimir/crates/mimir-tools/src/result.rs
+@@ -12,6 +12,8 @@ use crate::tool_presentation::ToolPresentationOverride;
+ #[derive(Debug, Clone)]
+ pub struct ToolResult {
+     pub content: String,
++    /// The whole output when `content` holds only its start and end.
++    pub full_output: Option<String>,
+ 
+     pub model_content: Option<Vec<ContentBlock>>,
+     pub is_error: bool,
+@@ -62,6 +64,7 @@ impl ToolResult {
+     pub fn success(content: impl Into<String>) -> Self {
+         Self {
+             content: content.into(),
++            full_output: None,
+             is_error: false,
+ 
+             model_content: None,
+@@ -80,6 +83,7 @@ impl ToolResult {
+     pub fn error(content: impl Into<String>) -> Self {
+         Self {
+             content: content.into(),
++            full_output: None,
+             is_error: true,
+ 
+             model_content: None,
+diff --git a/mimir/crates/mimir-tools/src/shell.rs b/mimir/crates/mimir-tools/src/shell.rs
+index a3fda96bb9..6a16f19254 100644
+--- a/mimir/crates/mimir-tools/src/shell.rs
++++ b/mimir/crates/mimir-tools/src/shell.rs
+@@ -882,17 +882,19 @@ async fn drain_session(
+             Err(error) => return ToolResult::error(error),
+         }
+     } else {
+-        String::new()
++        TerminalOutput::default()
+     };
+ 
+-    terminal_result(
++    let mut result = terminal_result(
+         ctx,
+         original,
+-        output,
++        output.text,
+         initial_response,
+         wait_info,
+         early_wait_outcome,
+-    )
++    );
++    result.full_output = output.full;
++    result
+ }
+ 
+ fn terminal_result(
+@@ -1046,10 +1048,23 @@ fn terminal_result_content(
+     )
+ }
+ 
++#[derive(Default)]
++struct TerminalOutput {
++    text: String,
++    /// Everything read when `text` leaves lines out.
++    full: Option<String>,
++}
++
++impl From<String> for TerminalOutput {
++    fn from(text: String) -> Self {
++        Self { text, full: None }
++    }
++}
++
+ fn drain_available_output(
+     ctx: &ToolContext,
+     original: &RetainedTerminal,
+-) -> Result<String, String> {
++) -> Result<TerminalOutput, String> {
+     let session_id = original.session_id;
+     let Some(initial) = ctx.tool_runtime.retained_terminal_state(original) else {
+         return Err(format!("Unknown retained session: {session_id}"));
+@@ -1076,6 +1091,7 @@ fn drain_available_output(
+             finished,
+             MAX_TERMINAL_READ_BYTES,
+         )
++        .map(|(text, consumed)| (text.into(), consumed))
+     }
+     .map_err(|error| format!("Failed to read retained output: {error}"))?;
+     if !ctx
+@@ -1129,13 +1145,13 @@ fn read_terminal_output(
+     Ok((output, u64::try_from(consumed).unwrap_or(u64::MAX)))
+ }
+ 
+-/// Reads all `len` unread bytes of a finished command and keeps the first and
+-/// last lines within the head and tail budgets, consuming everything.
++/// Reads all `len` unread bytes of a finished command, consuming everything.
++/// The text keeps the first and last lines within the head and tail budgets.
+ fn read_terminal_head_and_tail(
+     path: &Path,
+     start: u64,
+     len: u64,
+-) -> std::io::Result<(String, u64)> {
++) -> std::io::Result<(TerminalOutput, u64)> {
+     let mut file = OpenOptions::new().read(true).open(path)?;
+     file.seek(SeekFrom::Start(start))?;
+     let mut bytes = Vec::new();
+@@ -1143,7 +1159,7 @@ fn read_terminal_head_and_tail(
+     let consumed = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+     if bytes.len() <= FINISHED_OUTPUT_HEAD_BYTES + FINISHED_OUTPUT_TAIL_BYTES {
+         let output = normalize_terminal_output(&String::from_utf8_lossy(&bytes));
+-        return Ok((output, consumed));
++        return Ok((output.into(), consumed));
+     }
+     // Cut at line ends so neither part starts or ends mid-line.
+     let head_end = bytes[..FINISHED_OUTPUT_HEAD_BYTES]
+@@ -1159,14 +1175,19 @@ fn read_terminal_head_and_tail(
+     let omitted_lines = omitted.split(|byte| *byte == b'\n').count() - 1;
+     let head = normalize_terminal_output(&String::from_utf8_lossy(&bytes[..head_end]));
+     let tail = normalize_terminal_output(&String::from_utf8_lossy(&bytes[tail_start..]));
+-    let output = format!(
+-        "{head}{}[... {omitted_lines} lines omitted. Narrow the command's output to what you need, for example with `2>&1 | grep -n PATTERN` or `2>&1 | tail -n 50`. ...]\n{tail}",
++    let text = format!(
++        "{head}{}[... {omitted_lines} lines omitted ...]\n{tail}",
+         if head.ends_with('\n') || head.is_empty() {
+             ""
+         } else {
+             "\n"
+         },
+     );
++    let full = normalize_terminal_output(&String::from_utf8_lossy(&bytes));
++    let output = TerminalOutput {
++        text,
++        full: Some(full),
++    };
+     Ok((output, consumed))
+ }
+ 
+@@ -2516,7 +2537,10 @@ mod tests {
+             "{content}"
+         );
+         assert!(content.ends_with("\n19999\n20000\n"), "{content}");
+-        assert!(content.contains(" lines omitted. Narrow the command's output"));
++        assert!(content.contains(" lines omitted ...]"), "{content}");
++        assert!(!content.contains("Narrow"), "{content}");
++        let whole = (1..=20_000).fold(String::new(), |all, line| format!("{all}{line}\n"));
++        assert_eq!(result.full_output.as_deref(), Some(whole.as_str()));
+         let total = FINISHED_OUTPUT_HEAD_BYTES + FINISHED_OUTPUT_TAIL_BYTES;
+         assert!(content.len() < total + 512, "{}", content.len());
+     }

@@ -1,0 +1,372 @@
+diff --git a/mimir/crates/mimir-cli/src/config/mod.rs b/mimir/crates/mimir-cli/src/config/mod.rs
+index 917db1f96f..4f03022eec 100644
+--- a/mimir/crates/mimir-cli/src/config/mod.rs
++++ b/mimir/crates/mimir-cli/src/config/mod.rs
+@@ -173,6 +173,24 @@ impl ConfigStore {
+         self.agent_dir.join("models.json")
+     }
+ 
++    /// Whether models.json states the model's context window.
++    pub(crate) fn context_window_is_configured(&self, provider_id: &str, model_id: &str) -> bool {
++        read_optional_json(&self.models_path(), &mut Vec::new())
++            .as_ref()
++            .and_then(|root| {
++                root.get("providers")?
++                    .get(provider_id)?
++                    .get("models")?
++                    .as_object()
++            })
++            .and_then(|models| models.iter().rev().find(|(key, _)| key.trim() == model_id))
++            .is_some_and(|(_, model)| {
++                model
++                    .pointer("/limit/context")
++                    .is_some_and(|v| !v.is_null())
++            })
++    }
++
+     pub fn models_dev_cache_path(&self) -> PathBuf {
+         self.agent_dir.join("cache").join("models.dev.catalog.json")
+     }
+diff --git a/mimir/crates/mimir-cli/src/llm/connection.rs b/mimir/crates/mimir-cli/src/llm/connection.rs
+index 6816d4ecd8..ee817be8e9 100644
+--- a/mimir/crates/mimir-cli/src/llm/connection.rs
++++ b/mimir/crates/mimir-cli/src/llm/connection.rs
+@@ -17,6 +17,8 @@ use mimir_types::MimirError;
+ use tokio_util::sync::CancellationToken;
+ 
+ const MODEL_LIST_TIMEOUT: Duration = Duration::from_secs(10);
++/// A server on this machine or network answers at once or is not there.
++const LOCAL_CONTEXT_TIMEOUT: Duration = Duration::from_secs(2);
+ 
+ #[derive(Debug, Clone, PartialEq)]
+ pub struct ConnectionDraft {
+@@ -735,6 +737,71 @@ pub async fn saved_default_connection_with_discovery<S: BuildHasher>(
+         .map(|connection| (Some(connection), warnings))
+ }
+ 
++/// Asks a local server which context window it runs the model with, unless the
++/// person set one in models.json. A server can be restarted with another window
++/// at any time, so a remembered answer is not enough. Returns a notice when the
++/// window stays unknown.
++pub(crate) async fn read_local_context_window(
++    store: &crate::config::ConfigStore,
++    session_config: &mut crate::session::SessionConfig,
++    credentials: &HashMap<String, ProviderCredential>,
++    provider_id: &str,
++    model_id: &str,
++) -> Option<String> {
++    if provider_id == crate::runtime::studio_local::PROVIDER
++        || provider_is_externally_registered(session_config, provider_id)
++        || store.context_window_is_configured(provider_id, model_id)
++    {
++        return None;
++    }
++    let mut provider = registry_for_session(session_config)
++        .provider(provider_id)?
++        .clone();
++    if !is_local_server(&provider.base_url) || !supports_live_model_listing(provider.api_format) {
++        return None;
++    }
++    let draft = ConnectionDraft::new(provider.clone(), AuthStore::with_credentials(credentials));
++    let listed = tokio::time::timeout(LOCAL_CONTEXT_TIMEOUT, list_provider_models(&draft)).await;
++    if let Ok(Ok(listed)) = listed {
++        let model = Arc::make_mut(&mut provider.models)
++            .iter_mut()
++            .find(|model| model.id == model_id)?;
++        let wire_id = model.api_model_id.as_deref().unwrap_or(&model.id);
++        let window = listed
++            .iter()
++            .find(|entry| entry.id == wire_id)
++            // A llama-server lists its one model by file name and serves any name.
++            .or_else(|| listed.first().filter(|_| listed.len() == 1))
++            .and_then(|entry| entry.metadata.context_length);
++        if window.is_some() {
++            model.context_window = window;
++            session_config
++                .custom_providers
++                .insert(provider_id.to_string(), provider);
++            return None;
++        }
++    }
++    let known = provider
++        .model(model_id)
++        .is_some_and(|model| model.context_window.is_some());
++    (!known).then(|| {
++        format!(
++            "{provider_id}/{model_id}: the server does not say how large its context window is, so long sessions are only compressed after it refuses a request. Set limit.context for this model in {}.",
++            store.models_path().display()
++        )
++    })
++}
++
++/// Whether `base_url` names this machine or its private network.
++fn is_local_server(base_url: &str) -> bool {
++    url::Url::parse(base_url).is_ok_and(|url| match url.host() {
++        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private(),
++        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
++        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
++        None => false,
++    })
++}
++
+ fn environment_default_model(entry: &ProviderSpec) -> Option<String> {
+     let default_model = entry.default_model.trim();
+     if !default_model.is_empty() && entry.model(default_model).is_some() {
+@@ -852,3 +919,109 @@ fn is_auth_error(error: &MimirError) -> bool {
+             }
+     )
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{config::ConfigStore, session::SessionConfig};
++    use tokio::io::{AsyncReadExt, AsyncWriteExt};
++
++    #[test]
++    fn only_servers_on_this_machine_or_network_are_local() {
++        for (url, local) in [
++            ("http://127.0.0.1:8080/v1", true),
++            ("http://localhost:11434/v1", true),
++            ("http://[::1]:8080/v1", true),
++            ("http://192.168.1.20:8000/v1", true),
++            ("https://api.example.com/v1", false),
++            ("http://localhost.example.com/v1", false),
++            ("http://8.8.8.8/v1", false),
++            ("", false),
++        ] {
++            assert_eq!(is_local_server(url), local, "{url}");
++        }
++    }
++
++    /// Answers `/v1/models` with `entry` and `/props` with a 16,384 slot.
++    async fn serve(entry: &'static str) -> String {
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let address = listener.local_addr().unwrap();
++        tokio::spawn(async move {
++            while let Ok((mut stream, _)) = listener.accept().await {
++                let mut request = [0_u8; 2048];
++                let read = stream.read(&mut request).await.unwrap_or(0);
++                let request = String::from_utf8_lossy(&request[..read]).into_owned();
++                let body = if request.starts_with("GET /props ") {
++                    r#"{"default_generation_settings":{"n_ctx":16384},"total_slots":4}"#.to_string()
++                } else {
++                    format!(r#"{{"data":[{entry}]}}"#)
++                };
++                let _ = stream
++                    .write_all(
++                        format!(
++                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
++                            body.len()
++                        )
++                        .as_bytes(),
++                    )
++                    .await;
++            }
++        });
++        format!("http://{address}/v1")
++    }
++
++    #[tokio::test]
++    async fn a_local_servers_context_window_is_read_unless_configured() {
++        for (entry, limit, window, notice) in [
++            (
++                r#"{"id":"m","meta":{"n_ctx":32768,"n_ctx_train":262144}}"#,
++                None,
++                32_768,
++                false,
++            ),
++            // One model under another name, and a version that has only /props.
++            (
++                r#"{"id":"file.gguf","owned_by":"llamacpp","meta":{"n_ctx_train":262144}}"#,
++                None,
++                16_384,
++                false,
++            ),
++            (r#"{"id":"m","max_model_len":40960}"#, None, 40_960, false),
++            (
++                r#"{"id":"m","meta":{"n_ctx":32768}}"#,
++                Some(8192),
++                8_192,
++                false,
++            ),
++            (r#"{"id":"m"}"#, None, 0, true),
++        ] {
++            let base_url = serve(entry).await;
++            let tempdir = tempfile::tempdir().unwrap();
++            let store = ConfigStore::from_agent_dir(tempdir.path());
++            let mut model = serde_json::json!({});
++            if let Some(limit) = limit {
++                model["limit"] = serde_json::json!({"context": limit});
++            }
++            std::fs::write(
++                store.models_path(),
++                serde_json::json!({"providers": {"local": {
++                    "baseUrl": base_url, "api": "openai-chat-completions",
++                    "auth": "none", "models": {"m": model}
++                }}})
++                .to_string(),
++            )
++            .unwrap();
++            let (settings, warnings) = store.load_global_settings();
++            assert!(warnings.is_empty(), "{warnings:?}");
++            let mut session = SessionConfig::with_id(tempdir.path(), "local-window");
++            session.apply_settings(settings);
++            let credentials = HashMap::new();
++            let told =
++                read_local_context_window(&store, &mut session, &credentials, "local", "m").await;
++            assert_eq!(told.is_some(), notice, "{entry}: {told:?}");
++            let connection =
++                connection_for_saved_model("local", "m", &session, &credentials).unwrap();
++            assert_eq!(connection.context_window(), window, "{entry}");
++        }
++    }
++}
+diff --git a/mimir/crates/mimir-cli/src/runtime/host.rs b/mimir/crates/mimir-cli/src/runtime/host.rs
+index 19b3c7eba3..9805c8bb47 100644
+--- a/mimir/crates/mimir-cli/src/runtime/host.rs
++++ b/mimir/crates/mimir-cli/src/runtime/host.rs
+@@ -1764,7 +1764,7 @@ pub(crate) async fn resolve_default_connection(
+     credentials: &HashMap<String, ProviderCredential>,
+ ) -> Result<(Option<Connection>, Vec<String>)> {
+     let cancellation = tokio_util::sync::CancellationToken::new();
+-    let (saved, warnings) = connection::saved_default_connection_with_discovery(
++    let (saved, mut warnings) = connection::saved_default_connection_with_discovery(
+         store,
+         session,
+         credentials,
+@@ -1772,12 +1772,24 @@ pub(crate) async fn resolve_default_connection(
+     )
+     .await
+     .map_err(|error| eyre!(error))?;
+-    if let Some(connection) = saved {
+-        return Ok((Some(connection), warnings));
+-    }
+-    resolve_connection(session, credentials)
+-        .map(|connection| (connection, warnings))
+-        .map_err(|error| eyre!(error))
++    let connection = match saved {
++        Some(connection) => Some(connection),
++        None => resolve_connection(session, credentials).map_err(|error| eyre!(error))?,
++    };
++    let Some(selected) = &connection else {
++        return Ok((None, warnings));
++    };
++    let (provider, model) = (
++        selected.provider_id().to_string(),
++        selected.model().to_string(),
++    );
++    warnings.extend(
++        connection::read_local_context_window(store, session, credentials, &provider, &model).await,
++    );
++    // Resolved again with the window the server reported.
++    let refreshed =
++        connection::connection_for_saved_model(&provider, &model, session, credentials).ok();
++    Ok((refreshed.or(connection), warnings))
+ }
+ 
+ fn resolve_connection(
+diff --git a/mimir/crates/mimir-provider/src/discovery.rs b/mimir/crates/mimir-provider/src/discovery.rs
+index ee4c3c85b6..7ec35e2a5f 100644
+--- a/mimir/crates/mimir-provider/src/discovery.rs
++++ b/mimir/crates/mimir-provider/src/discovery.rs
+@@ -58,6 +58,13 @@ pub(crate) struct WireModelEntry {
+     fields: serde_json::Map<String, serde_json::Value>,
+ }
+ 
++pub(crate) fn is_llama_server(entry: &WireModelEntry) -> bool {
++    entry
++        .fields
++        .get("owned_by")
++        .is_some_and(|owner| owner == "llamacpp")
++}
++
+ pub(crate) fn parse_discovered_models(data: Vec<WireModelEntry>) -> Vec<DiscoveredModel> {
+     let mut models = data
+         .into_iter()
+@@ -86,7 +93,15 @@ pub(crate) fn parse_discovered_models(data: Vec<WireModelEntry>) -> Vec<Discover
+                     name: None,
+                     rank: None,
+                     reasoning_efforts: None,
+-                    context_length: number(&["/context_length", "/limit/context"]),
++                    // llama-server reports the context of one slot as `meta.n_ctx`,
++                    // vLLM and SGLang as `max_model_len`.
++                    context_length: number(&[
++                        "/context_length",
++                        "/limit/context",
++                        "/meta/n_ctx",
++                        "/max_model_len",
++                    ])
++                    .filter(|tokens| *tokens > 0),
+                     max_input_tokens: number(&["/max_input_tokens", "/limit/input"]),
+                     max_output_tokens: number(&[
+                         "/max_output_tokens",
+@@ -115,3 +130,31 @@ pub(crate) fn parse_discovered_models(data: Vec<WireModelEntry>) -> Vec<Discover
+     models.dedup_by(|a, b| a.id == b.id);
+     models
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn local_servers_report_the_context_they_run_with() {
++        for (entry, expected) in [
++            (
++                serde_json::json!({"id": "m", "meta": {"n_ctx": 32768, "n_ctx_train": 262_144}}),
++                Some(32_768),
++            ),
++            (
++                serde_json::json!({"id": "m", "max_model_len": 40960}),
++                Some(40_960),
++            ),
++            (serde_json::json!({"id": "m", "meta": {"n_ctx": 0}}), None),
++            (serde_json::json!({"id": "m", "meta": null}), None),
++            (
++                serde_json::json!({"id": "m", "context_length": 8192, "max_model_len": 4096}),
++                Some(8_192),
++            ),
++        ] {
++            let models = parse_discovered_models(vec![serde_json::from_value(entry).unwrap()]);
++            assert_eq!(models[0].metadata.context_length, expected);
++        }
++    }
++}
+diff --git a/mimir/crates/mimir-provider/src/openai.rs b/mimir/crates/mimir-provider/src/openai.rs
+index da669d0b8c..ec90ec0f75 100644
+--- a/mimir/crates/mimir-provider/src/openai.rs
++++ b/mimir/crates/mimir-provider/src/openai.rs
+@@ -81,7 +81,31 @@ impl OpenAiChatCompletions {
+ 
+         let response = request.send().await?;
+         let body: ModelsResponse = parse_models_response(response).await?;
+-        Ok(crate::discovery::parse_discovered_models(body.data))
++        let llama_server = body.data.iter().any(crate::discovery::is_llama_server);
++        let mut models = crate::discovery::parse_discovered_models(body.data);
++        if llama_server
++            && let [model] = models.as_mut_slice()
++            && model.metadata.context_length.is_none()
++        {
++            model.metadata.context_length = self.llama_server_context().await;
++        }
++        Ok(models)
++    }
++
++    /// The context of one slot, which older llama-server versions report only
++    /// in `/props`, beside `/v1`.
++    async fn llama_server_context(&self) -> Option<u64> {
++        let base = self.base_url.trim_end_matches('/');
++        let origin = base.strip_suffix("/v1").unwrap_or(base);
++        let mut request = self.client.get(format!("{origin}/props"));
++        if let Some(auth_header) = request::auth_header(&self.auth) {
++            request = request.header("Authorization", auth_header);
++        }
++        let props: serde_json::Value = request.send().await.ok()?.json().await.ok()?;
++        props
++            .pointer("/default_generation_settings/n_ctx")?
++            .as_u64()
++            .filter(|tokens| *tokens > 0)
+     }
+ }
+ 

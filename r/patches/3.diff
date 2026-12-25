@@ -1,0 +1,302 @@
+diff --git a/mimir/crates/mimir-agent/src/contract.rs b/mimir/crates/mimir-agent/src/contract.rs
+index 7a4064fd7d..2a7513e45e 100644
+--- a/mimir/crates/mimir-agent/src/contract.rs
++++ b/mimir/crates/mimir-agent/src/contract.rs
+@@ -47,6 +47,7 @@ pub enum RequestGuidance {
+     RepeatedToolErrors,
+     MaxTokenContinuation,
+     TextToolCall,
++    BareThought,
+     StatusReminder,
+ 
+     AcceptancePacks {
+@@ -66,6 +67,7 @@ impl RequestGuidance {
+             Self::RepeatedToolErrors => "repeated_tool_errors",
+             Self::MaxTokenContinuation => "max_token_continuation",
+             Self::TextToolCall => "text_tool_call",
++            Self::BareThought => "bare_thought",
+             Self::StatusReminder => "status_reminder",
+ 
+             Self::AcceptancePacks { .. } => "acceptance_packs",
+@@ -86,6 +88,7 @@ impl RequestGuidance {
+             Self::RepeatedToolErrors
+             | Self::MaxTokenContinuation
+             | Self::TextToolCall
++            | Self::BareThought
+             | Self::StatusReminder
+             | Self::PlanIntent(_)
+             | Self::Custom(_) => "request_local_guidance",
+@@ -102,6 +105,7 @@ impl RequestGuidance {
+             }
+             Self::MaxTokenContinuation => "Continue from exactly where you stopped.".to_string(),
+             Self::TextToolCall => "Your last message wrote a tool call as text, so nothing ran. Call tools through the tool-calling interface; text is shown to the user as your answer.".to_string(),
++            Self::BareThought => "Your last reply held only reasoning: nothing ran and the user saw nothing. Continue the task and reason further if needed.".to_string(),
+             Self::StatusReminder => "If additional work already remains and this non-trivial task has no stable work-status snapshot, or its active milestone has actually changed, refresh the complete snapshot with `update_status` before continuing. If the work is otherwise complete or the current snapshot remains accurate, finish or continue normally without calling it. Never replace an otherwise-ready final response with a status-only tool call.".to_string(),
+ 
+             Self::AcceptancePacks { text, .. } | Self::PlanIntent(text) | Self::Custom(text) => text.clone(),
+diff --git a/mimir/crates/mimir-agent/src/runner/guidance.rs b/mimir/crates/mimir-agent/src/runner/guidance.rs
+index eaf48bfb72..0d76c172fc 100644
+--- a/mimir/crates/mimir-agent/src/runner/guidance.rs
++++ b/mimir/crates/mimir-agent/src/runner/guidance.rs
+@@ -29,6 +29,10 @@ impl GuidanceQueue {
+         self.push(RequestGuidance::TextToolCall);
+     }
+ 
++    pub(super) fn push_bare_thought(&mut self) {
++        self.push(RequestGuidance::BareThought);
++    }
++
+     pub(super) fn push_status_reminder(&mut self) {
+         self.push(RequestGuidance::StatusReminder);
+     }
+diff --git a/mimir/crates/mimir-agent/src/runner/model_turn.rs b/mimir/crates/mimir-agent/src/runner/model_turn.rs
+index bc8574d172..fd1800c055 100644
+--- a/mimir/crates/mimir-agent/src/runner/model_turn.rs
++++ b/mimir/crates/mimir-agent/src/runner/model_turn.rs
+@@ -20,7 +20,8 @@ use super::{
+     cancel,
+     context_events::{
+         emit_agent_event, emit_context_snapshot, emit_model_request_start,
+-        emit_required_agent_event, emit_status, record_completed_model_turn,
++        emit_required_agent_event, emit_status, record_auxiliary_usage_event,
++        record_completed_model_turn,
+     },
+     context_frame,
+     guidance::{GuidanceQueue, guidance_trace_names},
+@@ -392,6 +393,23 @@ struct ModelTurnState {
+     retry_count: u32,
+     stream_retry_count: u32,
+     overflow_checkpoint_attempted: bool,
++    empty_replies: u32,
++}
++
++/// Times one request is sent again when its reply holds nothing at all.
++const EMPTY_REPLY_LIMIT: u32 = 2;
++
++fn is_empty_reply(response: &CompletionResponse) -> bool {
++    response.stop_reason == mimir_types::StopReason::EndTurn
++        && response
++            .message
++            .content_blocks()
++            .iter()
++            .all(|block| match block {
++                mimir_types::ContentBlock::Text { text, .. } => text.trim().is_empty(),
++                mimir_types::ContentBlock::Thinking { thinking, .. } => thinking.trim().is_empty(),
++                _ => false,
++            })
+ }
+ 
+ impl ModelTurnState {
+@@ -585,6 +603,7 @@ async fn prepare_model_turn(
+         retry_count: 0,
+         stream_retry_count: 0,
+         overflow_checkpoint_attempted: false,
++        empty_replies: 0,
+     };
+ 
+     let before_checkpoint_tokens = request_input_tokens(&state.request_bundle, &state.analysis);
+@@ -751,6 +770,14 @@ async fn advance_model_turn(
+     )
+     .await?
+     {
++        ModelAttemptOutcome::Complete(response)
++            if is_empty_reply(&response) && state.empty_replies < EMPTY_REPLY_LIMIT =>
++        {
++            // The same request again: it is still in the server's prompt cache.
++            state.empty_replies += 1;
++            record_auxiliary_usage_event(agent, event_tx, &response.usage).await;
++            Ok(None)
++        }
+         ModelAttemptOutcome::Complete(mut response) => {
+             attach_request_token_anchor(&mut response, &state.request_bundle, &state.analysis);
+             attach_prompt_cache_key(&mut response, &state.request_bundle.request);
+diff --git a/mimir/crates/mimir-agent/src/runner/run_loop.rs b/mimir/crates/mimir-agent/src/runner/run_loop.rs
+index 5dff60c2d7..98ee0ebc2f 100644
+--- a/mimir/crates/mimir-agent/src/runner/run_loop.rs
++++ b/mimir/crates/mimir-agent/src/runner/run_loop.rs
+@@ -1126,11 +1126,24 @@ async fn handle_stop_reason_base(
+                 state.guidance.push_text_tool_call();
+                 return Ok(TurnAction::ContinueImmediately);
+             }
+-            let Some(task) = agent
++            let task = agent
+                 .runtime
+                 .tool_extensions
+-                .get::<mimir_types::GoalContext>()
+-            else {
++                .get::<mimir_types::GoalContext>();
++            // An active goal starts another round by itself.
++            let goal_active = task
++                .as_ref()
++                .and_then(|task| task.controller.snapshot())
++                .is_some_and(|record| record.phase == mimir_types::GoalPhase::Active);
++            if !goal_active
++                && state
++                    .stop_policy
++                    .continue_after_bare_thought(&response.message)
++            {
++                state.guidance.push_bare_thought();
++                return Ok(TurnAction::ContinueImmediately);
++            }
++            let Some(task) = task else {
+                 return Ok(stop_decision_action(StopPolicy::handle_end_turn()));
+             };
+             let Some(record) = task.controller.snapshot() else {
+diff --git a/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs b/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs
+index b665a554b2..4616a5c212 100644
+--- a/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs
++++ b/mimir/crates/mimir-agent/src/runner/run_loop/tests/replies.rs
+@@ -72,6 +72,19 @@ fn block(index: usize, block_type: &str, call: Option<&str>, body: StreamEvent)
+     ]
+ }
+ 
++fn thought(text: &str) -> Vec<StreamEvent> {
++    block(
++        0,
++        "thinking",
++        None,
++        StreamEvent::ThinkingDelta {
++            index: 0,
++            thinking: text.into(),
++            kind: ThinkingKind::Full,
++        },
++    )
++}
++
+ fn answer(text: &str) -> Vec<StreamEvent> {
+     block(
+         0,
+@@ -106,6 +119,65 @@ fn reply(blocks: Vec<Vec<StreamEvent>>, stop_reason: StopReason) -> Vec<StreamEv
+     events
+ }
+ 
++#[tokio::test]
++async fn a_thought_alone_goes_on_and_stays_in_the_history() {
++    let provider = ReplyScriptProvider::new([
++        reply(vec![thought("I should read the file.")], StopReason::EndTurn),
++        reply(vec![answer("The file is empty.")], StopReason::EndTurn),
++    ]);
++    let captured = provider.clone();
++    let agent = Agent::builder().provider(provider).build().unwrap();
++
++    let output = run_agent(&agent, RunInput::new("What is in the file?"))
++        .await
++        .unwrap();
++
++    assert_eq!(output.text(), "The file is empty.");
++    let requests = captured.requests();
++    assert_eq!(requests.len(), 2);
++    assert!(
++        crate::runner::retained_context::text(&requests[1]).contains("held only reasoning")
++    );
++    assert!(requests[1].messages.iter().any(|message| {
++        message.content_blocks().iter().any(|block| {
++            matches!(block, mimir_types::ContentBlock::Thinking { thinking, .. }
++                if thinking == "I should read the file.")
++        })
++    }));
++}
++
++#[tokio::test]
++async fn an_empty_reply_is_asked_again_unchanged_at_most_twice() {
++    for empties in [1, 5] {
++        let replies = (0..empties)
++            .map(|_| reply(Vec::new(), StopReason::EndTurn))
++            .chain([reply(vec![answer("Hi.")], StopReason::EndTurn)]);
++        let provider = ReplyScriptProvider::new(replies);
++        let captured = provider.clone();
++        let agent = Agent::builder().provider(provider).build().unwrap();
++
++        let output = run_agent(&agent, RunInput::new("Hello")).await.unwrap();
++
++        let requests = captured.requests();
++        assert_eq!(output.text(), if empties == 1 { "Hi." } else { "" });
++        assert_eq!(requests.len(), if empties == 1 { 2 } else { 3 });
++        assert!(requests.iter().all(|request| request.messages == requests[0].messages));
++    }
++}
++
++#[tokio::test]
++async fn thoughts_alone_end_the_run_after_two_in_a_row() {
++    let provider = ReplyScriptProvider::new(
++        (0..3).map(|_| reply(vec![thought("Hm.")], StopReason::EndTurn)),
++    );
++    let captured = provider.clone();
++    let agent = Agent::builder().provider(provider).build().unwrap();
++
++    run_agent(&agent, RunInput::new("Hello")).await.unwrap();
++
++    assert_eq!(captured.requests().len(), 3);
++}
++
+ #[tokio::test]
+ async fn a_reply_cut_inside_a_call_runs_the_complete_calls_before_it() {
+     let provider = ReplyScriptProvider::new([
+diff --git a/mimir/crates/mimir-agent/src/runner/stop.rs b/mimir/crates/mimir-agent/src/runner/stop.rs
+index b2b8a27a9a..3a0c59334b 100644
+--- a/mimir/crates/mimir-agent/src/runner/stop.rs
++++ b/mimir/crates/mimir-agent/src/runner/stop.rs
+@@ -6,11 +6,15 @@ use std::fmt::Write as _;
+ 
+ use sha2::{Digest, Sha256};
+ 
++use mimir_types::ContentBlock;
++
+ use crate::FinishedTool;
+ 
+ use super::guidance::GuidanceQueue;
+ 
+ const MAX_TOKENS_RETRY_LIMIT: u32 = 3;
++/// Replies in a row holding only a thought after which the model is asked to go on.
++const BARE_THOUGHT_LIMIT: u32 = 2;
+ const DOOM_LOOP_WINDOW: usize = 6;
+ const DOOM_LOOP_IDENTICAL_FAILURES: usize = 3;
+ // Tool inputs can contain long commands or generated JSON. Keep signatures bounded so
+@@ -30,6 +34,7 @@ pub(super) struct StopPolicy {
+     max_tokens_retries: u32,
+     doom_loop_warned: bool,
+     text_tool_call_nudged: bool,
++    bare_thoughts: u32,
+ }
+ 
+ impl StopPolicy {
+@@ -37,10 +42,25 @@ impl StopPolicy {
+         Self::default()
+     }
+ 
++    /// The model called tools, so corrections count from zero again.
++    pub(super) fn tools_called(&mut self) {
++        self.bare_thoughts = 0;
++    }
++
+     pub(super) fn reset_max_tokens(&mut self) {
+         self.max_tokens_retries = 0;
+     }
+ 
++    /// Whether the model goes on after a reply that was a thought alone, rather
++    /// than the run ending without an answer.
++    pub(super) fn continue_after_bare_thought(&mut self, message: &mimir_types::Message) -> bool {
++        if !is_bare_thought(message) || self.bare_thoughts >= BARE_THOUGHT_LIMIT {
++            return false;
++        }
++        self.bare_thoughts += 1;
++        true
++    }
++
+     pub(super) const fn handle_end_turn() -> StopDecision {
+         StopDecision::Break
+     }
+@@ -131,6 +151,13 @@ fn is_text_tool_call(answer: &str, tool_names: &[String]) -> bool {
+     })
+ }
+ 
++fn is_bare_thought(message: &mimir_types::Message) -> bool {
++    let blocks = message.content_blocks();
++    !message.has_tool_call()
++        && !blocks.iter().any(|block| matches!(block, ContentBlock::Text { text, .. } if !text.trim().is_empty()))
++        && blocks.iter().any(|block| matches!(block, ContentBlock::Thinking { thinking, .. } if !thinking.trim().is_empty()))
++}
++
+ fn failed_invocation_key(tool_call: &FinishedTool) -> Option<String> {
+     if !tool_call.is_error {
+         return None;
