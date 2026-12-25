@@ -1,0 +1,36 @@
+name: qo
+on:
+  push:
+    branches: [mimir-w49]
+    paths: ["qo/**", ".github/workflows/qo.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: mimir-w49-qo
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [A, B, C, D]
+        model: ["gemma-4-E2B-it-GGUF:gemma-4-E2B-it-UD-Q4_K_XL.gguf:12:--temp 1.0 --top-p 0.95 --top-k 64 --min-p 0", "Qwen3.5-4B-GGUF:Qwen3.5-4B-UD-Q4_K_XL.gguf:6:--temp 0.7 --top-p 0.8 --top-k 20 --min-p 0 --presence-penalty 1.5"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - env: {GH_TOKEN: "${{ github.token }}", M: "${{ matrix.model }}"}
+        run: |
+          pip install -q huggingface_hub
+          mkdir ll; gh release download b13708 -R ggml-org/llama.cpp -p "llama-b13708-bin-ubuntu-x64.tar.gz" -D ll; tar xzf ll/*.tar.gz -C ll; s=$(find $PWD/ll -name llama-server)
+          IFS=: read -r repo file n flags <<< "$M"; p=$(python -c "from huggingface_hub import hf_hub_download as d; print(d('unsloth/$repo','$file'))")
+          LD_LIBRARY_PATH=$(dirname $s) $s -m "$p" -c 16384 -np 1 --jinja --port 8099 $flags > srv.log 2>&1 &
+          for i in $(seq 200); do curl -sf localhost:8099/health && break; sleep 1; done
+          mkdir -p out; python qo/run.py ${{ matrix.arm }} $n 8099 "out/${{ matrix.arm }}_${file%%.*}.json"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: "qo-${{ matrix.arm }}-${{ strategy.job-index }}", path: out, retention-days: 3}
