@@ -1399,7 +1399,6 @@ export const nl = {
       exportDescription: "Modellen exporteren",
       trainChecking:
         "Deze computer controleren op ondersteuning voor training...",
-      videoChecking: "Deze computer controleren op ondersteuning voor video...",
       more: "Meer",
       customizeSidebar: "Zijbalk aanpassen",
       customizeProfileMenu: "Profielmenu aanpassen",
@@ -7420,6 +7419,7 @@ export const nl = {
       chatAboutThis: "Hierover chatten",
       chatWithModel: "Chatten met dit model",
       editImage: "Afbeelding bewerken",
+      makeVideo: "Video maken",
       addToFavorites: "Toevoegen aan favorieten",
       regenerateTitle: "Titel opnieuw genereren",
       removeFromFavorites: "Verwijderen uit favorieten",

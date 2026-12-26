@@ -78,6 +78,7 @@ type InsetStyle = Pick<
 const insetScopes = new Set<HTMLElement>();
 const insetValues = new Map<string, string>();
 const insetListeners = new Set<() => void>();
+const scopeListeners = new Set<() => void>();
 
 function notifyInsetChange(): void {
   for (const listener of insetListeners) listener();
@@ -126,6 +127,7 @@ export function cornerInsetScope(
   for (const [name, value] of insetValues) {
     element.style.setProperty(name, value);
   }
+  for (const listener of scopeListeners) listener();
   return () => {
     insetScopes.delete(element);
   };
@@ -134,6 +136,7 @@ export function cornerInsetScope(
 export const COMPOSER_CLEARANCE_VAR = "--studio-composer-clearance";
 // 16px inset + 44px button + 16px gap
 const CORNER_RAIL_COLUMN = 76;
+const CORNER_CARD_AIR = 32;
 const composerClearances = new Map<object, number>();
 
 function applyComposerClearance(): void {
@@ -141,28 +144,59 @@ function applyComposerClearance(): void {
   cornerInsets.style.setProperty(COMPOSER_CLEARANCE_VAR, lift > 0 ? `${lift}px` : "");
 }
 
+const cornerRails = () =>
+  [...insetScopes].filter((scope) => scope.dataset.overlayRail !== undefined);
+
+function widestRailCard(): number {
+  const widths = cornerRails().flatMap((rail) =>
+    [...rail.children].map((card) => (card as HTMLElement).offsetWidth),
+  );
+  return Math.max(0, ...widths) + CORNER_CARD_AIR;
+}
+
+/** Lifts the corner rail above `composer` while it reaches into the rail's column (#14146); compare panes each register.
+ *  `clearCards` measures that column by the widest card up, so an update card never covers the buttons. */
 export function watchComposerClearance(
   composer: HTMLElement,
   uiSpaceScale = 1,
+  clearCards = false,
 ): () => void {
   const key = {};
   const apply = () => {
     const rect = composer.getBoundingClientRect();
     const intrudes =
       rect.height > 0 &&
-      window.innerWidth - rect.right < CORNER_RAIL_COLUMN * uiSpaceScale;
-    // Subtracting 8 leaves 8px beside the composer, given the rail's 16px gutter.
+      window.innerWidth - rect.right <
+        Math.max(
+          CORNER_RAIL_COLUMN * uiSpaceScale,
+          clearCards ? widestRailCard() : 0,
+        );
+    // The rail already keeps a 16px gutter; this leaves 8px between it and the composer.
     const lift = intrudes ? Math.round(window.innerHeight - rect.top - 8) : 0;
     if (lift > 0) composerClearances.set(key, lift);
     else composerClearances.delete(key);
     applyComposerClearance();
   };
   apply();
-  const observer = new ResizeObserver(apply);
+  const observer = new ResizeObserver(() => {
+    apply();
+    // A popover that grew is moved into place a frame later.
+    if (clearCards) requestAnimationFrame(() => observed && apply());
+  });
+  let observed = true;
   observer.observe(composer);
+  const observeRails = () => {
+    for (const rail of cornerRails()) observer.observe(rail);
+  };
+  if (clearCards) {
+    observeRails();
+    scopeListeners.add(observeRails);
+  }
   window.addEventListener("resize", apply);
   return () => {
+    observed = false;
     observer.disconnect();
+    scopeListeners.delete(observeRails);
     window.removeEventListener("resize", apply);
     composerClearances.delete(key);
     applyComposerClearance();

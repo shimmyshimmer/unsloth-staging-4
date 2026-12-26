@@ -41,7 +41,8 @@ test("the backend stores every customization field the frontend sends", () => {
   );
 });
 
-test("Train and Video are still the capability-gated rows", async () => {
+// navRows is keyed by id, so a rename silently un-gates a capability row.
+test("Train is still the capability-gated row", async () => {
   const source = await readSrcAsync("components/app-sidebar.tsx");
   const rows = /const navRows: Record<SidebarNavItemId, NavRowDef> = \{([\s\S]*?)\n  \};/.exec(
     source,
@@ -63,7 +64,6 @@ test("Train and Video are still the capability-gated rows", async () => {
 
   for (const [id, disabled] of [
     ["train", /disabled: trainBlocked && !fullInstall,/],
-    ["video", /disabled: (?!chatOnlyMeasured)\w+,/],
   ] as const) {
     const body = bodies.get(id);
     assert.ok(body, `no ${id} row`);

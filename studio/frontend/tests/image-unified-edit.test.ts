@@ -30,6 +30,9 @@ import {
 } from "../src/features/images/image-size.ts";
 
 import { readSrc } from "./helpers/kit.ts";
+import { seedServerRecipes } from "./helpers/media-recipes.ts";
+
+seedServerRecipes();
 
 const QWEN21: DiffusionConditioning = {
   max_condition_images: 10,
@@ -263,7 +266,7 @@ test("restoreSettings reopens Edit and Reference instead of Create", () => {
     body,
     /const reopened = recipeWorkflowTab\(image\.workflow\)/,
   );
-  assert.match(body, /setInitImage\(null\)/);
+  assert.match(body, /handleInitChange\(null\)/);
   assert.match(body, /setReferenceImages\(/);
   assert.match(src, /usesInit && !initImage/);
   assert.match(src, /is empty\. Add it, or remove that slot\./);

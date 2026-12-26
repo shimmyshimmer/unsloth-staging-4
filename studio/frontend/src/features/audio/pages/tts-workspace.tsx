@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-import { type ReactNode, memo, useState } from "react";
-import { AdvancedDisclosure } from "@/components/advanced-disclosure";
+import { type ReactNode, useState } from "react";
 import {
   GalleryItemMenu,
-  GalleryPinBadge,
 } from "@/components/gallery-item-menu";
 import { StripDropLine } from "@/components/gallery-strip-reorder";
 import { Button } from "@/components/ui/button";
@@ -15,13 +13,22 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Progress } from "@/components/ui/progress";
-import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { ParamSlider } from "@/features/chat";
+import {
+  COMPOSER_INPUT,
+  COMPOSER_NOTE,
+  COMPOSER_RUN,
+  PanelGroup,
+  COMPOSER_STOP,
+  RunArrow,
+  ComposerPrompt,
+  StopRing,
+} from "@/features/create";
 import { formatRelativeShort } from "@/features/hub/lib/format";
 import { useSteadyActions } from "@/hooks/use-steady-actions";
 import { PillTabs } from "@/features/model-picker/components/model-selector/pill-tabs";
+import { useLibraryFavoritesStore } from "@/features/library/favorites-store";
 import { toast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import {
@@ -30,7 +37,7 @@ import {
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
 import { Copy01Icon } from "@/lib/copy-icon";
-import { PauseIcon, StopIcon } from "@/lib/media-control-icons";
+import { PauseIcon } from "@/lib/media-control-icons";
 import { PlayIcon } from "@/lib/play-icon";
 import { AiSpeechIcon } from "@/lib/hugeicons-derived";
 import { HugeiconsIcon } from "@hugeicons/react";
@@ -44,7 +51,6 @@ import {
   MOSS_TTS_FRAMES_PER_SECOND,
 } from "../audio-page-policy";
 import {
-  SPEECH_TEXT_EXAMPLES,
   TTS_MAX_TOKENS,
 } from "../audio-workspace-constants";
 import { audioModelLabel, formatClipDuration } from "../audio-workspace-utils";
@@ -54,21 +60,20 @@ import {
   ClipSendToMenu,
   PendingClipCard,
 } from "../components/clip-card";
-import { Field } from "../components/field";
+import { RailAdvanced } from "../components/rail-advanced";
 import {
   CLIPS_LIST,
   CLIP_ROW,
   CLIP_ROW_DURATION,
   CLIP_ROW_ICON,
   CLIP_ROW_MENU,
-  CLIP_ROW_PIN,
+  ClipStar,
   CLIP_ROW_SELECT,
   CLIP_ROW_TILE,
   ClipsCard,
   ClipsDeleteAll,
   ClipsCardEmpty,
 } from "../components/clips-card";
-import { PromptExamples } from "../components/prompt-examples";
 import { MusicSendToMenuItems } from "../components/music-send-to";
 import {
   VariationChips,
@@ -85,10 +90,12 @@ import { type AudioWorkflowId, audioWorkflowTab, clipWorkflow } from "../workflo
 export interface GenerateAction {
   label: string;
   onClick: () => void;
+  primary?: boolean;
 }
 
 export interface GenerateBlocker {
   reason: string;
+  quiet?: boolean;
   actions?: GenerateAction[];
 }
 
@@ -113,14 +120,8 @@ export function GenerateActions({ actions }: { actions?: GenerateAction[] }) {
   );
 }
 
-export const AUDIO_ACTION_BUTTON =
-  "relative z-10 disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100";
-export const AUDIO_GO_BUTTON =
-  "h-11 px-8 text-ui-14 bg-control-accent text-control-accent-foreground hover:bg-control-accent/85";
-export const AUDIO_STOP_BUTTON = "text-ui-13 hover:bg-muted dark:hover:bg-muted";
-export const AUDIO_NOTE_SLOT = "min-h-[1lh] text-ui-12 leading-normal";
+export const AUDIO_NOTE_SLOT = cn(COMPOSER_NOTE, "order-1 empty:hidden");
 
-/** Under Generate: why it is off, then the fixes. One alternative sits inline; several share a menu. */
 export function BlockerNote({
   id,
   blocker,
@@ -128,60 +129,104 @@ export function BlockerNote({
   id: string;
   blocker: GenerateBlocker;
 }) {
-  const [first, ...rest] = blocker.actions ?? [];
-  if (!first) {
+  const fix = blocker.actions?.find((action) => !action.primary);
+  const leads = blocker.actions?.some((action) => action.primary);
+  return (
+    <p id={id} className={blocker.quiet ? "sr-only" : undefined}>
+      {blocker.reason}
+      {fix && !leads ? (
+        <Button
+          type="button"
+          variant="link"
+          className="ml-1.5 h-auto p-0 text-ui-12 font-medium text-foreground underline decoration-foreground/25 underline-offset-2"
+          onClick={fix.onClick}
+        >
+          {fix.label}
+        </Button>
+      ) : null}
+    </p>
+  );
+}
+
+export function RunButton({
+  label,
+  shortcutLabel,
+  blocker,
+  describedBy,
+  disabled,
+  onRun,
+  running,
+}: {
+  label: string;
+  shortcutLabel: string;
+  blocker: GenerateBlocker | null;
+  describedBy?: string;
+  disabled: boolean;
+  onRun: () => void;
+  running: {
+    label: string;
+    progress: number | null;
+    onStop: (() => void) | null;
+  } | null;
+}) {
+  if (running) {
     return (
-      <p id={id} className="text-center text-ui-11p5 leading-normal text-muted-foreground">
-        {blocker.reason}
-      </p>
+      <Button
+        type="button"
+        variant="outline"
+        className={COMPOSER_STOP}
+        disabled={running.onStop === null}
+        onClick={() => running.onStop?.()}
+      >
+        <StopRing progress={running.progress} />
+        {running.label}
+      </Button>
     );
   }
-  const link =
-    "h-auto p-0 text-ui-11p5 font-normal text-muted-foreground underline underline-offset-2 decoration-foreground/25 hover:text-foreground";
+  if (blocker?.actions?.some((action) => action.primary)) {
+    const others = blocker.actions.filter((action) => !action.primary);
+    if (others.length === 0) return null;
+    return (
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild={true}>
+          <Button
+            type="button"
+            variant="ghost"
+            className="size-9 shrink-0 rounded-full p-0 text-muted-foreground hover:bg-wash-8 hover:text-foreground"
+            aria-label="Suggestions"
+            title="Suggestions"
+          >
+            <HugeiconsIcon
+              icon={SparklesIcon}
+              strokeWidth={1.75}
+              className="size-4.5"
+            />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent
+          align="end"
+          side="top"
+          sideOffset={8}
+          className="create-menu w-max"
+        >
+          {others.map((action) => (
+            <DropdownMenuItem key={action.label} onSelect={action.onClick}>
+              {action.label.charAt(0).toUpperCase() + action.label.slice(1)}
+            </DropdownMenuItem>
+          ))}
+        </DropdownMenuContent>
+      </DropdownMenu>
+    );
+  }
   return (
-    <div
-      id={id}
-      className="grid justify-items-center gap-0.5 text-center text-ui-11p5 leading-normal text-muted-foreground"
-    >
-      <span>{blocker.reason}</span>
-      <span className="flex flex-wrap items-center justify-center gap-x-1.5">
-        <Button type="button" variant="link" className={link} onClick={first.onClick}>
-          {first.label}
-        </Button>
-        {rest.length === 1 ? (
-          <>
-            <span>or</span>
-            <Button
-              type="button"
-              variant="link"
-              className={link}
-              onClick={rest[0].onClick}
-            >
-              {rest[0].label}
-            </Button>
-          </>
-        ) : rest.length > 1 ? (
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild={true}>
-              <Button
-                type="button"
-                variant="link"
-                className={link}
-              >
-                or another option
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="center">
-              {rest.map((action) => (
-                <DropdownMenuItem key={action.label} onSelect={action.onClick}>
-                  {action.label.charAt(0).toUpperCase() + action.label.slice(1)}
-                </DropdownMenuItem>
-              ))}
-            </DropdownMenuContent>
-          </DropdownMenu>
-        ) : null}
-      </span>
-    </div>
+    <RunArrow
+      label={label}
+      hint={`${label} (${shortcutLabel})`}
+      onClick={onRun}
+      disabled={disabled}
+      aria-describedby={describedBy}
+      aria-keyshortcuts="Control+Enter Meta+Enter"
+    />
   );
 }
 
@@ -198,8 +243,6 @@ export function TtsRailFields({
   handleEject,
   samplingControls,
   audioOptionSpecs: allAudioOptionSpecs,
-  advancedOpen,
-  setAdvancedOpen,
   temperature,
   mossFrameLimit,
   handleTemperatureChange,
@@ -240,12 +283,11 @@ export function TtsRailFields({
   | "handleAudioOptionsReset"
   | "ttsLoaded"
 > &
-  Pick<AudioHostState, "audioDevice" | "busy" | "status" | "setAdvancedOpen"> &
+  Pick<AudioHostState, "audioDevice" | "busy" | "status"> &
   Pick<AudioModelSlot, "handleEject"> & {
     musicGeneration: boolean;
     toolPanels: ReactNode;
     setAudioDeviceState: (next: string) => void;
-    advancedOpen: boolean;
     inputs?: ReactNode;
     claimedOptions?: ReadonlySet<string>;
   }) {
@@ -255,97 +297,48 @@ export function TtsRailFields({
   return (
     <>
       {inputs ?? (
-        <Field
-          label={musicGeneration ? "Lyrics" : "Text"}
-          htmlFor="audio-prompt"
+        <ComposerPrompt
           hint={
             musicGeneration
-              ? "Lyrics may use sections such as [verse] and [chorus]. The completed song lands in the gallery."
+              ? "Lyrics may use sections such as [verse] and [chorus]."
               : undefined
           }
+          save={musicGeneration ? undefined : { text: prompt, kind: "audio" }}
         >
           <Textarea
             data-type-to-activate="prompt"
             id="audio-prompt"
+            aria-label={musicGeneration ? "Lyrics" : "Text"}
+            rows={2}
             value={prompt}
             onChange={(event) => setPrompt(event.target.value)}
             placeholder={
               musicGeneration
                 ? "[verse]\nMorning light through the pines…\n\n[chorus]\n…"
-                : "Type the sentence to speak…"
+                : "Type what to say"
             }
-            className="min-h-28"
+            className={cn(COMPOSER_INPUT, "min-h-18")}
           />
-          {musicGeneration ? null : (
-            <PromptExamples
-              label="Example sentences"
-              examples={SPEECH_TEXT_EXAMPLES}
-              empty={!prompt.trim()}
-              onPick={setPrompt}
-              disabled={busy === "generating"}
-            />
-          )}
-        </Field>
+        </ComposerPrompt>
       )}
       {toolPanels}
-      {/* Always shown: where the model loads is an advanced choice on every audio page. */}
-      <AdvancedDisclosure
-        flush={true}
-        classNames={{
-          root: "gap-1 pb-0",
-          body: "gap-5",
-          description: "text-ui-12 leading-normal",
-        }}
-        open={advancedOpen}
-        onOpenChange={setAdvancedOpen}
-        description={
-          musicGeneration
-            ? "Generation length and model options. Changes apply to the next audio clip."
-            : samplingControls
-              ? "Generation sampling. Changes apply to the next audio clip."
-              : audioOptionSpecs.length > 0
-                ? "Model options. Changes apply to the next audio clip."
-                : "Where the model loads. Changes apply to the next load."
-        }
-      >
-        {/* Fields keep the rail's own spacing; the shared disclosure packs its children tighter. */}
-        <div className="flex flex-col gap-6">
-          {/* Field inlined: its label needs a form control, and PillTabs is a tablist. */}
-          <div className="grid gap-2">
-            <span className="text-ui-13 font-medium text-foreground">
-              Load model into
-            </span>
-            <PillTabs
-              ariaLabel="Load model into"
-              value={audioDevice === "cpu" ? "cpu" : "auto"}
-              disabled={busy !== null}
-              onValueChange={(value) => {
-                const next = value === "cpu" ? "cpu" : "auto";
-                if (next === audioDevice) return;
-                // MiniMax needs CUDA; the backend refusal cannot save an already-ejected model.
-                if (next === "cpu" && status?.audio_type === "minimax_music3") {
-                  toast.info(
-                    "MiniMax Music 3 needs a GPU, so it cannot be held in CPU RAM.",
-                  );
-                  return;
-                }
-                setAudioDeviceState(next);
-                if (ttsLoaded) handleEject();
-              }}
-              fit={true}
-              className="h-[calc(30px*var(--ui-space-scale,1))] self-start [&>button]:h-[calc(30px*var(--ui-space-scale,1))] [&>button]:px-6"
-              tabs={[
-                { value: "auto", label: "GPU when available" },
-                { value: "cpu", label: "CPU RAM" },
-              ]}
-            />
-            {/* Phrased as the next load: another client may have loaded the model on the other device. */}
-            <p className="text-ui-12 leading-normal text-muted-foreground">
-              {audioDevice === "cpu"
-                ? "New loads go into system RAM instead of the GPU. Slower to generate, and no GPU memory is used."
-                : "New loads use the GPU when there is one, and the CPU otherwise."}
-            </p>
-          </div>
+      <RailAdvanced>
+        <PanelGroup
+          title="Sound"
+          action={
+            Object.keys(audioOptionValues).length > 0 && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="-mr-2 h-6 rounded-full px-2 text-ui-12 text-muted-foreground"
+                onClick={handleAudioOptionsReset}
+              >
+                Reset
+              </Button>
+            )
+          }
+        >
           {!musicGeneration && samplingControls ? (
             <ParamSlider
               label="Temperature"
@@ -393,29 +386,47 @@ export function TtsRailFields({
             />
           ) : null}
           {audioOptionSpecs.length > 0 ? (
-            <>
-              <AudioOptionFields
-                specs={audioOptionSpecs}
-                values={audioOptionValues}
-                onChange={handleAudioOptionChange}
-                disabled={busy === "generating"}
-                family={status?.audio_family}
-              />
-              {Object.keys(audioOptionValues).length > 0 ? (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="self-start"
-                  onClick={handleAudioOptionsReset}
-                >
-                  Reset model options
-                </Button>
-              ) : null}
-            </>
+            <AudioOptionFields
+              specs={audioOptionSpecs}
+              values={audioOptionValues}
+              onChange={handleAudioOptionChange}
+              disabled={busy === "generating"}
+              family={status?.audio_family}
+            />
           ) : null}
-        </div>
-      </AdvancedDisclosure>
+        </PanelGroup>
+        <PanelGroup title="Load model into">
+            <PillTabs
+              ariaLabel="Load model into"
+              value={audioDevice === "cpu" ? "cpu" : "auto"}
+              disabled={busy !== null}
+              onValueChange={(value) => {
+                const next = value === "cpu" ? "cpu" : "auto";
+                if (next === audioDevice) return;
+                // MiniMax needs CUDA; the backend refusal cannot save an already-ejected model.
+                if (next === "cpu" && status?.audio_type === "minimax_music3") {
+                  toast.info(
+                    "MiniMax Music 3 needs a GPU, so it cannot be held in CPU RAM.",
+                  );
+                  return;
+                }
+                setAudioDeviceState(next);
+                if (ttsLoaded) handleEject();
+              }}
+              className="w-full"
+              tabs={[
+                { value: "auto", label: "GPU when available" },
+                { value: "cpu", label: "CPU RAM" },
+              ]}
+            />
+            {/* Phrased as the next load: another client may have loaded the model on the other device. */}
+            <p className="text-ui-12 leading-normal text-muted-foreground">
+              {audioDevice === "cpu"
+                ? "New loads go into system RAM instead of the GPU. Slower to generate, and no GPU memory is used."
+                : "New loads use the GPU when there is one, and the CPU otherwise."}
+            </p>
+        </PanelGroup>
+      </RailAdvanced>
     </>
   );
 }
@@ -435,7 +446,8 @@ export function TtsFooter({
   error,
   elapsedSeconds,
   secondaryAction,
-  loadNote = null,
+  note = null,
+  runLabel = "Generate",
 }: Pick<
   SpeechGeneration,
   | "handleGenerate"
@@ -452,93 +464,63 @@ export function TtsFooter({
     error: GenerateBlocker | null;
     elapsedSeconds: number | null;
     secondaryAction?: ReactNode;
-    loadNote?: string | null;
+    note?: ReactNode;
+    runLabel?: string;
   }) {
   return (
-    <div className="flex w-full flex-col gap-2.5">
-      {busy === "generating" && generationPresentation ? (
-        <>
-          <output
-            aria-live="polite"
-            aria-atomic="true"
-            className="text-center text-ui-12 text-muted-foreground"
-          >
+    <>
+      <div className={AUDIO_NOTE_SLOT}>
+        {generationPresentation && busy === "generating" ? (
+          <output aria-live="polite" aria-atomic="true">
             {generationPresentation.status}
             {elapsedSeconds !== null ? (
-              <span className="ml-1.5 font-mono tabular-nums">
+              <span className="ml-1.5 tabular-nums">
                 {formatClipDuration(elapsedSeconds)}
               </span>
             ) : null}
           </output>
-          <Progress
-            indeterminate
-            aria-label="Audio task in progress"
-            className="h-1.5"
-          />
-        </>
-      ) : null}
-      {loadNote && !generationPresentation ? (
-        <p className="text-center text-ui-12 leading-normal text-muted-foreground">
-          {loadNote}
-        </p>
-      ) : null}
-      <div className="flex items-center justify-center gap-2">
-        {secondaryAction}
-        <Button
-          className={cn(
-            AUDIO_ACTION_BUTTON,
-            generationPresentation ? AUDIO_STOP_BUTTON : AUDIO_GO_BUTTON,
-          )}
-          onClick={
-            generationPresentation?.canStop
-              ? handleStopGeneration
-              : handleGenerate
-          }
-          disabled={
-            generationPresentation
-              ? !generationPresentation.canStop
-              : busy !== null ||
-                !ttsLoaded ||
-                (!prompt.trim() && !lyricsOptional) ||
-                (musicNeedsDescription && !audioInstructions.trim()) ||
-                blocker !== null
-          }
-          variant={generationPresentation ? "outline" : "primary"}
-          aria-describedby={blocker ? "audio-generate-blocker" : undefined}
-          aria-keyshortcuts="Control+Enter Meta+Enter"
-          title={
-            generationPresentation ? undefined : `Generate (${shortcutLabel})`
-          }
-        >
-          {generationPresentation?.canStop ? (
-            <>
-              <HugeiconsIcon icon={StopIcon} className="mr-2 size-4" />
-              Stop
-            </>
-          ) : generationPresentation ? (
-            <>
-              <Spinner className="mr-2 size-4" />
-              {generationPresentation.actionLabel}
-            </>
-          ) : (
-            "Generate"
-          )}
-        </Button>
-      </div>
-      <div className={AUDIO_NOTE_SLOT}>
-        {blocker && !generationPresentation ? (
+        ) : generationPresentation ? null : blocker ? (
           <BlockerNote id="audio-generate-blocker" blocker={blocker} />
-        ) : error && !generationPresentation ? (
-          <p
-            role="alert"
-            className="text-center text-ui-11p5 leading-snug text-destructive"
-          >
+        ) : error ? (
+          <p role="alert" className="text-destructive">
             {error.reason}
             <GenerateActions actions={error.actions} />
           </p>
-        ) : null}
+        ) : (
+          note
+        )}
       </div>
-    </div>
+      <div className={cn(COMPOSER_RUN, "order-3")}>
+        {secondaryAction}
+        <RunButton
+          label={runLabel}
+          shortcutLabel={shortcutLabel}
+          blocker={blocker}
+          describedBy={blocker ? "audio-generate-blocker" : undefined}
+          onRun={handleGenerate}
+          disabled={
+            busy !== null ||
+            !ttsLoaded ||
+            (!prompt.trim() && !lyricsOptional) ||
+            (musicNeedsDescription && !audioInstructions.trim()) ||
+            blocker !== null
+          }
+          running={
+            generationPresentation
+              ? {
+                  label: generationPresentation.canStop
+                    ? "Stop"
+                    : generationPresentation.actionLabel,
+                  progress: null,
+                  onStop: generationPresentation.canStop
+                    ? handleStopGeneration
+                    : null,
+                }
+              : null
+          }
+        />
+      </div>
+    </>
   );
 }
 
@@ -563,218 +545,54 @@ function HistoryRowMeta({
   );
 }
 
-type ClipActions = Pick<
-  AudioGallery,
-  | "selectClip"
-  | "handleTogglePin"
-  | "handleArchiveClip"
-  | "handleDeleteClip"
-  | "handleDownloadClipById"
-  | "handleCopyPrompt"
-> & {
-  togglePreview: ReturnType<typeof useRowPreview>["toggle"];
-  tileProps: AudioGallery["historyReorder"]["tileProps"];
-  onUseTextAgain: (clip: AudioGalleryClip) => void;
-  onReuseSeed?: (seed: number) => void;
-  onSaveVoice: (clip: AudioGalleryClip) => void;
-};
-
-interface ClipMenuProps {
-  clip: AudioGalleryClip;
-  active: boolean;
-  sendHandlersFor: (clip: AudioGalleryClip) => ClipSendHandlers;
-  useAgainLabel: string;
-  showCopyText: boolean;
-  actions: ClipActions;
-}
-
-function ClipMenu({
+export function ClipMenuItems({
   clip,
-  variant,
-  active,
-  sendHandlersFor,
-  useAgainLabel,
-  showCopyText,
-  actions,
-}: ClipMenuProps & { variant: "row" | "toolbar" }) {
-  const {
-    handleTogglePin,
-    handleArchiveClip,
-    handleDeleteClip,
-    handleDownloadClipById,
-    handleCopyPrompt,
-    onUseTextAgain,
-    onReuseSeed,
-    onSaveVoice,
-  } = actions;
+  handlers,
+  onSaveVoice,
+  onUseTextAgain,
+  useAgainLabel = "Use text again",
+  onReuseSeed,
+  onCopyText,
+}: {
+  clip: AudioGalleryClip;
+  handlers: ClipSendHandlers;
+  onSaveVoice: (clip: AudioGalleryClip) => void;
+  onUseTextAgain: (clip: AudioGalleryClip) => void;
+  useAgainLabel?: string;
+  onReuseSeed?: (seed: number) => void;
+  onCopyText?: (text: string) => void;
+}) {
+  const seed = clip.settings?.seed;
   return (
-    <GalleryItemMenu
-      variant={variant}
-      noun="clip"
-      active={active}
-      pinned={Boolean(clip.pinned)}
-      archived={false}
-      onTogglePin={() => void handleTogglePin(clip.id, !clip.pinned)}
-      onToggleArchive={() => void handleArchiveClip(clip.id)}
-      onDelete={() => void handleDeleteClip(clip.id)}
-      onDownload={() => void handleDownloadClipById(clip)}
-      onAddToProject={(projectId) => addAudioClipToProject(clip.id, projectId)}
-      leadingItems={
-        <>
-          <ClipSendToMenu handlers={sendHandlersFor(clip)} />
-          {clipWorkflow(clip) === "music" ? null : (
-            <DropdownMenuItem onClick={() => onSaveVoice(clip)}>
-              <HugeiconsIcon
-                icon={FloppyDiskIcon}
-                strokeWidth={1.75}
-                className="size-icon"
-              />
-              Save as voice…
-            </DropdownMenuItem>
-          )}
-          <DropdownMenuItem onClick={() => onUseTextAgain(clip)}>
-            <HugeiconsIcon
-              icon={SparklesIcon}
-              strokeWidth={1.75}
-              className="size-icon"
-            />
-            {useAgainLabel}
-          </DropdownMenuItem>
-          {onReuseSeed && typeof clip.settings?.seed === "number" ? (
-            <DropdownMenuItem
-              onClick={() => onReuseSeed(Number(clip.settings?.seed))}
-            >
-              <HugeiconsIcon
-                icon={DiceFaces03Icon}
-                strokeWidth={1.75}
-                className="size-icon"
-              />
-              Reuse seed
-            </DropdownMenuItem>
-          ) : null}
-          {showCopyText ? (
-            <DropdownMenuItem onClick={() => void handleCopyPrompt(clip.prompt)}>
-              <HugeiconsIcon
-                icon={Copy01Icon}
-                strokeWidth={1.75}
-                className="size-icon"
-              />
-              Copy text
-            </DropdownMenuItem>
-          ) : null}
-          <MusicSendToMenuItems clip={clip} />
-        </>
-      }
-    />
+    <>
+      <ClipSendToMenu handlers={handlers} />
+      {/* A song is not a voice to speak in. */}
+      {clipWorkflow(clip) === "music" ? null : (
+        <DropdownMenuItem onClick={() => onSaveVoice(clip)}>
+          <HugeiconsIcon icon={FloppyDiskIcon} strokeWidth={1.75} className="size-icon" />
+          Save as voice…
+        </DropdownMenuItem>
+      )}
+      <DropdownMenuItem onClick={() => onUseTextAgain(clip)}>
+        <HugeiconsIcon icon={SparklesIcon} strokeWidth={1.75} className="size-icon" />
+        {useAgainLabel}
+      </DropdownMenuItem>
+      {onReuseSeed && typeof seed === "number" ? (
+        <DropdownMenuItem onClick={() => onReuseSeed(seed)}>
+          <HugeiconsIcon icon={DiceFaces03Icon} strokeWidth={1.75} className="size-icon" />
+          Reuse seed
+        </DropdownMenuItem>
+      ) : null}
+      {onCopyText ? (
+        <DropdownMenuItem onClick={() => onCopyText(clip.prompt)}>
+          <HugeiconsIcon icon={Copy01Icon} strokeWidth={1.75} className="size-icon" />
+          Copy text
+        </DropdownMenuItem>
+      ) : null}
+      <MusicSendToMenuItems clip={clip} />
+    </>
   );
 }
-
-const HistoryClipRow = memo(function HistoryClipRow({
-  nested,
-  selected,
-  playing,
-  dragging,
-  dropEdge,
-  time,
-  badge,
-  ...menuProps
-}: ClipMenuProps & {
-  nested: boolean | undefined;
-  selected: boolean;
-  playing: boolean;
-  dragging: boolean;
-  dropEdge: "before" | "after" | null;
-  time: string;
-  badge: string | null | undefined;
-}) {
-  const { clip, actions } = menuProps;
-  return (
-    // Shell, not a button: the pin badge and dots menu are buttons and cannot nest.
-    <div
-      {...actions.tileProps(clip.id)}
-      className={cn(
-        CLIP_ROW,
-        selected && "bg-wash-3 hover:bg-wash-3",
-        dragging && "opacity-40",
-        nested && "ml-4",
-      )}
-    >
-      {dropEdge && (
-        <StripDropLine axis="y" edge={dropEdge} />
-      )}
-      <button
-        type="button"
-        title={playing ? "Pause" : "Play here"}
-        aria-label={
-          playing
-            ? `Pause ${clip.prompt}`
-            : `Play ${clip.prompt}`
-        }
-        onClick={() => void actions.togglePreview(clip.id)}
-        className={cn(
-          CLIP_ROW_TILE,
-          "group/play relative transition-colors hover:bg-wash-8 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-        )}
-      >
-        {playing ? (
-          <HugeiconsIcon
-            icon={PauseIcon}
-            className="size-4 text-foreground"
-          />
-        ) : (
-          <>
-            <HugeiconsIcon
-              icon={AiSpeechIcon}
-              strokeWidth={1.75}
-              className={cn(
-                CLIP_ROW_ICON,
-                "transition-opacity group-hover:opacity-0 group-focus-visible/play:opacity-0 pointer-coarse:opacity-0",
-                selected && "text-foreground",
-              )}
-            />
-            <PlayIcon className="absolute ml-px size-4 fill-current opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible/play:opacity-100 pointer-coarse:opacity-100" />
-          </>
-        )}
-      </button>
-      <button
-        type="button"
-        onClick={() => actions.selectClip(clip.id)}
-        aria-current={selected ? "true" : undefined}
-        className={CLIP_ROW_SELECT}
-      >
-        <span className="grid min-w-0 flex-1 gap-0.5">
-          <span
-            title={clip.prompt}
-            className={cn(
-              "truncate text-ui-13",
-              selected && "font-medium",
-            )}
-          >
-            {clip.prompt}
-          </span>
-          <HistoryRowMeta
-            model={audioModelLabel(clip.model)}
-            time={time}
-            badge={badge}
-          />
-        </span>
-        <span className={CLIP_ROW_DURATION}>
-          {formatClipDuration(clip.duration_s)}
-        </span>
-      </button>
-      {clip.pinned && (
-        <GalleryPinBadge
-          noun="clip"
-          className={CLIP_ROW_PIN}
-          onUnpin={() => void actions.handleTogglePin(clip.id, false)}
-        />
-      )}
-      <span className={CLIP_ROW_MENU}>
-        <ClipMenu variant="row" {...menuProps} />
-      </span>
-    </div>
-  );
-});
 
 export function TtsOutput({
   clips,
@@ -796,7 +614,6 @@ export function TtsOutput({
   loadMore,
   selectedId,
   selectClip,
-  handleTogglePin,
   active,
   handleArchiveClip,
   handleDownloadClipById,
@@ -829,7 +646,6 @@ export function TtsOutput({
   | "loadMore"
   | "selectedId"
   | "selectClip"
-  | "handleTogglePin"
   | "handleArchiveClip"
   | "handleDownloadClipById"
   | "handleCopyPrompt"
@@ -909,22 +725,34 @@ export function TtsOutput({
     active,
     listRows.flatMap(({ clip, header }) => (header ? [] : [clip.id])),
   );
-  const actions = useSteadyActions({
-    selectClip,
-    togglePreview: rowPreview.toggle,
-    tileProps: historyReorder.tileProps,
-    handleTogglePin,
-    handleArchiveClip,
-    handleDeleteClip,
-    handleDownloadClipById,
-    handleCopyPrompt,
-    onUseTextAgain,
-    onReuseSeed,
-    onSaveVoice,
-  });
-  const menuProps = { active, sendHandlersFor, useAgainLabel, showCopyText, actions };
+  const starred = useLibraryFavoritesStore((s) => s.ids);
+  const isFavorite = (clip: AudioGalleryClip) => starred.has(`audio:${clip.id}`);
   const clipMenu = (clip: AudioGalleryClip, variant: "row" | "toolbar") => (
-    <ClipMenu clip={clip} variant={variant} {...menuProps} />
+    <GalleryItemMenu
+      variant={variant}
+      noun="clip"
+      active={active}
+      favorite={isFavorite(clip)}
+      archived={false}
+      onToggleFavorite={() =>
+        void useLibraryFavoritesStore.getState().setFavorite(`audio:${clip.id}`, !isFavorite(clip))
+      }
+      onToggleArchive={() => void handleArchiveClip(clip.id)}
+      onDelete={() => void handleDeleteClip(clip.id)}
+      onDownload={() => void handleDownloadClipById(clip)}
+      onAddToProject={(projectId) => addAudioClipToProject(clip.id, projectId)}
+      leadingItems={
+        <ClipMenuItems
+          clip={clip}
+          handlers={sendHandlersFor(clip)}
+          onSaveVoice={onSaveVoice}
+          onUseTextAgain={onUseTextAgain}
+          useAgainLabel={useAgainLabel}
+          onReuseSeed={onReuseSeed}
+          onCopyText={showCopyText ? (text) => void handleCopyPrompt(text) : undefined}
+        />
+      }
+    />
   );
   return (
     <>
@@ -1045,16 +873,82 @@ export function TtsOutput({
               ) : (
                 <HistoryClipRow
                   key={clip.id}
-                  clip={clip}
-                  nested={nested}
-                  selected={clip.id === selectedId}
-                  playing={rowPreview.playingId === clip.id}
-                  dragging={historyReorder.draggingId === clip.id}
-                  dropEdge={historyReorder.cue?.id === clip.id ? historyReorder.cue.edge : null}
-                  time={formatRelativeShort(clip.created_at)}
-                  badge={clipBadge?.(clip, "history")}
-                  {...menuProps}
-                />
+                  {...historyReorder.tileProps(clip.id)}
+                  className={cn(
+                    CLIP_ROW,
+                    clip.id === selectedId && "bg-wash-3 hover:bg-wash-3",
+                    historyReorder.draggingId === clip.id && "opacity-40",
+                    nested && "ml-4",
+                  )}
+                >
+                  {historyReorder.cue?.id === clip.id && (
+                    <StripDropLine axis="y" edge={historyReorder.cue.edge} />
+                  )}
+                  <button
+                    type="button"
+                    title={rowPreview.playingId === clip.id ? "Pause" : "Play here"}
+                    aria-label={
+                      rowPreview.playingId === clip.id
+                        ? `Pause ${clip.prompt}`
+                        : `Play ${clip.prompt}`
+                    }
+                    onClick={() => void rowPreview.toggle(clip.id)}
+                    className={cn(
+                      CLIP_ROW_TILE,
+                      "group/play relative transition-colors hover:bg-wash-8 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    )}
+                  >
+                    {rowPreview.playingId === clip.id ? (
+                      <HugeiconsIcon
+                        icon={PauseIcon}
+                        className="size-4 text-foreground"
+                      />
+                    ) : (
+                      <>
+                        <HugeiconsIcon
+                          icon={AiSpeechIcon}
+                          strokeWidth={1.75}
+                          className={cn(
+                            CLIP_ROW_ICON,
+                            "transition-opacity group-hover:opacity-0 group-focus-visible/play:opacity-0 pointer-coarse:opacity-0",
+                            clip.id === selectedId && "text-foreground",
+                          )}
+                        />
+                        <PlayIcon className="absolute ml-px size-4 fill-current opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible/play:opacity-100 pointer-coarse:opacity-100" />
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => selectClip(clip.id)}
+                    aria-current={clip.id === selectedId ? "true" : undefined}
+                    className={CLIP_ROW_SELECT}
+                  >
+                    <span className="grid min-w-0 flex-1 gap-0.5">
+                      <span
+                        title={clip.prompt}
+                        className={cn(
+                          "truncate text-ui-13",
+                          clip.id === selectedId && "font-medium",
+                        )}
+                      >
+                        {clip.prompt}
+                      </span>
+                      <HistoryRowMeta
+                        model={audioModelLabel(clip.model)}
+                        time={formatRelativeShort(clip.created_at)}
+                        badge={clipBadge?.(clip, "history")}
+                      />
+                    </span>
+                    {isFavorite(clip) && <ClipStar />}
+                    <span className={CLIP_ROW_DURATION}>
+                      {formatClipDuration(clip.duration_s)}
+                    </span>
+                  </button>
+                  <span className={CLIP_ROW_MENU}>
+                    {clipMenu(clip, "row")}
+                  </span>
+                </div>
               ),
             )}
           </div>

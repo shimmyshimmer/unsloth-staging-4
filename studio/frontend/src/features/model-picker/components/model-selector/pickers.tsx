@@ -1301,11 +1301,51 @@ const ModelRowView = memo(function ModelRowView({
   showVision,
   quantChip,
   tags,
+  note,
   alignMeta,
   showSize,
   memory,
   className,
-}: ModelRowProps) {
+}: {
+  label: string;
+  meta?: string | null;
+  selected?: boolean;
+  /** Override badge state when authoritative runtime state is available. */
+  loaded?: boolean;
+  onClick: () => void;
+  companionTable?: boolean;
+  vramStatus?: PickerFitStatus | null;
+  vramEst?: number;
+  vramBudget?: CuratedBudget;
+  /** Free RAM a measured offload tier asks for; replaces the bf16 size in the tooltip. */
+  offloadRamGb?: number;
+  gpuGb?: number;
+  tooltipText?: ReactNode;
+  /** Hugging Face address shown on hover for Hub rows. */
+  hubUrl?: string;
+  optionProps?: ModelRowOptionProps;
+  onArrowDownIntoChildren?: () => boolean;
+  /** Capability override (HF rows have tags); falls back to name detection. */
+  capabilities?: ModelCapabilities;
+  /** Hide the "owner/" prefix (e.g. Recommended, where all are unsloth). */
+  hideOwner?: boolean;
+  downloaded?: boolean;
+  /** Incomplete snapshot; mutually exclusive with `downloaded`. */
+  partial?: boolean;
+  /** Whether the partial can resume; undefined reads as no so the mark never promises a resume. */
+  partialResumable?: boolean;
+  showVision?: boolean;
+  quantChip?: string | null;
+  /** Chips for the artifact format and, when variants differ only by it, resolution. */
+  tags?: string[];
+  note?: ReactNode;
+  /** Column layout (see META_COLUMN): "device" reserves the quant chip, "hub" the download and VRAM badges. */
+  alignMeta?: "device" | "hub";
+  /** Hold the size column open (MLX and Safetensors filters, one download per repo). */
+  showSize?: boolean;
+  memory?: ModelMemorySource;
+  className?: string;
+}) {
   const exceeds = isOverBudget(vramStatus);
   // With no GPU every load runs from RAM, so `ram` warns but is not dimmed.
   const dimmed = exceeds && !(vramStatus === "ram" && !(gpuGb && gpuGb > 0));
@@ -1515,6 +1555,11 @@ const ModelRowView = memo(function ModelRowView({
               {tags.map((tag) => (
                 <QuantChip key={tag} label={tag} />
               ))}
+            </span>
+          ) : null}
+          {note ? (
+            <span className="ml-2 min-w-0 shrink-[99] truncate text-ui-11 text-muted-foreground">
+              {note}
             </span>
           ) : null}
         </span>
@@ -3885,6 +3930,7 @@ export function HubModelPicker({
   mediaCards,
   npu,
   rowFilter,
+  rowNote,
   moreModels,
   cpuLoad = false,
 }: {
@@ -3920,6 +3966,8 @@ export function HubModelPicker({
   mediaCards?: MediaListCards;
   npu?: NpuPickerSource;
   rowFilter?: ModelPickerRowFilter;
+  rowNote?: (id: string) => ReactNode;
+  /** A second Recommended group under its own ListLabel; rows reuse the recommended renderer. */
   moreModels?: {
     label: string;
     models: (ModelOption & {
@@ -7376,11 +7424,11 @@ export function HubModelPicker({
           <ModelRow
             label={model.name}
             tooltipText={
-              headless ? (
+              headless || model.description ? (
                 <>
                   {providerModelId}
                   <span className="block text-ui-10 mt-1">
-                    {model.providerName}
+                    {model.description ?? model.providerName}
                   </span>
                 </>
               ) : (
@@ -8739,6 +8787,7 @@ export function HubModelPicker({
                               <ModelRow
                                 label={more?.name ?? curatedRow(id).name}
                                 tags={curatedRow(id).tags}
+                                note={rowNote?.(id)}
                                 hubUrl={hubRepoUrl(id)}
                                 tooltipText={
                                   more?.description ? (
