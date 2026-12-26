@@ -67997,7 +67997,7 @@ class LlamaCppBackend:
         # Hold a leading { well past the 32-char XML cap until it balances.
         _MAX_BARE_JSON_BUFFER = 16384
         _append_budget_exhausted_nudge = True
-        _rag_progress = RagSearchProgress()
+        _rag_progress = RagSearchProgress(conversation)
 
         _reprompt_count = 0
         # Budgeted apart from _reprompt_count so a pre-tool nudge can't spend it.
@@ -68591,6 +68591,7 @@ class LlamaCppBackend:
                                         _auto = refreshed
                                         _shorten_earlier_copies(refreshed)
                                         conversation = accepted
+                                        _rag_progress.count_from(refreshed["messages"])
                                         truncation["prompt_tokens_after"] = measured
                                         # A forced name stays forced: this fit priced and worded the prompt for that one tool.
                                         if tool_choice == "required":

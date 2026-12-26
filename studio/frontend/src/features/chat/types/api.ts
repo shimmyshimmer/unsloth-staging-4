@@ -695,6 +695,7 @@ export interface OpenAIChatCompletionsRequest {
   bypass_permissions?: boolean;
   rag_scope?: {
     kb_id?: string;
+    kb_ids?: string[];
     project_id?: string;
     thread_id?: string;
     default_top_k: number;
