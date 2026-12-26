@@ -1,0 +1,45 @@
+name: "staging-26937 windows-latest"
+on:
+  push:
+    branches: ["pr-26937-xplat-ci"]
+    paths-ignore:
+      - '**/*.md'
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      UNSLOTH_COMPILE_DISABLE: '1'
+      UNSLOTH_IS_PRESENT: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r studio/backend/requirements/studio.txt pytest pytest-asyncio pytest-timeout python-multipart psutil
+      - run: |
+          for attempt in 1 2 3; do python -m pip install --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple "unsloth_zoo @ git+https://github.com/unslothai/unsloth-zoo" trl peft && break; [ "$attempt" = 3 ] && exit 1; sleep $((5 * attempt)); done
+      - run: python -c "import torch, importlib.util as u; assert u.find_spec('unsloth_zoo'); print('torch', torch.__version__); assert '+cu' not in torch.__version__"
+      - run: rc=0; ran=0; rm -f pytest_out.txt; r=0; PYTHONPATH=studio/backend python -m pytest studio/backend/tests/test_audio_gallery.py studio/backend/tests/test_audio_gallery_listing_cache.py studio/backend/tests/test_audio_gallery_prune_caps.py studio/backend/tests/test_diffusion_routes.py studio/backend/tests/test_gallery_flags.py studio/backend/tests/test_generation_defaults_reference_workflows.py studio/backend/tests/test_image_gallery.py studio/backend/tests/test_image_gallery_listing_scan.py studio/backend/tests/test_library_routes.py studio/backend/tests/test_mcp_tools_library.py studio/backend/tests/test_media_generation_preset_settings.py studio/backend/tests/test_media_recipes.py studio/backend/tests/test_prompt_entry_kind.py studio/backend/tests/test_video_backend.py studio/backend/tests/test_video_gallery.py studio/backend/tests/test_video_gallery_listing_cache.py -q --tb=short -k 'not llama_cpp_load_progress_live and not TestGpuAutoSelection and not TestPreSpawnGpuResolution and not TestPerGpuFitGuardAllCounts and not TestTransformersIntrospection and not test_returns_cuda_when_cuda_available and not test_calls_cuda_cache_when_cuda' >> pytest_out.txt 2>&1 || r=$?; if [ "$r" != "5" ]; then ran=1; if [ "$r" -gt "$rc" ]; then rc=$r; fi; fi; r=0; PYTHONPATH=studio/backend python -m pytest tests/studio/test_desktop_reliability_frontend_contract.py -q --tb=short -k 'not llama_cpp_load_progress_live and not TestGpuAutoSelection and not TestPreSpawnGpuResolution and not TestPerGpuFitGuardAllCounts and not TestTransformersIntrospection and not test_returns_cuda_when_cuda_available and not test_calls_cuda_cache_when_cuda' >> pytest_out.txt 2>&1 || r=$?; if [ "$r" != "5" ]; then ran=1; if [ "$r" -gt "$rc" ]; then rc=$r; fi; fi; if [ "$ran" = "0" ]; then rc=5; fi; cat pytest_out.txt; tot=$(grep -cE "^(FAILED|ERROR) " pytest_out.txt) || tot=0; dep=$(grep -cE "^(FAILED|ERROR) .* ((ModuleNotFoundError|ImportError). No module named .(torch|unsloth_zoo|transformers).|ImportError. Unsloth. (torch|unsloth_zoo|transformers) not found. Please install .*)$" pytest_out.txt) || dep=0; bare=$(awk '/^_+ ERROR collecting [^ ]+ _+$/ {cur=$4; next} /^(=|_)+ / {cur=""} cur != "" && /((ModuleNotFoundError|ImportError). No module named .(torch|unsloth_zoo|transformers).|ImportError. Unsloth. (torch|unsloth_zoo|transformers) not found)/ {ok[cur]=1} /^ERROR [^ ]+$/ && ($2 in ok) {n++} END {print n+0}' pytest_out.txt) || bare=0; dep=$((dep + bare)); if [ "$rc" = "5" ]; then echo "no tests ran (deps absent on this runner)"; rc=0; fi; if [ "$rc" = "2" ] && grep -qE "No module named .(torch|unsloth_zoo|transformers).|Unsloth. (torch|unsloth_zoo|transformers) not found" pytest_out.txt && { [ "$tot" = "0" ] || [ "$tot" = "$dep" ]; }; then echo "collection needs a dep this runner does not ship"; rc=0; fi; if [ "$rc" = "1" ] && [ "$tot" -gt 0 ] && [ "$tot" = "$dep" ]; then echo "only tests needing a dep this runner does not ship failed"; rc=0; fi; exit "$rc"
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020  # v7.0.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: studio/frontend/package-lock.json
+      - name: Install frontend deps
+        working-directory: studio/frontend
+        run: npm ci --no-fund --no-audit
+      - name: Node tests
+        working-directory: studio/frontend
+        run: node --experimental-strip-types --test tests/audio-clone-panels.test.ts tests/audio-cpp-catalog.test.ts tests/audio-edit-step-labels.test.ts tests/audio-field-titles.test.ts tests/audio-generation-stop.test.ts tests/audio-model-eject.test.ts tests/audio-options.test.ts tests/audio-page-policy.test.ts tests/audio-request-inputs.test.ts tests/audio-seed-reuse.test.ts tests/audio-separate.test.ts tests/audio-sidebar-workflows.test.ts tests/audio-source-input.test.ts tests/audio-tool-panels.test.ts tests/audio-transcribe-rail.test.ts tests/audio-workspace-split.test.ts tests/audio-workspace-store.test.ts tests/create-example-marks.test.ts tests/create-ideas.test.ts tests/create-naming-favorites.test.ts tests/create-run-guards.test.ts tests/create-saved-prompts.test.ts tests/create-wall-actions.test.ts tests/create-wall.test.ts tests/dropdown-glow.test.ts tests/file-viewer-polish.test.ts tests/gallery-flags.test.ts tests/guided-tour-coverage.test.ts tests/image-connection-workflows.test.ts tests/image-edit.test.ts tests/image-generation-canvas-defaults.test.ts tests/image-generation-defaults-parity.test.ts tests/image-generation-defaults.test.ts tests/image-generation-queue.test.ts tests/image-lora-preset-repick.test.ts tests/image-metadata.test.ts tests/image-prompt-boundaries.test.ts tests/image-prompt-enhance.test.ts tests/image-seed-inpaint-steps.test.ts tests/image-unified-edit.test.ts tests/images-connected-models.test.ts tests/images-gallery-thumbnails.test.ts tests/images-generate-during-switch.test.ts tests/images-more-workflows.test.ts tests/images-prompt-hint.test.ts tests/images-ready-settings.test.ts tests/images-sd-controls.test.ts tests/images-strip-context-menu.test.ts tests/images-tool-source.test.ts tests/images-workflows-mobile-sheet.test.ts tests/last-prompt.test.ts tests/mac-titlebar-optical-alignment.test.ts tests/media-header-links.test.ts tests/media-load-cancel.test.ts tests/media-page-viewer.test.ts tests/media-rail-scrollbar.test.ts tests/media-rail-workflows.test.ts tests/media-recipes.test.ts tests/media-stage-shadow.test.ts tests/minimax-h3-image-size-defaults.test.ts tests/minimax-h3-image-ui.test.ts tests/model-path-identity.test.ts tests/nvfp4-options.test.ts tests/popup-backdrop-no-blur.test.ts tests/presets-icons-fields.test.ts tests/reload-snapshot.test.ts tests/restored-recipe-keeps-steps.test.ts tests/run-progress.test.ts tests/slider-draft.test.ts tests/toast-offset.test.ts tests/tool-card-approval.test.ts tests/ui-font-size-scales-spacing.test.ts tests/video-continuation.test.ts tests/video-fps.test.ts tests/video-gallery-thumbnail-load.test.ts tests/video-generation-queue.test.ts tests/video-keyframe-canvas.test.ts tests/video-model-defaults.test.ts tests/video-start-frame-upload.test.ts tests/video-trained-size-display.test.ts
