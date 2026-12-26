@@ -1,0 +1,206 @@
+From bab284b1f253e356e1d20555904af8d875df8d5a Mon Sep 17 00:00:00 2001
+From: Daniel Han <23090290+danielhanchen@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 05:24:29 -0800
+Subject: [PATCH 12/14] Time a thought from its first word to its last
+
+---
+ .../src/state/transcript_state/mod.rs         |  5 +++
+ .../mimir-cli/src/ui/transcript/cell.rs       |  4 ++
+ .../mimir-cli/tests/tui_cli/journeys.rs       | 17 +++++++++
+ .../mimir-provider/src/openai/stream.rs       | 38 +++++++++++++++++++
+ mimir/crates/mimir-provider/src/stream.rs     | 29 ++++++++++++++
+ 5 files changed, 93 insertions(+)
+
+diff --git a/mimir/crates/mimir-cli/src/state/transcript_state/mod.rs b/mimir/crates/mimir-cli/src/state/transcript_state/mod.rs
+index 1c9563ef3f..571d112074 100644
+--- a/mimir/crates/mimir-cli/src/state/transcript_state/mod.rs
++++ b/mimir/crates/mimir-cli/src/state/transcript_state/mod.rs
+@@ -1607,6 +1607,11 @@ impl ProgressingTranscript {
+         };
+         match (existing.kind, kind) {
+             (previous, ThinkingKind::Hidden) if previous.is_visible() => false,
++            (ThinkingKind::Hidden, ThinkingKind::Full) => {
++                // Streamed whole: the wait before it was not thinking.
++                *existing = ThinkingPart::streaming(thinking, kind, Instant::now());
++                true
++            }
+             (ThinkingKind::Hidden, visible) if visible.is_visible() => {
+                 existing.content = thinking.to_string();
+                 existing.kind = kind;
+diff --git a/mimir/crates/mimir-cli/src/ui/transcript/cell.rs b/mimir/crates/mimir-cli/src/ui/transcript/cell.rs
+index 83ba3eeed9..2950b701f0 100644
+--- a/mimir/crates/mimir-cli/src/ui/transcript/cell.rs
++++ b/mimir/crates/mimir-cli/src/ui/transcript/cell.rs
+@@ -417,6 +417,10 @@ fn thinking_lines(
+ ) -> Vec<LinkedLine> {
+     let header = match state {
+         ThinkingState::Streaming => streaming_thinking_header(elapsed_secs, animation_tick),
++        ThinkingState::Complete if elapsed_secs == 0 => Line::from(Span::styled(
++            "∴︎ Thought briefly",
++            theme::thinking_label_style(),
++        )),
+         ThinkingState::Complete => Line::from(Span::styled(
+             format!(
+                 "∴︎ Thought for {}",
+diff --git a/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs b/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs
+index 0509daa797..b23acd9457 100644
+--- a/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs
++++ b/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs
+@@ -99,6 +99,23 @@ fn a_model_that_reads_a_long_prompt_is_waited_for() {
+         ))
+         .unwrap();
+     tui.wait_for_screen("Working");
++    stream
++        .send(format!(
++            "data: {}\n\n",
++            json!({"choices":[{"delta":{"content":"READ_IT"},"finish_reason":null}]})
++        ))
++        .unwrap();
++    // Neither the wait before the thought nor the answer after it counts.
++    let screen = tui.wait_until(
++        |screen| screen.contains("READ_IT") && screen.contains("Thought"),
++        "the end of the thought",
++    );
++    assert!(
++        ["Thought briefly", "Thought for 1s", "Thought for 2s"]
++            .iter()
++            .any(|time| screen.contains(time)),
++        "{screen}"
++    );
+ }
+ 
+ #[test]
+diff --git a/mimir/crates/mimir-provider/src/openai/stream.rs b/mimir/crates/mimir-provider/src/openai/stream.rs
+index c050fbfa9d..dcca8f87e4 100644
+--- a/mimir/crates/mimir-provider/src/openai/stream.rs
++++ b/mimir/crates/mimir-provider/src/openai/stream.rs
+@@ -209,6 +209,7 @@ async fn handle_chunk(
+     }
+ 
+     if let Some(text) = delta["content"].as_str().filter(|text| !text.is_empty()) {
++        end_thinking(tx, state).await;
+         let index = if let Some(index) = state.text_index {
+             index
+         } else {
+@@ -234,6 +235,9 @@ async fn handle_chunk(
+     }
+ 
+     if let Some(tc_array) = delta["tool_calls"].as_array() {
++        if !tc_array.is_empty() {
++            end_thinking(tx, state).await;
++        }
+         state.has_tool_calls = true;
+         for tool_call in tc_array {
+             merge_tool_call_delta(tx, state, tool_call).await;
+@@ -256,6 +260,14 @@ async fn handle_chunk(
+     finish_reason
+ }
+ 
++/// Thinking is over with the first word of the answer or of a tool call, not
++/// with the end of the stream. Thinking after that is a block of its own.
++async fn end_thinking(tx: &mpsc::Sender<StreamEvent>, state: &mut OpenAiStreamState) {
++    if let Some(index) = state.thinking_index.take() {
++        let _ = tx.send(StreamEvent::ContentBlockStop { index }).await;
++    }
++}
++
+ async fn merge_tool_call_delta(
+     tx: &mpsc::Sender<StreamEvent>,
+     state: &mut OpenAiStreamState,
+@@ -708,6 +720,32 @@ mod tests {
+         ));
+     }
+ 
++    #[tokio::test]
++    async fn thinking_ends_with_the_first_word_of_the_answer() {
++        let (tx, mut rx) = mpsc::channel(16);
++        let mut state = OpenAiStreamState::default();
++        for delta in [
++            serde_json::json!({"reasoning_content": "Hm."}),
++            serde_json::json!({"content": "Hel"}),
++            serde_json::json!({"content": "lo"}),
++        ] {
++            let chunk = serde_json::json!({"choices": [{"delta": delta, "finish_reason": null}]});
++            handle_chunk(&tx, &chunk, &mut state).await;
++        }
++        finish_stream(&tx, &state).await;
++        drop(tx);
++
++        let mut order = Vec::new();
++        while let Some(event) = rx.recv().await {
++            match event {
++                StreamEvent::ContentBlockStop { index } => order.push(format!("stop {index}")),
++                StreamEvent::TextDelta { text, .. } => order.push(text),
++                _ => {}
++            }
++        }
++        assert_eq!(order, ["stop 0", "Hel", "lo", "stop 1"]);
++    }
++
+     #[tokio::test]
+     async fn reasoning_streams_as_thinking_block() {
+         let (tx, rx) = mpsc::channel(16);
+diff --git a/mimir/crates/mimir-provider/src/stream.rs b/mimir/crates/mimir-provider/src/stream.rs
+index 05c53a2445..b5ef7d69e9 100644
+--- a/mimir/crates/mimir-provider/src/stream.rs
++++ b/mimir/crates/mimir-provider/src/stream.rs
+@@ -50,6 +50,9 @@ struct PendingBlock {
+     json: Option<String>,
+     thinking: Option<String>,
+     thinking_kind: Option<ThinkingKind>,
++    /// The first word of thinking that is streamed whole. The wait before it was
++    /// the prompt being read, or a model being loaded.
++    full_thinking_since: Option<Instant>,
+     thinking_signature: Option<String>,
+     tool_call_id: Option<String>,
+     tool_call_name: Option<String>,
+@@ -178,6 +181,9 @@ impl StreamAccumulator {
+         pending
+             .block_type
+             .get_or_insert_with(|| "thinking".to_string());
++        if kind == ThinkingKind::Full {
++            pending.full_thinking_since.get_or_insert_with(Instant::now);
++        }
+         match pending.thinking_kind {
+             Some(previous) if previous.is_visible() && kind == ThinkingKind::Hidden => {}
+             Some(ThinkingKind::Hidden) if kind.is_visible() => {
+@@ -222,6 +228,7 @@ impl StreamAccumulator {
+             }
+             "thinking" => {
+                 let (provider_metadata, _) = split_provider_data(pending.provider_data);
++                let started = pending.full_thinking_since.unwrap_or(started);
+                 Some(ContentBlock::Thinking {
+                     thinking: pending.thinking.unwrap_or_default(),
+                     signature: pending.thinking_signature.unwrap_or_default(),
+@@ -673,6 +680,28 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn thinking_streamed_whole_is_timed_from_its_first_word() {
++        let mut accumulator = StreamAccumulator::new();
++        // The server read the prompt for a minute.
++        accumulator.previous_block_end = Instant::now()
++            .checked_sub(std::time::Duration::from_secs(60))
++            .unwrap();
++        accumulator.process_event(StreamEvent::ThinkingDelta {
++            index: 0,
++            thinking: "Hm.".into(),
++            kind: ThinkingKind::Full,
++        });
++        let response = accumulator.into_response().unwrap();
++        let MessageContent::Blocks(blocks) = response.message.content().unwrap() else {
++            panic!("expected block content");
++        };
++        assert!(matches!(
++            &blocks[0],
++            ContentBlock::Thinking { duration_ms, .. } if *duration_ms < 60_000
++        ));
++    }
++
+     #[test]
+     fn cancelled_response_settles_unstopped_thinking_with_required_duration() {
+         let mut accumulator = StreamAccumulator::new();
+-- 
+2.98.0
+

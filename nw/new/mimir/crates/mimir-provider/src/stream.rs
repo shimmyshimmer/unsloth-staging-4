@@ -50,6 +50,9 @@ struct PendingBlock {
     json: Option<String>,
     thinking: Option<String>,
     thinking_kind: Option<ThinkingKind>,
+    /// The first word of thinking that is streamed whole. The wait before it was
+    /// the prompt being read, or a model being loaded.
+    full_thinking_since: Option<Instant>,
     thinking_signature: Option<String>,
     tool_call_id: Option<String>,
     tool_call_name: Option<String>,
@@ -178,6 +181,9 @@ impl StreamAccumulator {
         pending
             .block_type
             .get_or_insert_with(|| "thinking".to_string());
+        if kind == ThinkingKind::Full {
+            pending.full_thinking_since.get_or_insert_with(Instant::now);
+        }
         match pending.thinking_kind {
             Some(previous) if previous.is_visible() && kind == ThinkingKind::Hidden => {}
             Some(ThinkingKind::Hidden) if kind.is_visible() => {
@@ -222,6 +228,7 @@ impl StreamAccumulator {
             }
             "thinking" => {
                 let (provider_metadata, _) = split_provider_data(pending.provider_data);
+                let started = pending.full_thinking_since.unwrap_or(started);
                 Some(ContentBlock::Thinking {
                     thinking: pending.thinking.unwrap_or_default(),
                     signature: pending.thinking_signature.unwrap_or_default(),
@@ -671,6 +678,28 @@ mod tests {
             ),
             "later thinking starts at the end of the previous block"
         );
+    }
+
+    #[test]
+    fn thinking_streamed_whole_is_timed_from_its_first_word() {
+        let mut accumulator = StreamAccumulator::new();
+        // The server read the prompt for a minute.
+        accumulator.previous_block_end = Instant::now()
+            .checked_sub(std::time::Duration::from_secs(60))
+            .unwrap();
+        accumulator.process_event(StreamEvent::ThinkingDelta {
+            index: 0,
+            thinking: "Hm.".into(),
+            kind: ThinkingKind::Full,
+        });
+        let response = accumulator.into_response().unwrap();
+        let MessageContent::Blocks(blocks) = response.message.content().unwrap() else {
+            panic!("expected block content");
+        };
+        assert!(matches!(
+            &blocks[0],
+            ContentBlock::Thinking { duration_ms, .. } if *duration_ms < 60_000
+        ));
     }
 
     #[test]
