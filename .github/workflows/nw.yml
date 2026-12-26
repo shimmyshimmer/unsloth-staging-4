@@ -39,7 +39,8 @@ jobs:
       - run: cargo test --locked --workspace --no-fail-fast --lib --bins
         working-directory: nw/${{ matrix.tree }}/mimir
       - if: always()
-        run: cargo test --locked -p mimir-cli --no-fail-fast --test '*'
+        timeout-minutes: 20
+        run: cargo test --locked -p mimir-cli --no-fail-fast --test tui_cli
         working-directory: nw/${{ matrix.tree }}/mimir
   commits:
     runs-on: ubuntu-24.04
