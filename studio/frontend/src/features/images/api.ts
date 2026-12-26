@@ -130,6 +130,8 @@ export interface DiffusionConditioning {
   dimension_multiple: number;
   max_output_side: number;
   max_output_pixels: number;
+  // A connected provider's minimum; no local model has one.
+  min_output_pixels?: number;
   reference_resolutions: number[];
   edit_output_resolution?: number | null;
   unified_edit: boolean;
@@ -146,8 +148,8 @@ export interface DiffusionGenerateProgress {
   total_steps: number;
   fraction: number;
   eta_seconds: number | null;
-  // Absent (sd.cpp) means denoise.
-  phase?: "enhance" | "encode" | "denoise" | "decode" | null;
+  // Absent (sd.cpp) means denoise; waiting = the other computer.
+  phase?: "waiting" | "enhance" | "encode" | "denoise" | "decode" | null;
   message?: string | null;
   preview?: string | null;
   preview_seq?: number;
@@ -262,6 +264,11 @@ export interface DiffusionGenerateRequest {
   enhance_prompt?: boolean | null;
   hires?: HiresRequest;
   upscale_model?: string | null;
+  snapback?: boolean;
+  source_image_id?: string;
+  provider_id?: string;
+  model?: string;
+  connection_options?: Record<string, string>;
   xy?: { x: XYAxisSpec; y?: XYAxisSpec };
 }
 
@@ -311,6 +318,11 @@ export interface DiffusionLoraInfo {
   recommended_steps?: number | null;
   recommended_guidance?: number | null;
   expert_pair?: boolean;
+}
+
+export interface ImageSourceRef {
+  id?: string;
+  key?: string;
 }
 
 export interface GalleryImage {
@@ -379,6 +391,18 @@ export interface GalleryImage {
   hires_guidance?: number | null;
   hires_base_width?: number | null;
   hires_base_height?: number | null;
+  snapback?: boolean | null;
+  sources?: {
+    init?: ImageSourceRef;
+    mask?: ImageSourceRef;
+    marks?: ImageSourceRef;
+    references?: ImageSourceRef[];
+  } | null;
+  parent_id?: string | null;
+  connection_options?: Record<string, string> | null;
+  provider_name?: string | null;
+  provider_type?: string | null;
+  provider_id?: string | null;
   created_at: number;
   xy_grid?: {
     x: { field: string; index: number | null; values: Array<number | string>; labels: string[] };
@@ -721,6 +745,15 @@ export async function getGallery(offset = 0, limit = 50, archived = false): Prom
   );
 }
 
+export async function shelveGalleryImage(id: string): Promise<GalleryImage | null> {
+  const response = await authFetch(`/api/inference/images/gallery/${id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ archived: true }),
+  });
+  return response.status === 404 ? null : parseJson(response);
+}
+
 export async function setGalleryImageFlags(
   id: string,
   flags: { pinned?: boolean; archived?: boolean },
@@ -734,8 +767,8 @@ export async function setGalleryImageFlags(
   );
 }
 
-export async function deleteGalleryImage(id: string): Promise<void> {
-  const res = await authFetch(`/api/inference/images/gallery/${id}`, { method: "DELETE" });
+export async function deleteGalleryImage(id: string, keepalive = false): Promise<void> {
+  const res = await authFetch(`/api/inference/images/gallery/${id}`, { method: "DELETE", keepalive });
   if (!res.ok && res.status !== 404) throw new Error(await readFastApiError(res));
 }
 
