@@ -128,20 +128,22 @@ def load_key(
     if request.loras:
         return None
     try:
-        from core.inference.diffusion_memory import snapshot_upcoming_load_budget
+        from core.inference.diffusion_memory import upcoming_load_budget
 
         refs = _component_files(request)
         for ref in (request.base_repo, getattr(request, "transformer_prequant_path", None)):
             if ref:
                 refs[ref] = (ref, None)
         refs[request.model_path] = (request.model_path, request.gguf_filename)
+        with upcoming_load_budget() as budget:
+            pass
         return LoadKey(
             request = request.model_dump_json(exclude = _NOT_COMPARED, exclude_none = True),
             env = {k: v for k, v in os.environ.items() if k.startswith("UNSLOTH_")},
             files = {asked: _on_disk(*ref) for asked, ref in refs.items()},
             ordinal = ordinal,
             others_mib = _others_mib(ordinal),
-            budget = snapshot_upcoming_load_budget(),
+            budget = budget,
             cache_only = bool(getattr(request, "local_files_only", False)),
             readable = _readable(getattr(engine, "_state", None)),
             hf_token = (request.hf_token or "").strip() or None,
