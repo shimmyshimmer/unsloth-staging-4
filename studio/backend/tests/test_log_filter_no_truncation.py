@@ -169,6 +169,7 @@ class TestNativePathLeaseRedactionStillWorks:
         for value, expected in (
             ("http://host:8000", "http://host:8000"),
             ("GET http://host:8000", "GET http://host:8000"),
+            ('Model "demo" at http://host:8000', 'Model "demo" at http://host:8000'),
             (["http://host", None], ["http://host", None]),
             ("http://alice',role=admin:s3cret42@127.0.0.1", "http://<redacted>@127.0.0.1"),
         ):

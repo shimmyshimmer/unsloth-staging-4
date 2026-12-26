@@ -17,6 +17,20 @@ _URL_LOGIN = re.compile(
 _URL_END_QUOTE = re.compile(r"""[^\s'",@)]*'""")
 
 
+def _message_quote(text: str, end: int) -> str:
+    # Skip quotes in the message until we reach a JSON value or array element.
+    while (quote := text.rfind('"', 0, end)) >= 0:
+        start = quote
+        while start and text[start - 1] == "\\":
+            start -= 1
+        end = start
+        while end and text[end - 1].isspace():
+            end -= 1
+        if start == quote or not end or text[end - 1] in ":,[":
+            return text[start : quote + 1]
+    return '"'
+
+
 def _mask_login(
     match: re.Match[str],
     replacement: str = REDACTED + "@",
@@ -24,17 +38,10 @@ def _mask_login(
     password_only: bool = True,
 ) -> str:
     prefix, value, tail = match.groups()
-    # Inside JSON, a password's escaped quote cannot close its enclosing string.
+
     opener = prefix
     if prefix == "://":
-        opener = '"'
-        if r"\"" in value:
-            quote = match.string.rfind('"', 0, match.start())
-            start = quote
-            while start > 0 and match.string[start - 1] == "\\":
-                start -= 1
-            if quote >= 0:
-                opener = match.string[start : quote + 1]
+        opener = _message_quote(match.string, match.start()) if r"\"" in value else '"'
     field = next((m for m in _FIELD_END.finditer(value) if opener.startswith(m[1])), None)
     if (
         field
