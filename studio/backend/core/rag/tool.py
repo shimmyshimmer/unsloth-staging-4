@@ -12,7 +12,7 @@ from xml.sax.saxutils import quoteattr
 
 from storage import rag_db
 
-from . import config, embeddings, reranker, retrieval, store
+from . import config, embeddings, retrieval, store
 from .document_query import requested_document_set_size
 from .sheet_rows import with_column_names
 from .store import (
@@ -389,6 +389,8 @@ def _reranked(
     hits: list,
     context: Sequence[str] = (),
 ) -> list:
+    from . import reranker  # needs numpy, which may be missing
+
     if len(hits) < 2 or not reranker.enabled():
         return hits
     head, tail = hits[:_RERANKED_PASSAGES], hits[_RERANKED_PASSAGES:]

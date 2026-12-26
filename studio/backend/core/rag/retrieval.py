@@ -13,8 +13,6 @@ import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-import numpy as np
-
 from . import config, embeddings, reembed, store
 
 logger = logging.getLogger(__name__)
@@ -94,6 +92,8 @@ def retrieve_dense(
     effective = model_name or config.effective_embedding_model()
     vec, identity = _query_vector(query, effective)
     if context:
+        import numpy as np
+
         vec = np.asarray(vec, dtype = np.float32)
         for earlier in context:
             other, other_identity = _query_vector(earlier, effective)
