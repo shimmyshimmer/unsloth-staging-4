@@ -59888,9 +59888,33 @@ async def list_gallery_audio(
     )
 
 
+async def _audio_file_response(path, peaks: bool, cache_control: str) -> Response:
+    """One WAV of the account, or with ``?peaks=true`` its 240 waveform bars, for a page that would
+    otherwise fetch and decode an hour of audio to draw them."""
+    from fastapi.responses import FileResponse
+
+    headers = {"Cache-Control": cache_control}
+    if not peaks:
+        return FileResponse(path, media_type = "audio/wav", headers = headers)
+    from core.inference import audio_inputs, audio_peaks
+
+    def _read() -> list[float]:
+        with open(path, "rb") as handle:
+            return audio_peaks.file_peaks(handle)
+
+    try:
+        return JSONResponse({"peaks": await audio_peaks.limited(_read)}, headers = headers)
+    except audio_inputs.AudioInputError as exc:
+        raise _audio_source_error(exc) from None
+    except FileNotFoundError:
+        raise HTTPException(status_code = 404, detail = "Audio not found.") from None
+
+
 @router.get("/audio/gallery/{audio_id}/file")
 async def get_gallery_audio_file(
-    audio_id: str, current_subject: str = Depends(get_current_subject)
+    audio_id: str,
+    peaks: bool = False,
+    current_subject: str = Depends(get_current_subject),
 ):
     from core.inference import audio_gallery
 
@@ -59898,13 +59922,7 @@ async def get_gallery_audio_file(
     path = await asyncio.to_thread(audio_gallery.owned_audio_path, audio_id)
     if path is None:
         raise HTTPException(status_code = 404, detail = "Audio not found.")
-    from fastapi.responses import FileResponse
-
-    return FileResponse(
-        path,
-        media_type = "audio/wav",
-        headers = {"Cache-Control": "private, max-age=31536000, immutable"},
-    )
+    return await _audio_file_response(path, peaks, "private, max-age=31536000, immutable")
 
 
 @router.get("/audio/gallery/{audio_id}/signed-url")
@@ -59956,7 +59974,9 @@ async def get_gallery_audio_file_signed(audio_id: str, token: str = Query(...)):
 
 @studio_router.get("/audio/gallery/{audio_id}/source/file")
 async def get_gallery_audio_source_file(
-    audio_id: str, current_subject: str = Depends(get_current_subject)
+    audio_id: str,
+    peaks: bool = False,
+    current_subject: str = Depends(get_current_subject),
 ):
     """The upload a conversion clip converted, when it kept a copy."""
     from core.inference import audio_gallery
@@ -59964,13 +59984,7 @@ async def get_gallery_audio_source_file(
     path = await asyncio.to_thread(audio_gallery.owned_source_path, audio_id)
     if path is None:
         raise HTTPException(status_code = 404, detail = "Audio not found.")
-    from fastapi.responses import FileResponse
-
-    return FileResponse(
-        path,
-        media_type = "audio/wav",
-        headers = {"Cache-Control": "private, max-age=31536000, immutable"},
-    )
+    return await _audio_file_response(path, peaks, "private, max-age=31536000, immutable")
 
 
 @studio_router.patch("/audio/gallery/{audio_id}", response_model = AudioGalleryItem)
@@ -60121,16 +60135,56 @@ async def upload_audio_input(
 
 
 @router.get("/audio/inputs/{input_id}/file")
-async def get_audio_input_file(input_id: str, current_subject: str = Depends(get_current_subject)):
+async def get_audio_input_file(
+    input_id: str,
+    peaks: bool = False,
+    current_subject: str = Depends(get_current_subject),
+):
     from core.inference import audio_inputs
-    from fastapi.responses import FileResponse
 
     path = await asyncio.to_thread(audio_inputs.input_path, input_id)
     if path is None:
         raise HTTPException(status_code = 404, detail = "This reference expired. Add it again.")
-    return FileResponse(
-        path, media_type = "audio/wav", headers = {"Cache-Control": "private, max-age=3600"}
+    return await _audio_file_response(path, peaks, "private, max-age=3600")
+
+
+@studio_router.get("/audio/inputs/{input_id}/signed-url")
+async def get_audio_input_signed_url(
+    input_id: str,
+    request: Request,
+    current_subject: str = Depends(get_current_subject),
+):
+    """As for a gallery clip: the page plays an hour-long upload by range instead of fetching it whole."""
+    from auth.authentication import request_admitted_without_credential
+
+    if request_admitted_without_credential(request):
+        raise HTTPException(
+            status_code = 403,
+            detail = "Audio links can only be created from the Unsloth UI or with an API key.",
+        )
+    from core.inference import audio_inputs
+
+    if await asyncio.to_thread(audio_inputs.input_path, input_id) is None:
+        raise HTTPException(status_code = 404, detail = "This reference expired. Add it again.")
+    token = _sign_audio_id(input_id, _AUDIO_INPUT_LINK_SECRET)
+    return {"url": f"/api/inference/audio/inputs/{input_id}/file-signed?token={token}"}
+
+
+@studio_router.get("/audio/inputs/{input_id}/file-signed")
+async def get_audio_input_file_signed(input_id: str, token: str = Query(...)):
+    """Serve one upload gated by the HMAC token instead of the bearer, bound to the token's account."""
+    from core.inference import audio_inputs
+
+    account = media_link_account(
+        _verify_audio_link_token(token, _AUDIO_INPUT_LINK_SECRET), input_id
     )
+    if account is None:
+        raise HTTPException(status_code = 401, detail = "Invalid or expired audio link.")
+    path = await asyncio.to_thread(run_as, account, audio_inputs.input_path, input_id)
+    if path is None:
+        raise HTTPException(status_code = 404, detail = "This reference expired. Add it again.")
+    # Not kept by the browser: a copy would outlive the link and the account's access.
+    return await _audio_file_response(path, False, "private, no-store")
 
 
 @router.delete("/audio/inputs/{input_id}")
@@ -60320,16 +60374,17 @@ async def delete_audio_voice(voice_id: str, current_subject: str = Depends(get_c
 
 
 @router.get("/audio/voices/{voice_id}/file")
-async def get_audio_voice_file(voice_id: str, current_subject: str = Depends(get_current_subject)):
+async def get_audio_voice_file(
+    voice_id: str,
+    peaks: bool = False,
+    current_subject: str = Depends(get_current_subject),
+):
     from core.inference import audio_voices
-    from fastapi.responses import FileResponse
 
     path = await asyncio.to_thread(audio_voices.voice_path, voice_id)
     if path is None:
         raise HTTPException(status_code = 404, detail = "Voice not found.")
-    return FileResponse(
-        path, media_type = "audio/wav", headers = {"Cache-Control": "private, max-age=3600"}
-    )
+    return await _audio_file_response(path, peaks, "private, max-age=3600")
 
 
 @studio_router.get("/audio/transcripts")
@@ -61680,22 +61735,23 @@ def _verify_image_link_token(token: str) -> Optional[str]:
 # Audio links have their own secret, so a token for one media type never serves another.
 _AUDIO_LINK_TTL = 3600
 _AUDIO_LINK_SECRET = _secrets.token_bytes(32)
+_AUDIO_INPUT_LINK_SECRET = _secrets.token_bytes(32)
 
 
-def _sign_audio_id(audio_id: str) -> str:
+def _sign_audio_id(audio_id: str, secret: Optional[bytes] = None) -> str:
     exp = int(time.time()) + _AUDIO_LINK_TTL
     payload = f"{media_link_target(audio_id)}.{exp}"
-    sig = _hmac.new(_AUDIO_LINK_SECRET, payload.encode(), _hashlib.sha256).hexdigest()
+    sig = _hmac.new(secret or _AUDIO_LINK_SECRET, payload.encode(), _hashlib.sha256).hexdigest()
     return f"{payload}.{sig}"
 
 
-def _verify_audio_link_token(token: str) -> Optional[str]:
+def _verify_audio_link_token(token: str, secret: Optional[bytes] = None) -> Optional[str]:
     try:
         target, exp_s, sig = token.rsplit(".", 2)
     except ValueError:
         return None
     expected = _hmac.new(
-        _AUDIO_LINK_SECRET, f"{target}.{exp_s}".encode(), _hashlib.sha256
+        secret or _AUDIO_LINK_SECRET, f"{target}.{exp_s}".encode(), _hashlib.sha256
     ).hexdigest()
     # Bytes: compare_digest raises TypeError on non-ASCII str, giving a 500 instead of 401.
     if not _hmac.compare_digest(sig.encode(), expected.encode()):
