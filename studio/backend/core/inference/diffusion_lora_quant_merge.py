@@ -267,9 +267,9 @@ def _host_room(layers: list) -> bool:
         for e in layers
         for t in _tensors(e.module.weight, _weight_kind(e.module.weight)).values()
     )
-    from .diffusion_memory import _available_system_memory_mib
+    from .diffusion_memory import _allocatable_host_memory_mib
 
-    available = _available_system_memory_mib()
+    available = _allocatable_host_memory_mib()
     if available is None:
         return False
     return (int(available) << 20) - nbytes >= _HOST_RESERVE

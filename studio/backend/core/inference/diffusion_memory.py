@@ -379,7 +379,7 @@ def _pin_host_weights(
     need = sum(chunks)
     if mode == "auto":
         # Pinned pages are charged to an enforcing cgroup: size from the cgroup-capped readings.
-        available_mib = _available_system_memory_mib()
+        available_mib = _allocatable_host_memory_mib()
         total_mib = _host_ram_capacity_mib()
         if available_mib is None or total_mib is None:
             return 0
@@ -1996,6 +1996,12 @@ def _available_system_memory_mib() -> Optional[int]:
         return host_memory.usable_mib(_system_memory_mib()[1], _cgroup_available_memory_mib())
 
 
+def _allocatable_host_memory_mib() -> Optional[int]:
+    """Free system memory for new buffers: under a container limit the kernel drops clean mapped model files first."""
+    free = _available_system_memory_mib()
+    return None if free is None else _pin_available_mib(int(free))
+
+
 def _cgroup_available_memory_mib() -> Optional[int]:
     from utils import host_memory
     try:
@@ -2888,7 +2894,7 @@ def dense_denoiser_exceeds_host_ram(
         companions = int(est["companion_dense_mib"])
         denoiser = int(est["model_dense_mib"]) - companions
         lockable = _pin_budget_after_unload_mib(reclaimable_host_mib)
-        free = _pin_available_mib(int(_available_system_memory_mib())) + int(reclaimable_host_mib)
+        free = _allocatable_host_memory_mib() + int(reclaimable_host_mib)
     except Exception:  # noqa: BLE001 - unsized: nothing shows that the disk is read
         return False
     if denoiser <= 0 or lockable is None or int8_mib > lockable:

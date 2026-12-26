@@ -1257,7 +1257,7 @@ def _park_host_copy(module: Any, tensors: list) -> Optional[list]:
     from .diffusion_memory import (
         _PIN_RESERVE_FRACTION,
         _PIN_RESERVE_MIN_BYTES,
-        _available_system_memory_mib,
+        _allocatable_host_memory_mib,
         _host_ram_capacity_mib,
         _windows_commit_headroom_mib,
         registered_pinned_empty,
@@ -1265,7 +1265,7 @@ def _park_host_copy(module: Any, tensors: list) -> Optional[list]:
 
     sizes = [t.numel() * t.element_size() for _tb, _k, t in tensors]
     need = sum(sizes)
-    available, total = _available_system_memory_mib(), _host_ram_capacity_mib()
+    available, total = _allocatable_host_memory_mib(), _host_ram_capacity_mib()
     if available is None or total is None:
         return None
     commit = _windows_commit_headroom_mib()

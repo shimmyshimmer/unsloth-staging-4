@@ -227,3 +227,55 @@ def test_integrated_gpu_still_never_pins(cg, monkeypatch):
     monkeypatch.setattr(dm, "host_pinning_allowed", lambda device = None: False)
     monkeypatch.delenv(dm.GROUP_OFFLOAD_PIN_ENV, raising = False)
     assert dm._streamed_pin_plan(1024, 1024) == (False, False)
+
+
+def _a_loaded_model(cg):
+    """An edit was refused in a 42.5 GB container with "8.2 GB is free now" beside 16 GB of read, mapped weights."""
+    return _scope(
+        cg,
+        limit = 45_656_047_616,
+        current = 45_656_047_616 - 8_396 * MIB,
+        anon = 17_500 * MIB,
+        inactive_file = 0,
+        active_file = 16_000 * MIB,
+        file_mapped = 16_000 * MIB,
+    )
+
+
+def test_new_buffers_may_take_the_place_of_mapped_model_files(cg, monkeypatch):
+    _a_loaded_model(cg)
+    assert dm._available_system_memory_mib() == 8_396
+    assert dm._allocatable_host_memory_mib() == 8_396 + 16_000
+    monkeypatch.setenv(dm.PIN_CREDIT_MAPPED_ENV, "0")
+    assert dm._allocatable_host_memory_mib() == 8_396
+
+
+def test_the_host_still_limits_the_credit_and_no_limit_changes_nothing(cg):
+    _a_loaded_model(cg)
+    cg.host["available"] = 9 * GIB
+    assert dm._allocatable_host_memory_mib() == 9 * 1024
+    cg.proc.write_text("0::/\n", encoding = "utf-8")
+    assert dm._allocatable_host_memory_mib() == dm._available_system_memory_mib() == 9 * 1024
+
+
+def test_an_edit_stores_its_pictures_in_that_memory(cg, monkeypatch):
+    from core.inference import diffusion_q21_host_prefix as host_prefix
+
+    _a_loaded_model(cg)
+    released = []
+    monkeypatch.setattr(dm, "release_pinned_host_memory", lambda: released.append(1))
+    needed = 10 * 1024 - host_prefix._HOST_RESERVE_MIB  # "would also run with 10.0 GB"
+    assert host_prefix._free_host_mib(needed) >= 10 * 1024 and not released
+    monkeypatch.setenv(dm.PIN_CREDIT_MAPPED_ENV, "0")
+    assert host_prefix._free_host_mib(needed) == 8_396 and released
+
+
+@pytest.mark.parametrize("size_mib, short", [(9_000, False), (24_000, True)])
+def test_a_controlnet_is_refused_only_for_memory_that_is_not_there(
+    cg, monkeypatch, size_mib, short
+):
+    from core.inference import diffusion
+
+    _a_loaded_model(cg)
+    monkeypatch.setattr(diffusion, "_release_failed_load_memory", lambda: None)
+    assert (diffusion._controlnet_ram_short(size_mib) is not None) == short

@@ -1355,12 +1355,12 @@ def _host_headroom(floor_only: bool) -> Optional[tuple[int, int]]:
     from core.inference.diffusion_memory import (
         _PIN_RESERVE_FRACTION,
         _PIN_RESERVE_MIN_BYTES,
-        _available_system_memory_mib,
+        _allocatable_host_memory_mib,
         _host_ram_capacity_mib,
         _windows_commit_headroom_mib,
     )
 
-    available, total = _available_system_memory_mib(), _host_ram_capacity_mib()
+    available, total = _allocatable_host_memory_mib(), _host_ram_capacity_mib()
     if available is None or total is None:
         return None
     if sys.platform == "win32":

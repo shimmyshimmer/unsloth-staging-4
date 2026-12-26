@@ -450,10 +450,10 @@ def give_up_room(pipe: Any) -> bool:
 def _free_host_mib(host_mib: int) -> int:
     from . import diffusion_memory as dm
 
-    free = dm._available_system_memory_mib() or 0
+    free = dm._allocatable_host_memory_mib() or 0
     if host_mib + _HOST_RESERVE_MIB > free:
         dm.release_pinned_host_memory()
-        free = dm._available_system_memory_mib() or 0
+        free = dm._allocatable_host_memory_mib() or 0
     return free
 
 
@@ -605,7 +605,7 @@ def _undo(pipe: Any, stack: Any) -> None:
     if stack is not None:
         stack.__dict__.pop(_ACTIVE_ATTR, None)
     # Page-locking again takes seconds, so keep the chunks unless system memory is short.
-    if spilled and (dm._available_system_memory_mib() or 0) < host_mib + _HOST_RESERVE_MIB:
+    if spilled and (dm._allocatable_host_memory_mib() or 0) < host_mib + _HOST_RESERVE_MIB:
         from .diffusion_cuda_graph import release_when_capture_idle
         release_when_capture_idle(dm.release_pinned_host_memory)
 

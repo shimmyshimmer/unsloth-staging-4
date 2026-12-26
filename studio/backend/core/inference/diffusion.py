@@ -3989,9 +3989,9 @@ def _controlnet_request_mib(
 
 
 def _controlnet_ram_short(size_mib: Optional[int]) -> Optional[int]:
-    from .diffusion_memory import _available_system_memory_mib
+    from .diffusion_memory import _allocatable_host_memory_mib
     for retry in (True, False):
-        free = _available_system_memory_mib() if size_mib else None
+        free = _allocatable_host_memory_mib() if size_mib else None
         if free is None or size_mib + 1024 <= free:
             return None
         if retry:
