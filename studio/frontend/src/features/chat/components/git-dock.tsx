@@ -41,6 +41,7 @@ import {
   pullRequestUrl,
   syncStep,
 } from "../lib/git-actions";
+import { onRemote, useSignInRefused } from "../lib/sign-in-refused";
 import { PromptEnhanceError, askChatModel } from "../prompt-enhance";
 import { useChatRuntimeStore } from "../stores/chat-runtime-store";
 import { BranchMenu } from "./branch-menu";
@@ -53,6 +54,7 @@ import {
   useCommitDrafts,
   useGitAction,
 } from "./git-common";
+import { GitSignIn } from "./git-sign-in";
 
 const WRITE_MESSAGE = [
   "You write Git commit messages from a diff. Reply with the commit message only, in plain text.",
@@ -193,11 +195,10 @@ function CommitBox({
       });
       setMessage("");
       if (push && state.branch) {
-        await gitPush(projectId, {
-          branch: state.branch,
-          head: sha,
-          url: state.remoteUrl ?? "",
-        });
+        const { branch, remoteUrl } = state;
+        await onRemote(projectId, "push", () =>
+          gitPush(projectId, { branch, head: sha, url: remoteUrl ?? "" }),
+        );
         toast.success(
           t("chatExtras.git.pushed", { remote: state.remoteUrl ?? "" }),
         );
@@ -373,7 +374,9 @@ function SyncButton({
     );
   const push = () =>
     act(async () => {
-      await gitPush(projectId, { branch, head, url: state.remoteUrl ?? "" });
+      await onRemote(projectId, "push", () =>
+        gitPush(projectId, { branch, head, url: state.remoteUrl ?? "" }),
+      );
       toast.dismiss(COMMITTED);
       toast.success(
         t("chatExtras.git.pushed", { remote: state.remoteUrl ?? "" }),
@@ -381,9 +384,11 @@ function SyncButton({
     });
   const bringIn = () =>
     act(async () => {
-      const { commits } = await (step === "update"
-        ? gitUpdate(projectId, branch, head)
-        : gitPull(projectId, branch));
+      const { commits } = await onRemote(projectId, "read", () =>
+        step === "update"
+          ? gitUpdate(projectId, branch, head)
+          : gitPull(projectId, branch),
+      );
       toast.success(
         commits
           ? t("chatExtras.git.pulled", { count: commits })
@@ -453,6 +458,8 @@ export function GitDock({
 }) {
   const t = useT();
   const [question, setQuestion] = useState<GitQuestion | null>(null);
+  const refused = useSignInRefused((of) => Boolean(of[projectId]));
+  const sending = ["push", "publish"].includes(syncStep(state) ?? "");
   const notes = choice
     ? [
         choice.privateCount
@@ -483,6 +490,11 @@ export function GitDock({
           {notes.join(" · ")}
         </p>
       ) : null}
+      <GitSignIn
+        key={projectId}
+        projectId={projectId}
+        needed={refused || sending}
+      />
       <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-ui-13 text-muted-foreground">
         <div className="flex min-w-0 grow basis-[calc(120px*var(--ui-space-scale,1))] items-center gap-1.5">
           <BranchMenu
@@ -495,9 +507,7 @@ export function GitDock({
             title={state.remoteUrl ?? undefined}
             className="ms-auto max-w-[60%] shrink-0 truncate text-end text-xs"
           >
-            {["push", "publish"].includes(syncStep(state) ?? "")
-              ? state.remoteUrl
-              : null}
+            {sending ? state.remoteUrl : null}
           </span>
         </div>
         <div className="ms-auto flex min-w-0 flex-wrap justify-end gap-1.5">
