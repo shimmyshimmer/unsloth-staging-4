@@ -18,4 +18,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
-      - run: pip install -q pyte pillow wcwidth; cd nm; gunzip -k *.gz; chmod +x old new; sha256sum old new; python speed.py $PWD/old $PWD/new 24
+      - run: pip install -q pyte pillow wcwidth; cd nm; gunzip -k *.gz; chmod +x old new pushed; sha256sum old new pushed; python speed.py $PWD/old $PWD/new 24 $PWD/pushed

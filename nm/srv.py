@@ -7,7 +7,7 @@ class S:
             protocol_version = "HTTP/1.1"
             def log_message(q, *a): pass
             def js(q, o, c=200):
-                b = json.dumps(o).encode(); q.send_response(c); q.send_header("Content-Type", "application/json"); q.send_header("Content-Length", str(len(b))); q.end_headers(); q.wfile.write(b)
+                b = json.dumps(o).encode(); q.send_response(c); q.send_header("Content-Type", "application/json"); q.send_header("Content-Length", str(len(b))); q._headers_buffer.append(b"\r\n" + b); q.flush_headers()  # one write: a real server does not wait for a delayed ACK
             def bad(q):
                 if me.key and q.headers.get("Authorization") != "Bearer " + me.key: q.js({"error": {"code": 401, "message": "Invalid API Key", "type": "authentication_error"}}, 401); return True
                 if time.time() < me.until: q.js({"error": {"code": 503, "message": "Loading model", "type": "unavailable_error"}}, 503); return True

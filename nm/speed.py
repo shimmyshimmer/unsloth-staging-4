@@ -1,6 +1,6 @@
 """speed.py OLD NEW [ROUNDS]: what a person feels, alternating between programs. start = program start to the input box; first = Enter to the first word; key = a key press to its echo while a long answer streams; answer = 400 lines sent as fast as they go; mem = memory after 12 long answers."""
 import sys, statistics as st, subprocess; from tt import *; from srv import S
-bins = {"old": sys.argv[1], "old2": sys.argv[1], "new": sys.argv[2]}; n = int(sys.argv[3]) if len(sys.argv) > 3 else 15
+bins = {"old": sys.argv[1], "old2": sys.argv[1], "new": sys.argv[2], **({"pushed": sys.argv[4]} if len(sys.argv) > 4 else {})}; n = int(sys.argv[3]) if len(sys.argv) > 3 else 15
 def rss(pid): return int(re.search(r"VmRSS:\s+(\d+)", open(f"/proc/{pid}/status").read())[1]) / 1024
 def tick(t, p, sec=60):  # finer than wait()
     end = time.time() + sec; a = time.time()
