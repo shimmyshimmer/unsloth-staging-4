@@ -114,7 +114,7 @@ class TestNativePathLeaseRedactionStillWorks:
         from utils.debug_log_export import _redact_record
 
         expected = "http://<redacted>@127.0.0.1:8000/v1"
-        for password in ('s3"cret', '1234"!hidden42', '1234",hidden42'):
+        for password in ('s3"cret', '1234"!hidden42', '1234",hidden42', '1234","hidden42'):
             url = f"http://user:{password}@127.0.0.1:8000/v1"
             assert _run({"event": url})["event"] == expected
             assert _redact_record(url.encode()) == expected

@@ -15,6 +15,7 @@ _URL_LOGIN = re.compile(
     rf"""((?:(?<!\\)\\*['"][\w+.-]+)?://)((?:[^/\s?#]+|{_RAW_PASSWORD})@)([^/\s?#@,;|&'"\\}}\]]*)"""
 )
 _URL_END_QUOTE = re.compile(r"""[^\s'",@)]*'""")
+_JSON_VALUE_OPEN = re.compile(r'(?:^|[:,\[])\s*(\\*")')
 
 
 def _mask_login(
@@ -22,11 +23,16 @@ def _mask_login(
     replacement: str = REDACTED + "@",
     *,
     password_only: bool = True,
+    quote: str = "",
 ) -> str:
     prefix, value, tail = match.groups()
 
     field = next(
-        (m for m in _FIELD_END.finditer(value) if m["json_end"] or prefix.startswith(m[1])),
+        (
+            m
+            for m in _FIELD_END.finditer(value)
+            if (quote.endswith(m["json_end"]) if m["json_end"] else prefix.startswith(m[1]))
+        ),
         None,
     )
     if (
@@ -48,8 +54,24 @@ def _mask_login(
     return prefix + replacement + value[at + 1 :] + tail
 
 
-def redact_url_logins(text: str, replacement: str = "") -> str:
-    return _URL_LOGIN.sub(lambda m: _mask_login(m, replacement, password_only = False), text)
+def redact_url_logins(
+    text: str,
+    replacement: str = "",
+    *,
+    password_only: bool = False,
+) -> str:
+    openings = _JSON_VALUE_OPEN.finditer(text) if '"' in text else iter(())
+    opening = next(openings, None)
+    quote = ""
+
+    def mask(match: re.Match[str]) -> str:
+        nonlocal opening, quote
+        while opening and opening.start(1) < match.start(2):
+            quote = opening[1]
+            opening = next(openings, None)
+        return _mask_login(match, replacement, password_only = password_only, quote = quote)
+
+    return _URL_LOGIN.sub(mask, text)
 
 
 # Output must match the old lazy regex; fixing truncated cases moved a leak.
@@ -141,8 +163,7 @@ _QUERY_KEYS = (
 # Preserve adjacent keys so the credential rule can still mask the entire value.
 _FIELD_END = re.compile(
     r"""(?:^|(?<=@))(?:\[[^\]@]+\]|[^\\:@'",;|&)]+)(?::\d*)?"""
-    r"""((?P<json_end>(?:'|\\*")?\)*\\*"(?=[\]}]|,(?:\\*"|[\[{]|"""
-    r"""(?:null|true|false|-?[\d.eE+-]+)(?:\]|,(?:\\*"|[\[{\d-]|null|true|false)))))"""
+    r"""((?:'|\\*")?\)*(?P<json_end>\\*")(?=[\]}]|,(?:\\*"|[\[{]|[^@",]+[,\]]))"""
     r"""|'(?=\)*[,;|]['"][\w.-]+['"][:=]|[\]}])|(?:\\*['"])?(?="""
     rf"""\)*[,;|&][^@]*?(?:{_SECRET_NAME}|\bcookie|\b(?:{_QUERY_KEYS}))\\*['"]?[:=]))""",
     re.IGNORECASE,
@@ -367,7 +388,10 @@ def redact_log_text(text: str) -> str:
     if r"\"" in text and ":" in text:
         text = _mask_json_strings(text)
     for (pattern, replacement), gate in zip(_PATTERNS, _PATTERN_GATES):
-        if gate is None or gate.search(text) is not None:
+        if pattern is _URL_LOGIN:
+            if "://" in text:
+                text = redact_url_logins(text, REDACTED + "@", password_only = True)
+        elif gate is None or gate.search(text) is not None:
             text = pattern.sub(replacement, text)
     lowered = _lowered(text)
     # Before _KV_RE, which would mask "Basic" and leave the credential.
