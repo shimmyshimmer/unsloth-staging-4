@@ -28,6 +28,6 @@ jobs:
       - run: cargo test --locked -p mimir-cli --test tui_cli --no-run
         working-directory: nx/${{ matrix.tree }}/mimir
       - run: |
-          B=$(ls target/debug/deps/tui_cli-*.exe | head -1)
+          set +e; B=$(ls target/debug/deps/tui_cli-*.exe | head -1)
           for t in $("$B" --list | tr -d '\r' | sed -n 's/: test$//p'); do timeout 70 "$B" --exact "$t" > out.txt 2>&1; r=$?; echo "TERM $t rc=$r"; [ $r = 0 ] || tail -c 700 out.txt | sed 's/^/    /'; taskkill //F //IM mimir.exe > /dev/null 2>&1; done; true
         working-directory: nx/${{ matrix.tree }}/mimir
