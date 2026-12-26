@@ -1,0 +1,21 @@
+name: nm
+on:
+  push:
+    branches: [mimir-w49]
+    paths: ["nm/**", ".github/workflows/nm.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: mimir-w49-nm
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+jobs:
+  speed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: pip install -q pyte pillow wcwidth; cd nm; gunzip -k *.gz; chmod +x old new; sha256sum old new; python speed.py $PWD/old $PWD/new 24
