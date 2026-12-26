@@ -138,6 +138,12 @@ class TestNativePathLeaseRedactionStillWorks:
             assert _redact_record(_run({"event": line})["event"].encode()) == (
                 f"url=http://<redacted>@host,{key}=<redacted>"
             )
+        for key in ("api_key", "token", "X-Amz-Signature"):
+            line = f"https://gateway/proxy?target=http://u:p@host&{key}=front@remaining123"
+            expected = f"https://gateway/proxy?target=http://<redacted>@host&{key}=<redacted>"
+            assert _redact_record(line.encode()) == expected
+            filtered = _run({"event": line})
+            assert json.loads(_redact_record(json.dumps(filtered).encode()))["event"] == expected
         for sep in (",", ";", "|", ",model=demo,"):
             bare = f"url=http://user:password@host{sep}api_key=front@remaining123"
             masked = f"url=http://<redacted>@host{sep}api_key=<redacted>"

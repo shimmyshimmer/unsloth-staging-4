@@ -12,7 +12,7 @@ REDACTED = "<redacted>"
 # Keep masking malformed passwords with raw ? or #, but spare host:port and IPv6 queries.
 _RAW_PASSWORD = r"(?!\[)[^/\s:@?#]*:(?!\d*[?#])[^/\s@]+"
 _URL_LOGIN = re.compile(
-    rf"""((?:(?<!\\)\\*['"][\w+.-]+)?://)((?:[^/\s?#]+|{_RAW_PASSWORD})@)([^/\s?#@,;|'"\\}}\]]*)"""
+    rf"""((?:(?<!\\)\\*['"][\w+.-]+)?://)((?:[^/\s?#]+|{_RAW_PASSWORD})@)([^/\s?#@,;|&'"\\}}\]]*)"""
 )
 
 
@@ -27,7 +27,13 @@ def _mask_login(
     opener = prefix if prefix != "://" else '"'
     field = next((m for m in _FIELD_END.finditer(value) if opener.startswith(m[1])), None)
     # Bare host:port,key=value@text can also be a single login. Mask both readings.
-    if field and not field[1] and not field.start() and ":" in field[0]:
+    if (
+        field
+        and not field[1]
+        and not field.start()
+        and ":" in field[0]
+        and not value.startswith("[")
+    ):
         return prefix + REDACTED
     at = value.rfind("@", 0, field.start() if field else len(value))
     if at < 0 or (password_only and ":" not in value[:at]):
@@ -118,14 +124,19 @@ _SECRET_KEYS = (
 # No leading \b, so OPENAI_API_KEY matches; the trailing one spares eos_token_id.
 _KEY_START = r"(?<![A-Za-z0-9])"
 _SECRET_NAME = rf"{_KEY_START}(?P<key>{_SECRET_KEYS})\b"
+# Bare "key" names the object in storage URLs.
+_QUERY_KEYS = (
+    "token|api[-_]key|apikey|sig|signature|x-amz-signature|"
+    "x-amz-credential|x-amz-security-token|access_token"
+)
 
 # An apostrophe and comma can belong to a password (RFC 3986, 3.2.1).
 # Preserve adjacent keys so the credential rule can still mask the entire value.
 _FIELD_END = re.compile(
-    r"""(?:^|(?<=@))(?:\[[^\]@]+\]|[^\\:@'",;|)]+)(?::\d*)?"""
+    r"""(?:^|(?<=@))(?:\[[^\]@]+\]|[^\\:@'",;|&)]+)(?::\d*)?"""
     r"""(\\*"(?=[\]}]|,(?:\\*"|[\[{]|[^@",]+[,\]]))"""
     r"""|'(?=\)*[,;|]['"][\w.-]+['"][:=]|[\]}])|(?:\\*['"])?(?="""
-    rf"""\)*[,;|][^@]*?(?:{_SECRET_NAME}|\bcookie)\\*['"]?[:=]))""",
+    rf"""\)*[,;|&][^@]*?(?:{_SECRET_NAME}|\bcookie|\b(?:{_QUERY_KEYS}))\\*['"]?[:=]))""",
     re.IGNORECASE,
 )
 
@@ -151,14 +162,7 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]], .
     (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), REDACTED),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}"), REDACTED),
     (_URL_LOGIN, _mask_login),
-    # Bare "key" is deliberately absent: in storage URLs it names the object.
-    (
-        re.compile(
-            r"(?i)([?&](?:token|api[-_]key|apikey|sig|signature|x-amz-signature|"
-            r"x-amz-credential|x-amz-security-token|access_token)=)[^&\s\"']+"
-        ),
-        r"\1" + REDACTED,
-    ),
+    (re.compile(rf"""(?i)([?&](?:{_QUERY_KEYS})=)[^&\s"']+"""), r"\1" + REDACTED),
 )
 
 # Match the whole quoted value, or "correct horse battery staple" leaks.
