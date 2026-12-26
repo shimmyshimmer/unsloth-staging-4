@@ -1,0 +1,213 @@
+From 17272667a4b7ac3138f1d06d04d64cfe36b7d7a2 Mon Sep 17 00:00:00 2001
+From: Daniel Han <23090290+danielhanchen@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 05:02:51 -0800
+Subject: [PATCH 11/14] Say that a turn waits for the model and why it
+ compresses
+
+---
+ .../mimir-cli/src/app/agent_event/mod.rs      |  5 +++-
+ .../mimir-cli/src/app/agent_event/stream.rs   |  1 +
+ .../crates/mimir-cli/src/state/view_state.rs  | 10 ++++++++
+ mimir/crates/mimir-cli/src/ui/status.rs       | 20 ++++++++++++---
+ .../mimir-cli/src/ui/transcript/compaction.rs | 25 ++++++-------------
+ .../mimir-cli/tests/tui_cli/journeys.rs       | 20 +++++++++++++++
+ 6 files changed, 60 insertions(+), 21 deletions(-)
+
+diff --git a/mimir/crates/mimir-cli/src/app/agent_event/mod.rs b/mimir/crates/mimir-cli/src/app/agent_event/mod.rs
+index a5fb9b7eaa..320c4b9dc4 100644
+--- a/mimir/crates/mimir-cli/src/app/agent_event/mod.rs
++++ b/mimir/crates/mimir-cli/src/app/agent_event/mod.rs
+@@ -101,7 +101,10 @@ impl App {
+                 self.state.update_tool_completion_status(id, is_error);
+             }
+ 
+-            EventOutcome::ModelRequestStarted(_) => self.state.transcript.begin_model_request(),
++            EventOutcome::ModelRequestStarted(_) => {
++                self.state.view.unanswered_since = Some(std::time::Instant::now());
++                self.state.transcript.begin_model_request();
++            }
+             EventOutcome::CacheDecision(_)
+             | EventOutcome::TokenWarning
+             | EventOutcome::MessageCommitted { .. }
+diff --git a/mimir/crates/mimir-cli/src/app/agent_event/stream.rs b/mimir/crates/mimir-cli/src/app/agent_event/stream.rs
+index 0067468a47..a8fbf58163 100644
+--- a/mimir/crates/mimir-cli/src/app/agent_event/stream.rs
++++ b/mimir/crates/mimir-cli/src/app/agent_event/stream.rs
+@@ -40,6 +40,7 @@ impl App {
+         presentation: Option<&ToolPresentation>,
+         provider_data: &serde_json::Value,
+     ) {
++        self.state.view.unanswered_since = None;
+         self.state
+             .apply_stream_event(&StreamEvent::ContentBlockStart {
+                 index,
+diff --git a/mimir/crates/mimir-cli/src/state/view_state.rs b/mimir/crates/mimir-cli/src/state/view_state.rs
+index 6fa28b9445..25aab2c6b3 100644
+--- a/mimir/crates/mimir-cli/src/state/view_state.rs
++++ b/mimir/crates/mimir-cli/src/state/view_state.rs
+@@ -76,6 +76,8 @@ pub struct ViewState {
+     pub(crate) text_selection: TextSelection,
+     pub(crate) cancelling_stream: bool,
+     pub(crate) stream_started_at: Option<Instant>,
++    /// When the request went out that has no answer yet.
++    pub(crate) unanswered_since: Option<Instant>,
+     pub(crate) model_retry: Option<ModelRetryView>,
+     /// Startup and runtime warnings, oldest first; `AppState::add_warning` is the only writer.
+     pub(crate) warnings: Vec<String>,
+@@ -101,6 +103,7 @@ impl Default for ViewState {
+             text_selection: TextSelection::default(),
+             cancelling_stream: false,
+             stream_started_at: None,
++            unanswered_since: None,
+             model_retry: None,
+             warnings: Vec::new(),
+         }
+@@ -112,6 +115,7 @@ impl ViewState {
+         self.is_streaming = true;
+         self.cancelling_stream = false;
+         self.stream_started_at = Some(Instant::now());
++        self.unanswered_since = self.stream_started_at;
+         self.model_retry = None;
+         self.dirty = true;
+     }
+@@ -138,10 +142,16 @@ impl ViewState {
+         self.is_streaming = false;
+         self.cancelling_stream = false;
+         self.stream_started_at = None;
++        self.unanswered_since = None;
+         self.model_retry = None;
+         self.dirty = true;
+     }
+ 
++    pub(crate) fn waits_for_model(&self, at_least: Duration) -> bool {
++        self.unanswered_since
++            .is_some_and(|since| since.elapsed() >= at_least)
++    }
++
+     pub(crate) fn set_model_retry(
+         &mut self,
+         attempt: u32,
+diff --git a/mimir/crates/mimir-cli/src/ui/status.rs b/mimir/crates/mimir-cli/src/ui/status.rs
+index 9ed2453ca6..30a9af5bed 100644
+--- a/mimir/crates/mimir-cli/src/ui/status.rs
++++ b/mimir/crates/mimir-cli/src/ui/status.rs
+@@ -31,6 +31,8 @@ const SNAKE_FPS: u128 = 8;
+ const SNAKE_FRAME_NANOS: u128 = 1_000_000_000 / SNAKE_FPS;
+ const GIT_BRANCH_ICON: &str = "";
+ const CONTEXT_GAUGE_WIDTH: usize = 8;
++/// A request without an answer for this long says that it waits for the model.
++const WAITING_AFTER: Duration = Duration::from_secs(3);
+ const SEGMENT_SEPARATOR: &str = " • ";
+ 
+ pub(super) fn render_header(app: &App, area: Rect, buf: &mut Buffer) {
+@@ -165,11 +167,17 @@ fn working_spans(app: &App) -> Vec<Span<'static>> {
+         .or_else(|| app.state.stream_elapsed())
+         .unwrap_or_default();
+     let message = if app.is_compressing_context() {
+-        "Compressing… · send disabled".to_string()
++        format!(
++            "Compressing {} · send disabled",
++            crate::duration::format_live_duration(elapsed)
++        )
+     } else if let Some(checkpoint) = app.state.checkpoint.active() {
+         match checkpoint.phase {
+             mimir_agent::HistoryCheckpointPhase::Running => {
+-                "Compressing context before task...".to_string()
++                format!(
++                    "Compressing older messages to make room {}",
++                    crate::duration::format_live_duration(elapsed)
++                )
+             }
+             mimir_agent::HistoryCheckpointPhase::Applied
+             | mimir_agent::HistoryCheckpointPhase::Skipped
+@@ -205,7 +213,13 @@ fn working_spans(app: &App) -> Vec<Span<'static>> {
+         )
+     } else {
+         // Name a wait the transcript does not show, such as a quiet tool or background poll.
+-        let label = super::transcript::hidden_running_title(app).unwrap_or("Working");
++        // A local model may read a long prompt for minutes before its first word.
++        let idle = if app.state.view.waits_for_model(WAITING_AFTER) {
++            "Waiting for the model"
++        } else {
++            "Working"
++        };
++        let label = super::transcript::hidden_running_title(app).unwrap_or(idle);
+         format!("{label} {}", crate::duration::format_live_duration(elapsed))
+     };
+ 
+diff --git a/mimir/crates/mimir-cli/src/ui/transcript/compaction.rs b/mimir/crates/mimir-cli/src/ui/transcript/compaction.rs
+index d308b8196a..d9cb879efe 100644
+--- a/mimir/crates/mimir-cli/src/ui/transcript/compaction.rs
++++ b/mimir/crates/mimir-cli/src/ui/transcript/compaction.rs
+@@ -64,29 +64,20 @@ fn summary_line(notice: &HistoryCheckpointNotice, details: bool) -> Line<'static
+         mimir_agent::HistoryCheckpointPhase::Applied => {
+             match (notice.before_request_tokens, notice.after_request_tokens) {
+                 (Some(before), Some(after)) => {
+-                    let qualifier = match notice.measurement_basis {
+-                        Some(
+-                            mimir_memory::SessionCompactionMeasurementBasis::ProjectedMessages,
+-                        ) => "projected estimate ",
+-                        Some(mimir_memory::SessionCompactionMeasurementBasis::AssembledRequest)
+-                        | None => "",
+-                    };
+-                    format!(
+-                        "context compressed from {before} tokens to {after} tokens ({qualifier}measurement)"
+-                    )
++                    format!("context compressed from {before} to {after} tokens to make room")
+                 }
+                 _ => "context has been compressed".to_string(),
+             }
+         }
+-        phase => notice.reason.as_deref().map_or_else(
+-            || format!("context compression {}", phase_label(phase)),
+-            |reason| format!("context compression {}: {reason}", phase_label(phase)),
+-        ),
++        phase => format!("context compression {}", phase_label(phase)),
+     };
+-    let hint = if notice.phase == mimir_agent::HistoryCheckpointPhase::Applied
+-        && !notice.messages.is_empty()
+-        && !details
++    let hint = if details {
++        ""
++    } else if notice.phase != mimir_agent::HistoryCheckpointPhase::Applied
++        && notice.reason.is_some()
+     {
++        " (ctrl+o for the reason)"
++    } else if !notice.messages.is_empty() {
+         " (ctrl+o to expand)"
+     } else {
+         ""
+diff --git a/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs b/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs
+index 5cb7221113..0509daa797 100644
+--- a/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs
++++ b/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs
+@@ -81,6 +81,26 @@ fn a_stopped_answer_is_marked() {
+     tui.wait_for_screen("Interrupted.");
+ }
+ 
++#[test]
++fn a_model_that_reads_a_long_prompt_is_waited_for() {
++    let provider = ProviderServer::start();
++    let sandbox = ProcessSandbox::offline(provider.base_url());
++    let mut tui = PtyProcess::spawn(&sandbox, &["--no-approve"], 34, 110);
++    tui.wait_for_screen("offline");
++    tui.type_text("Read it all");
++    tui.send(ENTER);
++    let request = provider.request();
++    tui.wait_for_screen("Waiting for the model");
++    let stream = request.begin_stream();
++    stream
++        .send(format!(
++            "data: {}\n\n",
++            json!({"choices":[{"delta":{"reasoning_content":"Hm."},"finish_reason":null}]})
++        ))
++        .unwrap();
++    tui.wait_for_screen("Working");
++}
++
+ #[test]
+ fn help_and_new_say_what_they_did() {
+     let provider = ProviderServer::start();
+-- 
+2.98.0
+

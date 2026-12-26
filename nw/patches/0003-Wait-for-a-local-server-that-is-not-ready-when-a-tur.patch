@@ -1,0 +1,554 @@
+From c60a212e0d64a61f17d6df09b679ad8dc44f6b89 Mon Sep 17 00:00:00 2001
+From: Daniel Han <23090290+danielhanchen@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 05:02:32 -0800
+Subject: [PATCH 03/14] Wait for a local server that is not ready when a turn
+ starts
+
+---
+ .../mimir-cli/src/app/agent_event/mod.rs      |   9 +-
+ mimir/crates/mimir-cli/src/llm/connection.rs  |  92 ++++++--
+ .../mimir-cli/src/runtime/controller.rs       |   8 +-
+ .../src/runtime/controller/execution.rs       |  65 ++++++
+ .../crates/mimir-cli/src/state/view_state.rs  |  10 +-
+ mimir/crates/mimir-cli/src/ui/status.rs       |  11 +
+ .../mimir-cli/tests/tui_cli/journeys.rs       | 209 +++++++++++++++++-
+ 7 files changed, 381 insertions(+), 23 deletions(-)
+
+diff --git a/mimir/crates/mimir-cli/src/app/agent_event/mod.rs b/mimir/crates/mimir-cli/src/app/agent_event/mod.rs
+index d3c42739c5..a5fb9b7eaa 100644
+--- a/mimir/crates/mimir-cli/src/app/agent_event/mod.rs
++++ b/mimir/crates/mimir-cli/src/app/agent_event/mod.rs
+@@ -170,9 +170,12 @@ impl App {
+             }
+ 
+             EventOutcome::ModelRetryScheduled(retry) => {
+-                self.state
+-                    .view
+-                    .set_model_retry(retry.attempt, retry.max_attempts, retry.delay);
++                self.state.view.set_model_retry(
++                    retry.attempt,
++                    retry.max_attempts,
++                    retry.delay,
++                    crate::llm::advice::is_loading(&retry.reason),
++                );
+             }
+             EventOutcome::ExecutionFinished(_) => self.handle_execution_finished(stream_kind),
+             EventOutcome::ExecutionStarted(snapshot) => self.handle_execution_started(snapshot),
+diff --git a/mimir/crates/mimir-cli/src/llm/connection.rs b/mimir/crates/mimir-cli/src/llm/connection.rs
+index d036f0b56c..8e5fdc759c 100644
+--- a/mimir/crates/mimir-cli/src/llm/connection.rs
++++ b/mimir/crates/mimir-cli/src/llm/connection.rs
+@@ -793,27 +793,15 @@ async fn read_local_context_window(
+     if !is_local_server(&provider.base_url) || !supports_live_model_listing(provider.api_format) {
+         return None;
+     }
+-    let listed = if loopback_refuses(&provider.base_url).await {
+-        None
+-    } else {
+-        let draft =
+-            ConnectionDraft::new(provider.clone(), AuthStore::with_credentials(credentials));
+-        tokio::time::timeout(LOCAL_CONTEXT_TIMEOUT, list_provider_models(&draft))
+-            .await
+-            .ok()
+-            .and_then(Result::ok)
+-    };
+-    if let Some(listed) = listed {
++    let listed = list_local_models(&provider, credentials).await;
++    let failure = listed.as_ref().err().cloned();
++    if let Ok(listed) = listed {
+         let model = Arc::make_mut(&mut provider.models)
+             .iter_mut()
+             .find(|model| model.id == model_id)?;
+         let wire_id = model.api_model_id.as_deref().unwrap_or(&model.id);
+-        let window = listed
+-            .iter()
+-            .find(|entry| entry.id == wire_id)
+-            // A llama-server lists its one model by file name and serves any name.
+-            .or_else(|| listed.first().filter(|_| listed.len() == 1))
+-            .and_then(|entry| entry.metadata.context_length);
++        let entry = listed_model(&listed, wire_id);
++        let window = entry.and_then(|entry| entry.metadata.context_length);
+         if window.is_some() {
+             model.context_window = window;
+             session_config
+@@ -826,6 +814,14 @@ async fn read_local_context_window(
+         .model(model_id)
+         .is_some_and(|model| model.context_window.is_some());
+     (!known).then(|| {
++        // A later turn asks again: see `ask_local_server`.
++        if let Some(failure) = failure {
++            let name = &provider.name;
++            return super::advice::next_step(&failure, Some(&provider.base_url)).map_or_else(
++                || format!("{name}: {failure}"),
++                |step| format!("{name}: {step}"),
++            );
++        }
+         format!(
+             "{provider_id}/{model_id}: the server does not say how large its context window is, so long sessions are only compressed after it refuses a request. Set limit.context for this model in {}.",
+             store.models_path().display()
+@@ -833,6 +829,68 @@ async fn read_local_context_window(
+     })
+ }
+ 
++fn listed_model<'a>(listed: &'a [DiscoveredModel], wire_id: &str) -> Option<&'a DiscoveredModel> {
++    listed
++        .iter()
++        .find(|entry| entry.id == wire_id)
++        // A llama-server lists its one model by file name and serves any name.
++        .or_else(|| listed.first().filter(|_| listed.len() == 1))
++}
++
++async fn list_local_models(
++    provider: &ProviderSpec,
++    credentials: &HashMap<String, ProviderCredential>,
++) -> Result<Vec<DiscoveredModel>, String> {
++    if loopback_refuses(&provider.base_url).await {
++        return Err("connection refused".into());
++    }
++    let draft = ConnectionDraft::new(provider.clone(), AuthStore::with_credentials(credentials));
++    tokio::time::timeout(LOCAL_CONTEXT_TIMEOUT, list_provider_models(&draft))
++        .await
++        .map_err(|_| "the server does not answer in time".to_string())?
++        .map_err(|error| error.to_string())
++}
++
++/// What a local server says when asked before a turn.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum LocalServer {
++    Loading,
++    /// No answer; the turn itself reports that.
++    Silent,
++    /// Answered, or not a local server.
++    Ready {
++        window: Option<u64>,
++    },
++}
++
++/// Asks the selected local server whether its model is loaded.
++pub(crate) async fn ask_local_server(
++    session_config: &crate::session::SessionConfig,
++    credentials: &HashMap<String, ProviderCredential>,
++    provider_id: &str,
++    model_id: &str,
++) -> LocalServer {
++    let registry = registry_for_session(session_config);
++    let Some(provider) = registry.provider(provider_id).filter(|provider| {
++        provider_id != crate::runtime::studio_local::PROVIDER
++            && is_local_server(&provider.base_url)
++            && supports_live_model_listing(provider.api_format)
++    }) else {
++        return LocalServer::Ready { window: None };
++    };
++    let wire_id = provider
++        .model(model_id)
++        .and_then(|model| model.api_model_id.as_deref())
++        .unwrap_or(model_id);
++    match list_local_models(provider, credentials).await {
++        Ok(models) => LocalServer::Ready {
++            window: listed_model(&models, wire_id).and_then(|entry| entry.metadata.context_length),
++        },
++        Err(error) if super::advice::is_loading(&error) => LocalServer::Loading,
++        Err(_) => LocalServer::Silent,
++    }
++}
++
+ /// Whether `base_url` names this machine or its private network.
+ fn is_local_server(base_url: &str) -> bool {
+     url::Url::parse(base_url).is_ok_and(|url| match url.host() {
+diff --git a/mimir/crates/mimir-cli/src/runtime/controller.rs b/mimir/crates/mimir-cli/src/runtime/controller.rs
+index 46b2053e0a..85057e6f8c 100644
+--- a/mimir/crates/mimir-cli/src/runtime/controller.rs
++++ b/mimir/crates/mimir-cli/src/runtime/controller.rs
+@@ -594,7 +594,6 @@ impl SessionController {
+         answered
+     }
+ 
+-    #[cfg(test)]
+     pub(crate) fn context_window(&self) -> u64 {
+         self.context_window
+             .load(std::sync::atomic::Ordering::Acquire)
+@@ -1175,6 +1174,13 @@ impl SessionController {
+             use_outer_window = false;
+         }
+ 
++        self.wait_for_local_server(
++            token,
++            execution_window
++                .as_ref()
++                .map(mimir_agent::ExecutionWindow::remaining),
++        )
++        .await;
+         let execution = match self.prepare_execution(token, command_mode).await {
+             Ok(execution) => execution,
+             Err(_) if token.is_cancelled() => {
+diff --git a/mimir/crates/mimir-cli/src/runtime/controller/execution.rs b/mimir/crates/mimir-cli/src/runtime/controller/execution.rs
+index 6833114e44..be0fdb6eb9 100644
+--- a/mimir/crates/mimir-cli/src/runtime/controller/execution.rs
++++ b/mimir/crates/mimir-cli/src/runtime/controller/execution.rs
+@@ -6,8 +6,10 @@
+ #[cfg(test)]
+ mod studio_tests;
+ use super::SessionController;
++use crate::llm::connection::{LocalServer, ask_local_server};
+ use crate::runtime::config::{ConfigurationError, SessionConfiguration};
+ use mimir_agent::SessionMode;
++use std::time::Duration;
+ use tokio_util::sync::CancellationToken;
+ 
+ /// Holds selection serialization through host-local admission and native start.
+@@ -18,7 +20,70 @@ pub(super) struct ExecutionBoundary<'a> {
+     _admission: crate::runtime::activity::OperationGuard<'a>,
+ }
+ 
++/// How long a turn waits for a server that says it is loading its model.
++const LOADING_LIMIT: Duration = Duration::from_mins(30);
++const LOADING_POLL: Duration = Duration::from_secs(1);
++
+ impl SessionController {
++    /// Waits while a local server loads its model, and reads the context window
++    /// of a server that was not ready when the session opened. A server is not
++    /// asked again once the window is known.
++    pub(super) async fn wait_for_local_server(
++        &self,
++        token: &CancellationToken,
++        remaining: Option<Duration>,
++    ) {
++        if self.context_window() != 0 {
++            return;
++        }
++        let configuration = self.configuration();
++        let selected = &configuration.selected;
++        let Some((provider, model)) = selected.provider.clone().zip(selected.model.clone()) else {
++            return;
++        };
++        let (credentials, _) = self.runtime.config_store().load_auth();
++        let deadline =
++            tokio::time::Instant::now() + remaining.unwrap_or(LOADING_LIMIT).min(LOADING_LIMIT);
++        let mut told = false;
++        loop {
++            let asked = tokio::select! {
++                biased;
++                () = token.cancelled() => return,
++                asked = ask_local_server(&configuration.settings, &credentials, &provider, &model) => asked,
++            };
++            match asked {
++                LocalServer::Loading if tokio::time::Instant::now() < deadline => {
++                    if !told {
++                        told = true;
++                        self.tell_loading();
++                    }
++                }
++                LocalServer::Ready { window } => {
++                    if window.is_some() {
++                        self.refresh_capabilities();
++                    }
++                    return;
++                }
++                LocalServer::Loading | LocalServer::Silent => return,
++            }
++            tokio::select! {
++                biased;
++                () = token.cancelled() => return,
++                () = tokio::time::sleep(LOADING_POLL) => {}
++            }
++        }
++    }
++
++    fn tell_loading(&self) {
++        let message =
++            "The server is still loading its model. The message is sent as soon as it is ready.";
++        if self.frontend == crate::runtime::SessionFrontend::Tui {
++            self.display(message);
++        } else {
++            eprintln!("{message}");
++        }
++    }
++
+     /// Sole native model execution boundary, shared by direct and dequeued requests.
+     /// A configure call linearizes either before this boundary (this request) or
+     /// after native start (the next request). Command dispatch happens before it.
+diff --git a/mimir/crates/mimir-cli/src/state/view_state.rs b/mimir/crates/mimir-cli/src/state/view_state.rs
+index f40aa8e23e..6fa28b9445 100644
+--- a/mimir/crates/mimir-cli/src/state/view_state.rs
++++ b/mimir/crates/mimir-cli/src/state/view_state.rs
+@@ -38,6 +38,7 @@ pub(crate) struct ModelRetryView {
+     pub(crate) max_attempts: u32,
+     pub(crate) delay: Duration,
+     pub(crate) scheduled_at: Instant,
++    pub(crate) loading: bool,
+ }
+ 
+ impl ModelRetryView {
+@@ -141,8 +142,15 @@ impl ViewState {
+         self.dirty = true;
+     }
+ 
+-    pub(crate) fn set_model_retry(&mut self, attempt: u32, max_attempts: u32, delay: Duration) {
++    pub(crate) fn set_model_retry(
++        &mut self,
++        attempt: u32,
++        max_attempts: u32,
++        delay: Duration,
++        loading: bool,
++    ) {
+         self.model_retry = Some(ModelRetryView {
++            loading,
+             attempt,
+             max_attempts,
+             delay,
+diff --git a/mimir/crates/mimir-cli/src/ui/status.rs b/mimir/crates/mimir-cli/src/ui/status.rs
+index 4fa7352083..9ed2453ca6 100644
+--- a/mimir/crates/mimir-cli/src/ui/status.rs
++++ b/mimir/crates/mimir-cli/src/ui/status.rs
+@@ -177,6 +177,17 @@ fn working_spans(app: &App) -> Vec<Span<'static>> {
+                 format!("Working {}", crate::duration::format_live_duration(elapsed))
+             }
+         }
++    } else if app
++        .state
++        .view
++        .model_retry
++        .as_ref()
++        .is_some_and(|retry| retry.loading)
++    {
++        format!(
++            "The server is loading its model {}",
++            crate::duration::format_live_duration(elapsed)
++        )
+     } else if let Some(retry) = &app.state.view.model_retry {
+         let remaining = retry.remaining_delay(std::time::Instant::now());
+         format!(
+diff --git a/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs b/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs
+index a8cd8b3202..8a0551e0c9 100644
+--- a/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs
++++ b/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs
+@@ -4,11 +4,22 @@
+ //! What a person with a local model meets: no model yet, a server that is not
+ //! ready or refuses, a stopped answer, a headless run in a terminal.
+ 
++use std::{
++    io::{Read, Write},
++    net::{TcpListener, TcpStream},
++    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
++    sync::{Arc, Mutex},
++    time::Duration,
++};
++
++use serde_json::json;
++
+ use super::{
+     process::{ENTER, ProcessSandbox, PtyProcess},
+-    provider::ProviderServer,
++    provider::{ProviderServer, text_completion},
+ };
+ 
++const ESC: &[u8] = b"\x1b";
+ const REFUSED_KEY: &str = r#"{"error":{"message":"Invalid API Key","code":401}}"#;
+ 
+ #[test]
+@@ -32,6 +43,202 @@ fn a_refused_key_is_reported_once_with_the_next_step() {
+     assert_eq!(screen.matches("HTTP 401").count(), 1, "{screen}");
+ }
+ 
++/// Refuses like a server that loads its model until it was asked `refusals`
++/// times, then lists the model with its window and answers.
++struct LoadingServer {
++    address: String,
++    stop: Arc<AtomicBool>,
++    prompts: Arc<Mutex<Vec<String>>>,
++    left: Arc<AtomicUsize>,
++    task: Option<std::thread::JoinHandle<()>>,
++}
++
++impl LoadingServer {
++    fn start(refusals: usize) -> Self {
++        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++        let address = format!("http://{}/v1", listener.local_addr().unwrap());
++        listener.set_nonblocking(true).unwrap();
++        let stop = Arc::new(AtomicBool::new(false));
++        let prompts = Arc::new(Mutex::new(Vec::new()));
++        let left = Arc::new(AtomicUsize::new(refusals));
++        let (stopped, seen, refuse) = (Arc::clone(&stop), Arc::clone(&prompts), Arc::clone(&left));
++        let task = std::thread::spawn(move || {
++            while !stopped.load(Ordering::Acquire) {
++                match listener.accept() {
++                    Ok((stream, _)) => answer(stream, &refuse, &seen),
++                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
++                }
++            }
++        });
++        Self {
++            address,
++            stop,
++            prompts,
++            left,
++            task: Some(task),
++        }
++    }
++}
++
++impl Drop for LoadingServer {
++    fn drop(&mut self) {
++        self.stop.store(true, Ordering::Release);
++        self.task.take().unwrap().join().unwrap();
++    }
++}
++
++fn answer(mut stream: TcpStream, left: &AtomicUsize, prompts: &Mutex<Vec<String>>) {
++    stream.set_nonblocking(false).unwrap();
++    stream
++        .set_read_timeout(Some(Duration::from_secs(10)))
++        .unwrap();
++    let mut request = Vec::new();
++    let mut buffer = [0_u8; 8192];
++    loop {
++        let Ok(read @ 1..) = stream.read(&mut buffer) else {
++            return;
++        };
++        request.extend_from_slice(&buffer[..read]);
++        let text = String::from_utf8_lossy(&request);
++        let Some((head, body)) = text.split_once("\r\n\r\n") else {
++            continue;
++        };
++        let length = head
++            .lines()
++            .find_map(|line| {
++                let (name, value) = line.split_once(':')?;
++                name.eq_ignore_ascii_case("content-length")
++                    .then(|| value.trim().parse().unwrap())
++            })
++            .unwrap_or(0);
++        if body.len() >= length {
++            break;
++        }
++    }
++    let request = String::from_utf8_lossy(&request).into_owned();
++    let loading = left
++        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
++            left.checked_sub(1)
++        })
++        .is_ok();
++    let (status, kind, body) = if loading {
++        (
++            "503 Service Unavailable",
++            "application/json",
++            r#"{"error":{"message":"Loading model","type":"unavailable_error","code":503}}"#
++                .to_string(),
++        )
++    } else if request.starts_with("GET /props ") {
++        (
++            "200 OK",
++            "application/json",
++            json!({"chat_template": "{% if enable_thinking %}<think>{% endif %}"}).to_string(),
++        )
++    } else if request.starts_with("GET") {
++        (
++            "200 OK",
++            "application/json",
++            json!({"data": [{"id": "m", "owned_by": "llamacpp", "meta": {"n_ctx": 24576}}]})
++                .to_string(),
++        )
++    } else {
++        prompts.lock().unwrap().push(request);
++        (
++            "200 OK",
++            "text/event-stream",
++            text_completion("LOADED_AT_LAST"),
++        )
++    };
++    let _ = write!(
++        stream,
++        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
++        body.len()
++    );
++}
++
++/// The window comes from the server alone.
++fn local_model(base_url: &str) -> ProcessSandbox {
++    let sandbox = ProcessSandbox::offline(base_url);
++    let edit = |name: &str, change: &dyn Fn(&mut serde_json::Value)| {
++        let path = sandbox.agent_dir().join(name);
++        let mut value: serde_json::Value =
++            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
++        change(&mut value);
++        std::fs::write(&path, value.to_string()).unwrap();
++    };
++    edit("models.json", &|models| {
++        models["providers"]["process-test"]["models"]["offline"] = json!({"name": "offline"});
++    });
++    edit("settings.json", &|settings| {
++        settings.as_object_mut().unwrap().remove("model");
++    });
++    sandbox
++}
++
++fn body(request: &str) -> serde_json::Value {
++    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap()
++}
++
++#[test]
++fn a_prompt_waits_for_a_server_that_loads_its_model() {
++    // One question at the start, then more than a failed request may repeat.
++    let server = LoadingServer::start(8);
++    let sandbox = local_model(&server.address);
++    let mut tui = PtyProcess::spawn(&sandbox, &["--no-approve"], 34, 110);
++    tui.wait_for_screen("offline");
++    tui.type_text("Hello");
++    tui.send(ENTER);
++    tui.wait_for_screen("still loading its model");
++    tui.wait_until_for(
++        Duration::from_secs(60),
++        |screen| screen.contains("LOADED_AT_LAST"),
++        "the answer after loading",
++    );
++    // The window was unknown at the start; the output limit follows it now.
++    let prompts = server.prompts.lock().unwrap();
++    let body = body(&prompts[0]);
++    assert!(
++        body["max_tokens"]
++            .as_u64()
++            .is_some_and(|limit| limit < 24_576),
++        "{}",
++        body["max_tokens"]
++    );
++    assert_eq!(prompts.len(), 1);
++}
++
++#[test]
++fn a_server_that_loads_again_is_waited_for_and_the_wait_can_be_stopped() {
++    let server = LoadingServer::start(0);
++    let sandbox = local_model(&server.address);
++    let mut tui = PtyProcess::spawn(&sandbox, &["--no-approve"], 34, 110);
++    tui.wait_for_screen("offline");
++    let hello = |tui: &mut PtyProcess| {
++        tui.type_text("Hello");
++        tui.send(ENTER);
++    };
++    hello(&mut tui);
++    tui.wait_for_screen("LOADED_AT_LAST");
++    // More refusals than a request may be repeated.
++    server.left.store(6, Ordering::Release);
++    hello(&mut tui);
++    tui.wait_for_screen("loading its model");
++    tui.wait_until_for(
++        Duration::from_secs(60),
++        |screen| screen.matches("LOADED_AT_LAST").count() == 2,
++        "the answer after loading again",
++    );
++    server.left.store(usize::MAX, Ordering::Release);
++    hello(&mut tui);
++    tui.wait_for_screen("loading its model");
++    tui.send(ESC);
++    tui.wait_until_for(
++        Duration::from_secs(5),
++        |screen| screen.contains("Interrupted.") && !screen.contains("Esc: interrupt"),
++        "the end of the wait",
++    );
++}
++
+ #[test]
+ fn a_failed_headless_run_reports_on_stderr_what_to_do() {
+     let provider = ProviderServer::start();
+-- 
+2.98.0
+

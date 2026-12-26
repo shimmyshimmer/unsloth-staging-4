@@ -1,0 +1,136 @@
+From b59be4c7586b1aafac7ab58cc573a3ba3ac5fdf2 Mon Sep 17 00:00:00 2001
+From: Daniel Han <23090290+danielhanchen@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 05:02:47 -0800
+Subject: [PATCH 09/14] Name the steps of mimir run on a terminal
+
+---
+ mimir/crates/mimir-cli/src/headless/runner.rs | 59 ++++++++++++++++++-
+ .../mimir-cli/tests/tui_cli/journeys.rs       | 14 +++++
+ 2 files changed, 72 insertions(+), 1 deletion(-)
+
+diff --git a/mimir/crates/mimir-cli/src/headless/runner.rs b/mimir/crates/mimir-cli/src/headless/runner.rs
+index 9e86e79631..1cb6af35f9 100644
+--- a/mimir/crates/mimir-cli/src/headless/runner.rs
++++ b/mimir/crates/mimir-cli/src/headless/runner.rs
+@@ -4,7 +4,7 @@
+ 
+ use std::{
+     future::Future,
+-    io::{self, Write},
++    io::{self, IsTerminal, Write},
+     path::Path,
+ };
+ 
+@@ -516,6 +516,55 @@ pub(super) struct RunOutput<'a> {
+     printed_messages: std::collections::HashSet<String>,
+     started: bool,
+     displayed: bool,
++    /// Set when a person watches: stderr is a terminal, stdout holds only the answer.
++    progress: Option<Progress>,
++}
++
++#[derive(Debug, Default)]
++struct Progress {
++    told_loading: bool,
++}
++
++impl Progress {
++    /// One line per step of a run, so a slow model does not look stuck.
++    fn write(&mut self, event: &SessionEvent) {
++        match event {
++            SessionEvent::Tool(mimir_agent::events::ToolEvent::Started { name, input, .. }) => {
++                let detail = ["command", "path", "paths", "pattern", "query", "url"]
++                    .iter()
++                    .find_map(|key| {
++                        let value = input.get(key)?;
++                        value.get(0).unwrap_or(value).as_str()
++                    })
++                    .and_then(|text| text.lines().next())
++                    .unwrap_or_default();
++                let detail: String = detail.chars().take(100).collect();
++                eprintln!("  {name} {detail}");
++            }
++            SessionEvent::Run(mimir_agent::RunEvent::ModelRetryScheduled(retry))
++                if crate::llm::advice::is_loading(&retry.reason) =>
++            {
++                if !std::mem::replace(&mut self.told_loading, true) {
++                    eprintln!("  The server is loading its model");
++                }
++            }
++            SessionEvent::Run(mimir_agent::RunEvent::ModelRetryScheduled(retry)) => {
++                eprintln!(
++                    "  No answer ({}/{}), asking again in {} s: {}",
++                    retry.attempt,
++                    retry.max_attempts,
++                    retry.delay.as_secs().max(1),
++                    retry.reason
++                );
++            }
++            SessionEvent::Context(mimir_agent::events::ContextEvent::Checkpoint(checkpoint))
++                if checkpoint.phase == mimir_agent::HistoryCheckpointPhase::Running =>
++            {
++                eprintln!("  Compressing older messages to make room");
++            }
++            _ => {}
++        }
++    }
+ }
+ 
+ impl<'a> RunOutput<'a> {
+@@ -534,6 +583,8 @@ impl<'a> RunOutput<'a> {
+             printed_messages: std::collections::HashSet::new(),
+             started: false,
+             displayed: false,
++            progress: (format == OutputFormat::Text && io::stderr().is_terminal())
++                .then(Progress::default),
+         }
+     }
+ 
+@@ -562,6 +613,9 @@ impl<'a> RunOutput<'a> {
+                     self.write_committed_message(entry_id, &projection, &mut io::stdout().lock())?;
+                 }
+ 
++                if let Some(progress) = &mut self.progress {
++                    progress.write(&event);
++                }
+                 state.observe_event(&event, self.mode, plan);
+                 self.write_event(&event, state)?;
+                 if matches!(
+@@ -573,6 +627,9 @@ impl<'a> RunOutput<'a> {
+             }
+             SessionUpdate::Started(_) => {
+                 if !self.started {
++                    if self.progress.is_some() {
++                        eprintln!("Working with {}", self.connection.display_label());
++                    }
+                     self.write_start()?;
+                     self.started = true;
+                 }
+diff --git a/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs b/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs
+index d4a8969a88..5cb7221113 100644
+--- a/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs
++++ b/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs
+@@ -333,6 +333,20 @@ fn a_server_that_loads_again_is_waited_for_and_the_wait_can_be_stopped() {
+     );
+ }
+ 
++#[test]
++fn a_headless_run_in_a_terminal_names_its_steps() {
++    let provider = ProviderServer::start();
++    let sandbox = ProcessSandbox::offline(provider.base_url());
++    let run = PtyProcess::spawn(&sandbox, &["run", "--no-approve", "List it"], 34, 110);
++    let request = provider.request();
++    run.wait_for_screen("Working with");
++    request.tool("call_ls", "shell", &json!({"command": "echo STEP_ONE"}));
++    let request = provider.request();
++    run.wait_for_screen("shell echo STEP_ONE");
++    request.text("RUN_DONE");
++    assert!(run.finish().contains("RUN_DONE"));
++}
++
+ #[test]
+ fn a_failed_headless_run_reports_on_stderr_what_to_do() {
+     let provider = ProviderServer::start();
+-- 
+2.98.0
+

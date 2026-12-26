@@ -1,0 +1,56 @@
+From dc2b671eea21c525765e09e8e8ea9a858072e411 Mon Sep 17 00:00:00 2001
+From: Daniel Han <23090290+danielhanchen@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 05:02:42 -0800
+Subject: [PATCH 07/14] Mark a stopped answer
+
+---
+ mimir/crates/mimir-cli/src/state/app_state.rs |  1 +
+ .../mimir-cli/tests/tui_cli/journeys.rs       | 20 +++++++++++++++++++
+ 2 files changed, 21 insertions(+)
+
+diff --git a/mimir/crates/mimir-cli/src/state/app_state.rs b/mimir/crates/mimir-cli/src/state/app_state.rs
+index 590683c032..f9273acd52 100644
+--- a/mimir/crates/mimir-cli/src/state/app_state.rs
++++ b/mimir/crates/mimir-cli/src/state/app_state.rs
+@@ -306,6 +306,7 @@ impl AppState {
+     pub fn abort_stream(&mut self) {
+         self.clear_active_user_requests();
+         self.commit_assistant();
++        self.push_system("Interrupted. The next message goes on from here.");
+         self.view.finish_stream();
+     }
+ 
+diff --git a/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs b/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs
+index dded9d7b34..e4b7ec5ea1 100644
+--- a/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs
++++ b/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs
+@@ -61,6 +61,26 @@ fn a_refused_key_is_reported_once_with_the_next_step() {
+     assert_eq!(screen.matches("HTTP 401").count(), 1, "{screen}");
+ }
+ 
++#[test]
++fn a_stopped_answer_is_marked() {
++    let provider = ProviderServer::start();
++    let sandbox = ProcessSandbox::offline(provider.base_url());
++    let mut tui = PtyProcess::spawn(&sandbox, &["--no-approve"], 34, 110);
++    tui.wait_for_screen("offline");
++    tui.type_text("Tell a story");
++    tui.send(ENTER);
++    let stream = provider.request().begin_stream();
++    stream
++        .send(format!(
++            "data: {}\n\n",
++            json!({"choices":[{"delta":{"content":"ONCE_UPON_A_TIME"},"finish_reason":null}]})
++        ))
++        .unwrap();
++    tui.wait_for_screen("ONCE_UPON_A_TIME");
++    tui.send(ESC);
++    tui.wait_for_screen("Interrupted.");
++}
++
+ /// Refuses like a server that loads its model until it was asked `refusals`
+ /// times, then lists the model with its window and answers.
+ struct LoadingServer {
+-- 
+2.98.0
+

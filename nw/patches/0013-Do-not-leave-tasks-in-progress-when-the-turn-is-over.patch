@@ -1,0 +1,163 @@
+From f1a1fc353d4d2d8da8a3e8ce91cb8088b03c4103 Mon Sep 17 00:00:00 2001
+From: Daniel Han <23090290+danielhanchen@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 05:02:57 -0800
+Subject: [PATCH 13/14] Do not leave tasks in progress when the turn is over
+
+---
+ mimir/crates/mimir-cli/src/state/app_state.rs |  3 ++
+ mimir/crates/mimir-cli/src/state/status.rs    | 29 +++++++++++++++++++
+ mimir/crates/mimir-cli/src/ui/status_band.rs  | 13 +++++++++
+ .../mimir-cli/tests/tui_cli/journeys.rs       | 24 +++++++++++++++
+ 4 files changed, 69 insertions(+)
+
+diff --git a/mimir/crates/mimir-cli/src/state/app_state.rs b/mimir/crates/mimir-cli/src/state/app_state.rs
+index f9273acd52..665b8c9fb2 100644
+--- a/mimir/crates/mimir-cli/src/state/app_state.rs
++++ b/mimir/crates/mimir-cli/src/state/app_state.rs
+@@ -349,6 +349,9 @@ impl AppState {
+             .update_cumulative_usage_from_usage(&projection.usage);
+         if history_replaced {
+             self.status = StatusState::from_items(status_items.unwrap_or_default());
++            if !self.view.is_streaming {
++                self.status.leave_open();
++            }
+         } else if let Some(status_items) = status_items {
+             self.status.set_items(
+                 status_items,
+diff --git a/mimir/crates/mimir-cli/src/state/status.rs b/mimir/crates/mimir-cli/src/state/status.rs
+index 7f62335c0d..3ec32d4ec4 100644
+--- a/mimir/crates/mimir-cli/src/state/status.rs
++++ b/mimir/crates/mimir-cli/src/state/status.rs
+@@ -34,6 +34,8 @@ pub struct StatusState {
+     items: Vec<StatusItem>,
+     parent_execution_active: bool,
+     active_task: Option<ActiveTaskMeasurement>,
++    /// The last turn ended before these tasks did.
++    left_open: bool,
+ }
+ 
+ impl StatusState {
+@@ -60,6 +62,8 @@ impl StatusState {
+             self.refresh_active_task(input_tokens, output_tokens, now);
+         } else {
+             self.active_task = None;
++            // The session's state is applied once more after the turn.
++            self.leave_open();
+         }
+     }
+ 
+@@ -69,6 +73,7 @@ impl StatusState {
+ 
+     fn begin_parent_execution_at(&mut self, input_tokens: u64, output_tokens: u64, now: Instant) {
+         self.parent_execution_active = true;
++        self.left_open = false;
+         self.active_task = None;
+         self.refresh_active_task(input_tokens, output_tokens, now);
+     }
+@@ -76,6 +81,27 @@ impl StatusState {
+     pub fn end_parent_execution(&mut self) {
+         self.parent_execution_active = false;
+         self.active_task = None;
++        self.leave_open();
++    }
++
++    pub(crate) fn leave_open(&mut self) {
++        self.left_open = self.open_count() > 0;
++    }
++
++    pub(crate) const fn is_left_open(&self) -> bool {
++        self.left_open
++    }
++
++    pub(crate) fn open_count(&self) -> usize {
++        self.items
++            .iter()
++            .filter(|item| {
++                matches!(
++                    item.status,
++                    StatusItemStatus::Pending | StatusItemStatus::InProgress
++                )
++            })
++            .count()
+     }
+ 
+     pub(crate) fn active_task_metrics(
+@@ -148,6 +174,9 @@ impl StatusState {
+             return 0;
+         }
+ 
++        if self.left_open {
++            return 1;
++        }
+         let desired = self.total_count().saturating_add(1);
+         u16::try_from(desired).unwrap_or(u16::MAX).min(max_height)
+     }
+diff --git a/mimir/crates/mimir-cli/src/ui/status_band.rs b/mimir/crates/mimir-cli/src/ui/status_band.rs
+index ca3afe7afa..228adab565 100644
+--- a/mimir/crates/mimir-cli/src/ui/status_band.rs
++++ b/mimir/crates/mimir-cli/src/ui/status_band.rs
+@@ -48,6 +48,9 @@ pub(super) fn scene_lines(
+     if state.is_empty() || height == 0 {
+         return Vec::new();
+     }
++    if state.is_left_open() {
++        return vec![truncate_line(left_open_line(state), usize::from(width))];
++    }
+     if compact {
+         return vec![compact_status_line(state, metrics, usize::from(width))];
+     }
+@@ -135,6 +138,16 @@ fn compact_status_line(
+     Line::from(spans)
+ }
+ 
++/// The turn is over, so nothing is in progress any more.
++fn left_open_line(state: &StatusState) -> Line<'static> {
++    let (open, total) = (state.open_count(), state.total_count());
++    let noun = if total == 1 { "task" } else { "tasks" };
++    Line::from(Span::styled(
++        format!("{open} of {total} {noun} left open by the last turn"),
++        Style::default().fg(subtle_color()).bg(app_bg()),
++    ))
++}
++
+ fn task_header_line(state: &StatusState) -> Line<'static> {
+     let total = state.total_count();
+     let count = |target| {
+diff --git a/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs b/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs
+index 0509daa797..9c9569d95a 100644
+--- a/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs
++++ b/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs
+@@ -101,6 +101,30 @@ fn a_model_that_reads_a_long_prompt_is_waited_for() {
+     tui.wait_for_screen("Working");
+ }
+ 
++#[test]
++fn unfinished_tasks_do_not_stay_in_progress_after_the_turn() {
++    let provider = ProviderServer::start();
++    let sandbox = ProcessSandbox::offline(provider.base_url());
++    let mut tui = PtyProcess::spawn(&sandbox, &["--no-approve"], 34, 110);
++    tui.wait_for_screen("offline");
++    tui.type_text("Two steps");
++    tui.send(ENTER);
++    provider.request().tool(
++        "call_status",
++        "update_status",
++        &json!({"items": [
++            {"step": "Read it", "active_form": "Reading it", "status": "in_progress"},
++            {"step": "Write it", "active_form": "Writing it", "status": "pending"},
++        ]}),
++    );
++    provider.request().text("STOPPED_EARLY");
++    let screen = tui.wait_until(
++        |screen| screen.contains("STOPPED_EARLY") && !screen.contains("in progress"),
++        "the task list to settle with the turn",
++    );
++    assert!(screen.contains("2 of 2 tasks left open"), "{screen}");
++}
++
+ #[test]
+ fn help_and_new_say_what_they_did() {
+     let provider = ProviderServer::start();
+-- 
+2.98.0
+

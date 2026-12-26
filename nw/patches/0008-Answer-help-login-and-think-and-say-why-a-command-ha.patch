@@ -1,0 +1,301 @@
+From c5b203385aa319aed928b9a566ee352daf3677dd Mon Sep 17 00:00:00 2001
+From: Daniel Han <23090290+danielhanchen@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 05:02:44 -0800
+Subject: [PATCH 08/14] Answer /help, /login and /think and say why a command
+ has to wait
+
+---
+ .../crates/mimir-cli/src/app/input/prompt.rs  | 10 +++--
+ mimir/crates/mimir-cli/src/app/mod.rs         |  9 +++-
+ mimir/crates/mimir-cli/src/app/prompt_flow.rs |  1 +
+ mimir/crates/mimir-cli/src/app/transition.rs  |  6 +++
+ mimir/crates/mimir-cli/src/commands/tui.rs    | 42 ++++++++++++++++---
+ .../src/state/transcript_state/mod.rs         |  4 ++
+ .../mimir-cli/src/ui/overlays/commands.rs     | 15 ++++++-
+ .../mimir-cli/tests/tui_cli/journeys.rs       | 26 +++++++++++-
+ 8 files changed, 101 insertions(+), 12 deletions(-)
+
+diff --git a/mimir/crates/mimir-cli/src/app/input/prompt.rs b/mimir/crates/mimir-cli/src/app/input/prompt.rs
+index 30df58b034..616bdd7968 100644
+--- a/mimir/crates/mimir-cli/src/app/input/prompt.rs
++++ b/mimir/crates/mimir-cli/src/app/input/prompt.rs
+@@ -41,6 +41,12 @@ impl App {
+         self.apply_prompt_effect(effect).await;
+     }
+ 
++    pub(in crate::app) fn show_keymaps(&mut self) {
++        self.state.transcript.push_keymaps();
++        self.state.scroll_to_bottom();
++        self.state.request_redraw();
++    }
++
+     async fn submit_current_input(&mut self, queue: bool) {
+         self.disarm_quit();
+         if queue && self.state.is_shell_mode() {
+@@ -158,9 +164,7 @@ impl App {
+             }
+             Effect::OpenKeymaps => {
+                 self.disarm_quit();
+-                self.state.transcript.push_keymaps();
+-                self.state.scroll_to_bottom();
+-                self.state.request_redraw();
++                self.show_keymaps();
+             }
+             Effect::EnterShellMode => {
+                 self.disarm_quit();
+diff --git a/mimir/crates/mimir-cli/src/app/mod.rs b/mimir/crates/mimir-cli/src/app/mod.rs
+index 66872c32d6..ef00fd35b8 100644
+--- a/mimir/crates/mimir-cli/src/app/mod.rs
++++ b/mimir/crates/mimir-cli/src/app/mod.rs
+@@ -592,7 +592,14 @@ impl App {
+         let shutdown = shutdown.and(transitions.map_err(color_eyre::eyre::Error::msg));
+         match (result, restore, shutdown) {
+             (Err(error), _, _) | (Ok(()), Err(error), _) => Err(error),
+-            (Ok(()), Ok(()), result) => result.map(|()| self.exit_notice.take()),
++            (Ok(()), Ok(()), result) => result.map(|()| {
++                self.exit_notice.take().or_else(|| {
++                    self.state
++                        .transcript
++                        .has_user_turn()
++                        .then(|| "Continue this conversation with: mimir -c".to_string())
++                })
++            }),
+         }
+     }
+ 
+diff --git a/mimir/crates/mimir-cli/src/app/prompt_flow.rs b/mimir/crates/mimir-cli/src/app/prompt_flow.rs
+index 38dfef0d3b..f21ab02752 100644
+--- a/mimir/crates/mimir-cli/src/app/prompt_flow.rs
++++ b/mimir/crates/mimir-cli/src/app/prompt_flow.rs
+@@ -563,6 +563,7 @@ impl App {
+             TuiCommand::Mcp(command) => self.run_mcp_command(command),
+             TuiCommand::Ps => self.show_retained_terminals(),
+             TuiCommand::Warnings => self.toggle_warnings(),
++            TuiCommand::Help => self.show_keymaps(),
+             TuiCommand::Effort(effort) => {
+                 self.handle_thinking_effort_command(effort.as_deref().unwrap_or_default());
+             }
+diff --git a/mimir/crates/mimir-cli/src/app/transition.rs b/mimir/crates/mimir-cli/src/app/transition.rs
+index 55e1eab847..7f07dd2b6b 100644
+--- a/mimir/crates/mimir-cli/src/app/transition.rs
++++ b/mimir/crates/mimir-cli/src/app/transition.rs
+@@ -694,6 +694,7 @@ impl App {
+                 self.pending_clipboard_paste = None;
+                 self.cancel_composer_completion();
+                 let draft = std::mem::take(&mut self.state.prompt);
++                let left_a_conversation = self.state.transcript.has_user_turn();
+                 let earlier_warnings = std::mem::take(&mut self.state.view.warnings);
+                 let overlay = std::mem::take(&mut self.state.view.overlay);
+                 let command_palette_return = self.state.view.command_palette_return.take();
+@@ -744,6 +745,11 @@ impl App {
+                 }
+                 self.prepared_transcript_cache = render_cache;
+                 self.finish_session_projection(&projection);
++                if left_a_conversation && !self.state.transcript.has_user_turn() {
++                    self.state.push_system(
++                        "New session. The previous one is saved; /sessions reopens it.",
++                    );
++                }
+                 self.reconcile_delivery_checkpoint(&self.updates.checkpoint());
+                 if let Some(connection) = &self.session.connection {
+                     self.state.stats.context_window = connection.context_window();
+diff --git a/mimir/crates/mimir-cli/src/commands/tui.rs b/mimir/crates/mimir-cli/src/commands/tui.rs
+index f2c3cd26c2..b4d8d09d09 100644
+--- a/mimir/crates/mimir-cli/src/commands/tui.rs
++++ b/mimir/crates/mimir-cli/src/commands/tui.rs
+@@ -57,6 +57,7 @@ pub enum TuiCommand {
+     Mcp(McpCommand),
+     Ps,
+     Warnings,
++    Help,
+     Effort(Option<String>),
+     Quit,
+ }
+@@ -122,7 +123,7 @@ fn session_commands() -> Vec<NativeCommand> {
+             .availability(CommandAvailability::Any),
+             |tail| match tail.as_str() {
+                 "reload" => Ok(TuiCommand::Session(SessionCommand::PluginsReload)),
+-                _ => Err("Usage: /plugins reload".into()),
++                _ => Err("Usage: /plugins reload. /extensions lists the installed ones.".into()),
+             },
+         ),
+     ]
+@@ -136,10 +137,10 @@ pub(crate) fn tui_commands() -> Vec<NativeCommand> {
+     [
+         native_command(
+             "model",
+-            "Select model",
++            "Select model or set up a provider",
+             CommandArgument::None,
+             0,
+-            [],
++            ["provider", "login", "connect"],
+             |_| Ok(TuiCommand::Model),
+         ),
+         native_command(
+@@ -168,7 +169,7 @@ pub(crate) fn tui_commands() -> Vec<NativeCommand> {
+         ),
+         native_command(
+             "new",
+-            "Start fresh session",
++            "Start fresh session; /sessions reopens the old one",
+             CommandArgument::None,
+             4,
+             ["clear"],
+@@ -219,7 +220,7 @@ pub(crate) fn tui_commands() -> Vec<NativeCommand> {
+             "Set effort",
+             CommandArgument::optional("off|minimal|low|medium|high|xhigh|max"),
+             12,
+-            [],
++            ["think"],
+             |tail| Ok(TuiCommand::Effort((!tail.is_empty()).then_some(tail))),
+         ),
+         (
+@@ -243,6 +244,17 @@ pub(crate) fn tui_commands() -> Vec<NativeCommand> {
+             .availability(CommandAvailability::Any),
+             |_| Ok(TuiCommand::Warnings),
+         ),
++        (
++            CommandDescriptor::new(
++                "help",
++                "Show the keys; / lists the commands",
++                CommandArgument::None,
++                16,
++            )
++            .aliases(["commands", "keys"])
++            .availability(CommandAvailability::Any),
++            |_| Ok(TuiCommand::Help),
++        ),
+         (
+             CommandDescriptor::new("quit", "Quit Mimir", CommandArgument::None, 13)
+                 .aliases(["exit"])
+@@ -400,6 +412,13 @@ impl CommandPalette {
+         filtered_commands(&self.snapshot, &self.filter.text(), self.busy)
+     }
+ 
++    /// Whether what was typed names only commands that need the turn to be over.
++    pub fn waits_for_idle(&self) -> bool {
++        self.busy
++            && self.filtered_commands().is_empty()
++            && !filtered_commands(&self.snapshot, &self.filter.text(), false).is_empty()
++    }
++
+     pub fn selected_command(&self) -> Option<CommandItem> {
+         if self.withdrawn.is_some() {
+             return None;
+@@ -539,6 +558,19 @@ fn command_match_rank(command: &CommandItem, needle: &str) -> Option<u8> {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn a_command_that_needs_an_idle_session_is_not_called_unknown() {
++        let registry = HumanCommandRegistry::new();
++        register_test_tui_commands(&registry);
++        let mut menu = CommandPalette::inline(registry.snapshot());
++        menu.filter.insert_str("model");
++        assert!(!menu.waits_for_idle());
++        menu.set_busy(true);
++        assert!(menu.waits_for_idle());
++        menu.filter.insert_str("nonsense");
++        assert!(!menu.waits_for_idle());
++    }
++
+     #[test]
+     fn ps_stays_available_while_a_turn_runs() {
+         let registry = HumanCommandRegistry::new();
+diff --git a/mimir/crates/mimir-cli/src/state/transcript_state/mod.rs b/mimir/crates/mimir-cli/src/state/transcript_state/mod.rs
+index 123b4cdaa3..1c9563ef3f 100644
+--- a/mimir/crates/mimir-cli/src/state/transcript_state/mod.rs
++++ b/mimir/crates/mimir-cli/src/state/transcript_state/mod.rs
+@@ -448,6 +448,10 @@ impl TranscriptState {
+         );
+     }
+ 
++    pub(crate) fn has_user_turn(&self) -> bool {
++        self.turns.iter().any(|turn| turn.role == TurnRole::User)
++    }
++
+     pub(crate) fn ends_with_system(&self, content: &str) -> bool {
+         self.turns.last().is_some_and(|turn| {
+             turn.role == TurnRole::System
+diff --git a/mimir/crates/mimir-cli/src/ui/overlays/commands.rs b/mimir/crates/mimir-cli/src/ui/overlays/commands.rs
+index 68fabaca6b..0e93bbd90c 100644
+--- a/mimir/crates/mimir-cli/src/ui/overlays/commands.rs
++++ b/mimir/crates/mimir-cli/src/ui/overlays/commands.rs
+@@ -133,6 +133,7 @@ pub(super) fn render_command_menu(
+     let list_area = menu_area;
+     let command_lines = command_lines(
+         &filtered_commands,
++        commands.waits_for_idle(),
+         selectable_row_width(list_area.width, COMMAND_HIGHLIGHT_SYMBOL),
+         app_bg(),
+     );
+@@ -155,9 +156,19 @@ fn command_menu_rows(command_count: usize, available_rows: u16) -> u16 {
+     row_count.min(COMMAND_MENU_MAX_ROWS).min(available_rows)
+ }
+ 
+-fn command_lines(commands: &[CommandItem], row_width: u16, bg: Color) -> Vec<Line<'static>> {
++fn command_lines(
++    commands: &[CommandItem],
++    waits_for_idle: bool,
++    row_width: u16,
++    bg: Color,
++) -> Vec<Line<'static>> {
+     if commands.is_empty() {
+-        return vec![empty_command_line("No commands found", row_width, bg)];
++        let message = if waits_for_idle {
++            "Not while a turn is running; Esc interrupts it"
++        } else {
++            "No commands found; / alone lists them"
++        };
++        return vec![empty_command_line(message, row_width, bg)];
+     }
+ 
+     let name_width = inline_name_width(commands);
+diff --git a/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs b/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs
+index e4b7ec5ea1..d4a8969a88 100644
+--- a/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs
++++ b/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs
+@@ -15,7 +15,7 @@ use std::{
+ use serde_json::json;
+ 
+ use super::{
+-    process::{ENTER, ProcessSandbox, PtyProcess},
++    process::{CTRL_C, ENTER, ProcessSandbox, PtyProcess},
+     provider::{ProviderServer, text_completion},
+ };
+ 
+@@ -81,6 +81,30 @@ fn a_stopped_answer_is_marked() {
+     tui.wait_for_screen("Interrupted.");
+ }
+ 
++#[test]
++fn help_and_new_say_what_they_did() {
++    let provider = ProviderServer::start();
++    let sandbox = ProcessSandbox::offline(provider.base_url());
++    let mut tui = PtyProcess::spawn(&sandbox, &["--no-approve"], 40, 110);
++    tui.wait_for_screen("offline");
++    tui.type_text("/help");
++    tui.send(ENTER);
++    tui.wait_for_screen("Keymaps");
++    tui.type_text("Hello");
++    tui.send(ENTER);
++    provider.request().text("FIRST_ANSWER");
++    tui.wait_until(
++        |screen| screen.contains("FIRST_ANSWER") && !screen.contains("Esc: interrupt"),
++        "the end of the turn",
++    );
++    tui.type_text("/clear");
++    tui.send(ENTER);
++    tui.wait_for_screen("/sessions reopens it");
++    tui.send(CTRL_C);
++    tui.send(CTRL_C);
++    tui.finish();
++}
++
+ /// Refuses like a server that loads its model until it was asked `refusals`
+ /// times, then lists the model with its window and answers.
+ struct LoadingServer {
+-- 
+2.98.0
+

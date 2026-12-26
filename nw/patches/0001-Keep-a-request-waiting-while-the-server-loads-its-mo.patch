@@ -1,0 +1,234 @@
+From 3888906a4d0a21c74172f64936d88887f12b875a Mon Sep 17 00:00:00 2001
+From: Daniel Han <23090290+danielhanchen@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 05:02:27 -0800
+Subject: [PATCH 01/14] Keep a request waiting while the server loads its model
+
+---
+ .../mimir-agent/src/runner/model_turn.rs      | 10 +++++
+ mimir/crates/mimir-agent/src/runner/retry.rs  | 44 +++++++++++++++++++
+ mimir/crates/mimir-types/src/error.rs         | 44 +++++++++++++++++++
+ mimir/crates/mimir-types/src/lib.rs           |  2 +-
+ 4 files changed, 99 insertions(+), 1 deletion(-)
+
+diff --git a/mimir/crates/mimir-agent/src/runner/model_turn.rs b/mimir/crates/mimir-agent/src/runner/model_turn.rs
+index 4d37500a50..4d606259e9 100644
+--- a/mimir/crates/mimir-agent/src/runner/model_turn.rs
++++ b/mimir/crates/mimir-agent/src/runner/model_turn.rs
+@@ -422,6 +422,7 @@ struct ModelTurnState {
+     context_window: u64,
+     retry_count: u32,
+     stream_retry_count: u32,
++    loading_since: Option<tokio::time::Instant>,
+     overflow_checkpoint_attempted: bool,
+     empty_replies: u32,
+ }
+@@ -662,6 +663,7 @@ async fn prepare_model_turn(
+         context_window,
+         retry_count: 0,
+         stream_retry_count: 0,
++        loading_since: None,
+         overflow_checkpoint_attempted: false,
+         empty_replies: 0,
+     };
+@@ -1074,11 +1076,19 @@ async fn recover_failed_attempt(
+         .await?;
+     }
+ 
++    let loading = error.is_model_loading()
++        && !semantic_output
++        && state
++            .loading_since
++            .get_or_insert_with(tokio::time::Instant::now)
++            .elapsed()
++            < retry::LOADING_LIMIT;
+     let retry_plan = retry::retry_plan(
+         &error,
+         semantic_output,
+         state.retry_count,
+         state.stream_retry_count,
++        loading,
+     );
+     if let Some(reason) =
+         retry_plan.and_then(|plan| retry::retry_refusal_reason(execution, &error, plan))
+diff --git a/mimir/crates/mimir-agent/src/runner/retry.rs b/mimir/crates/mimir-agent/src/runner/retry.rs
+index 566f2534b7..8c1eb79b9b 100644
+--- a/mimir/crates/mimir-agent/src/runner/retry.rs
++++ b/mimir/crates/mimir-agent/src/runner/retry.rs
+@@ -23,12 +23,23 @@ pub(super) struct RetryPlan {
+     pub(super) request: RetryRequest,
+     pub(super) attempt: u32,
+     pub(super) max_retries: u32,
++    /// The server loads its model, which uses up none of the retries.
++    pub(super) loading: bool,
+ }
+ 
++/// How long a request waits for a server that says it is loading its model.
++pub(super) const LOADING_LIMIT: Duration = Duration::from_mins(10);
++const LOADING_POLL: Duration = Duration::from_secs(2);
++
+ impl RetryPlan {
+     /// Delay before this plan's next attempt, honoring provider hints.
+     /// Stream retries resume from one second; assistant rebuilds wait from two.
+     pub(super) fn wait_delay(&self, error: &MimirError) -> Duration {
++        if self.loading {
++            return error
++                .retry_after()
++                .map_or(LOADING_POLL, |delay| delay.min(Duration::from_secs(30)));
++        }
+         match self.request {
+             RetryRequest::Unchanged => request::stream_retry_wait_duration(error, self.attempt),
+             RetryRequest::Rebuild => request::assistant_retry_wait_duration(error, self.attempt),
+@@ -41,10 +52,19 @@ pub(super) fn retry_plan(
+     semantic_output: bool,
+     retry_count: u32,
+     stream_retry_count: u32,
++    loading: bool,
+ ) -> Option<RetryPlan> {
+     if !error.is_retryable() {
+         return None;
+     }
++    if loading {
++        return Some(RetryPlan {
++            request: RetryRequest::Unchanged,
++            attempt: stream_retry_count,
++            max_retries: request::STREAM_ATTEMPT_MAX_RETRIES,
++            loading,
++        });
++    }
+     if matches!(error, MimirError::ProviderStream { .. }) {
+         // The failed attempt streamed nothing committed, so replaying the
+         // identical request repeats no tool side effects; budget exhaustion
+@@ -53,6 +73,7 @@ pub(super) fn retry_plan(
+             request: RetryRequest::Unchanged,
+             attempt: stream_retry_count.saturating_add(1),
+             max_retries: request::STREAM_ATTEMPT_MAX_RETRIES,
++            loading,
+         });
+     }
+     if semantic_output {
+@@ -62,6 +83,7 @@ pub(super) fn retry_plan(
+         request: RetryRequest::Rebuild,
+         attempt: retry_count.saturating_add(1),
+         max_retries: request::ASSISTANT_RETRY_MAX_RETRIES,
++        loading,
+     })
+ }
+ 
+@@ -154,3 +176,25 @@ pub(super) fn retry_refusal_reason(
+         )
+     })
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_loading_server_uses_up_no_retries() {
++        let error = |body: &str| MimirError::ProviderStatus {
++            status: 503,
++            message: body.into(),
++        };
++        let failure = mimir_types::classify_provider_http_failure(503, "Loading model", None);
++        let loading = MimirError::ProviderStream { failure };
++        let spent = request::STREAM_ATTEMPT_MAX_RETRIES;
++        let plan = retry_plan(&loading, false, 0, spent, loading.is_model_loading()).unwrap();
++        assert_eq!(plan.attempt, spent);
++        assert_eq!(plan.wait_delay(&loading), LOADING_POLL);
++        // Past the limit, and for every other refusal, the budget holds.
++        assert!(retry_plan(&loading, false, 0, spent, false).is_none());
++        assert!(!error("Service Unavailable").is_model_loading());
++    }
++}
+diff --git a/mimir/crates/mimir-types/src/error.rs b/mimir/crates/mimir-types/src/error.rs
+index 774807eba3..99b38948c1 100644
+--- a/mimir/crates/mimir-types/src/error.rs
++++ b/mimir/crates/mimir-types/src/error.rs
+@@ -187,6 +187,15 @@ impl ProviderFailure {
+         matches!(self.disposition, ProviderFailureDisposition::Retryable)
+     }
+ 
++    /// Returns whether a server refused only because its model is not loaded yet.
++    #[must_use]
++    pub fn is_model_loading(&self) -> bool {
++        matches!(
++            self.diagnostic,
++            FailureDiagnostic::ProviderHttp { status: 503 }
++        ) && says_model_is_loading(&self.message)
++    }
++
+     /// Returns whether this failure is a provider-reported context overflow.
+     #[must_use]
+     pub const fn is_context_overflow(&self) -> bool {
+@@ -220,6 +229,17 @@ pub fn is_retryable_provider_status(status: u16) -> bool {
+     RETRYABLE_PROVIDER_STATUSES.contains(&status)
+ }
+ 
++/// Whether a refusal says that the model is being loaded, in whatever words
++/// the server has for it. An overloaded server does not say so.
++#[must_use]
++pub fn says_model_is_loading(text: &str) -> bool {
++    let text = text.to_lowercase();
++    text.contains("model")
++        && text
++            .split(|character: char| !character.is_alphabetic())
++            .any(|word| word == "loading")
++}
++
+ /// Parses retry delay hints from provider HTTP response headers.
+ #[must_use]
+ pub fn retry_after_from_headers(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+@@ -564,6 +584,13 @@ impl MimirError {
+                 .is_some_and(|failure| failure.is_retryable())
+     }
+ 
++    /// Returns whether a server refused only because its model is not loaded yet.
++    #[must_use]
++    pub fn is_model_loading(&self) -> bool {
++        self.provider_failure()
++            .is_some_and(|failure| failure.is_model_loading())
++    }
++
+     #[must_use]
+     pub fn retry_after(&self) -> Option<Duration> {
+         match self {
+@@ -589,6 +616,23 @@ pub type Result<T> = std::result::Result<T, MimirError>;
+ mod diagnostic_tests {
+     use super::*;
+ 
++    #[test]
++    fn only_a_server_that_loads_its_model_counts_as_loading() {
++        for (status, body, loading) in [
++            (503, r#"{"error":{"message":"Loading model"}}"#, true),
++            (503, "Model org/name is currently loading", true),
++            (503, "The model is overloaded, try again later", false),
++            (503, "Service Unavailable", false),
++            (500, "Loading model", false),
++        ] {
++            let failure = classify_provider_http_failure(status, body, None);
++            assert!(failure.is_retryable());
++            assert_eq!(failure.is_model_loading(), loading, "{status} {body}");
++            let error = MimirError::ProviderStream { failure };
++            assert_eq!(error.is_model_loading(), loading, "{status} {body}");
++        }
++    }
++
+     #[test]
+     fn typed_diagnostics_survive_provider_stream_adaptation() {
+         let private =
+diff --git a/mimir/crates/mimir-types/src/lib.rs b/mimir/crates/mimir-types/src/lib.rs
+index b4d794f770..d791113596 100644
+--- a/mimir/crates/mimir-types/src/lib.rs
++++ b/mimir/crates/mimir-types/src/lib.rs
+@@ -52,7 +52,7 @@ pub use delegation::{
+ pub use error::{
+     FailureDiagnostic, MimirError, ProviderFailure, RETRYABLE_PROVIDER_STATUSES, Result,
+     classify_provider_http_failure, classify_provider_stream_failure, is_retryable_provider_status,
+-    retry_after_from_headers,
++    retry_after_from_headers, says_model_is_loading,
+ };
+ 
+ #[doc(inline)]
+-- 
+2.98.0
+

@@ -1,0 +1,310 @@
+From 1c14422d4b861bf8458e57c78191ca7b82882ea8 Mon Sep 17 00:00:00 2001
+From: Daniel Han <23090290+danielhanchen@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 05:02:49 -0800
+Subject: [PATCH 10/14] Explain local models and exit codes in mimir --help
+
+---
+ mimir/crates/mimir-cli/src/headless/args.rs | 91 ++++++++++++++-------
+ mimir/crates/mimir-cli/src/headless/mod.rs  |  6 +-
+ mimir/crates/mimir-cli/src/main.rs          |  4 +
+ 3 files changed, 70 insertions(+), 31 deletions(-)
+
+diff --git a/mimir/crates/mimir-cli/src/headless/args.rs b/mimir/crates/mimir-cli/src/headless/args.rs
+index 985ddac931..8e9efab881 100644
+--- a/mimir/crates/mimir-cli/src/headless/args.rs
++++ b/mimir/crates/mimir-cli/src/headless/args.rs
+@@ -14,8 +14,40 @@ fn string_arg(arg: OsString) -> Result<String> {
+ pub(super) const USAGE: &str = "\
+ Usage:
+   mimir [--approve|--no-approve] [-c|--continue | -r|--resume [ID|SEARCH]]
++  mimir run [--approve|--no-approve] [--mode build|plan] [--output text|json|jsonl]
++            [--trace-dir <path>] [--run-timeout-seconds <positive>] [PROMPT|-]
++  mimir plugin new|dev|install|check|list|remove|run|logs   (mimir plugin --help)
++  mimir plugin-state purge --scope project|global <plugin-id>
+   mimir --version
+-  mimir run [--approve|--no-approve] [--mode build|plan] [--output text|json|jsonl] [--trace-dir <path>] [--run-timeout-seconds <positive>] [PROMPT|-]
++
++  mimir              open the terminal interface in this folder
++  -c, --continue     reopen the newest session saved in this folder
++  -r, --resume       reopen a session by ID from any folder, or open the session
++                     picker, searching for SEARCH
++  mimir run          answer one prompt and exit; `-` reads the prompt from stdin.
++                     Exit code 0 when the run finished, 1 when it failed
++  --mode plan        plan without changing files
++  --approve, --no-approve
++                     use or ignore the settings, hooks and MCP servers of this
++                     folder. This is about the folder, not about tool calls
++
++Local models:
++  Start llama-server, Unsloth Studio or another OpenAI-compatible server, open
++  `mimir`, type /model and choose \"+ Local server or custom\". The address usually
++  ends in /v1; a key is needed only if the server asks for one.
++
++Settings (folder ~/.mimir/agent, or MIMIR_CODING_AGENT_DIR):
++  settings.json      \"runtime\": {\"approveChanges\": true} asks before every file
++                     change and shell command
++  models.json        per model: \"limit\": {\"context\": 32768} when the server does not
++                     tell its window, \"reasoning\": true with \"reasoningOptions\":
++                     [{\"type\": \"toggle\"}] for /effort off and on
++";
++
++const HELP: &str = "`mimir --help` lists the commands and options.";
++
++pub(super) const PLUGIN_USAGE: &str = "\
++Usage:
+   mimir plugin new <directory> [--sdk <path>]
+   mimir plugin dev <directory> [--locked]
+   mimir plugin install <directory|https://…tgz|npm:name[@exact]> [--sha256 <digest>]
+@@ -25,10 +57,6 @@ Usage:
+   mimir plugin run <plugin-id>
+   mimir plugin logs [-f] <plugin-id>
+   mimir plugin-state purge --scope project|global <plugin-id>
+-
+-`--approve` and `--no-approve` override project trust only.
+-`--continue` reopens the newest session saved in this folder. `--resume` reopens a
+-session by ID from any folder, or opens the session picker searching for SEARCH.
+ ";
+ 
+ #[derive(Debug, Clone, PartialEq, Eq)]
+@@ -38,6 +66,7 @@ pub(crate) enum Command {
+         resume: Option<ResumeRequest>,
+     },
+     Help,
++    PluginHelp,
+ 
+     Version,
+ 
+@@ -119,9 +148,9 @@ fn parse_tui_args(args: impl IntoIterator<Item = String>) -> Result<Command> {
+                 resume = Some(ResumeRequest::Pick(value));
+             }
+             "--approve" | "--no-approve" | "-c" | "--continue" | "-r" | "--resume" => {
+-                return Err(eyre!("{arg} conflicts with an earlier option\n\n{USAGE}"));
++                return Err(eyre!("{arg} conflicts with an earlier option\n\n{HELP}"));
+             }
+-            _ => return Err(eyre!("unexpected argument: {arg}\n\n{USAGE}")),
++            _ => return Err(eyre!("unexpected argument: {arg}\n\n{HELP}")),
+         }
+     }
+     Ok(Command::Tui {
+@@ -162,7 +191,7 @@ where
+         "plugin" => {
+             let args: Vec<_> = args.collect();
+             match args.as_slice() {
+-                [help] if matches!(help.as_str(), "-h" | "--help") => Ok(Command::Help),
++                [help] if matches!(help.as_str(), "-h" | "--help") => Ok(Command::PluginHelp),
+                 [command, help]
+                     if matches!(help.as_str(), "-h" | "--help")
+                         && matches!(
+@@ -177,7 +206,7 @@ where
+                                 | "run"
+                         ) =>
+                 {
+-                    Ok(Command::Help)
++                    Ok(Command::PluginHelp)
+                 }
+                 [command, source] if command == "install" => Ok(Command::PluginInstall {
+                     source: source.clone(),
+@@ -213,7 +242,7 @@ where
+                     })
+                 }
+                 _ => Err(eyre!(
+-                    "expected plugin new, dev, install, check, list, remove, logs, or run\n\n{USAGE}"
++                    "expected plugin new, dev, install, check, list, remove, logs, or run\n\n{PLUGIN_USAGE}"
+                 )),
+             }
+         }
+@@ -222,7 +251,7 @@ where
+             parse_plugin_state_args(&args)
+         }
+ 
+-        _ => Err(eyre!("unknown command: {command}\n\n{USAGE}")),
++        _ => Err(eyre!("unknown command: {command}\n\n{HELP}")),
+     }
+ }
+ fn parse_plugin_new_args(args: &[String]) -> Result<Command> {
+@@ -232,13 +261,13 @@ fn parse_plugin_new_args(args: &[String]) -> Result<Command> {
+         [flag, sdk, directory] if flag == "--sdk" => (directory, Some(sdk)),
+         _ => {
+             return Err(eyre!(
+-                "expected plugin new <directory> [--sdk <path>]\n\n{USAGE}"
++                "expected plugin new <directory> [--sdk <path>]\n\n{PLUGIN_USAGE}"
+             ));
+         }
+     };
+     if directory.starts_with('-') || sdk.is_some_and(|path| path.starts_with('-')) {
+         return Err(eyre!(
+-            "expected plugin new <directory> [--sdk <path>]\n\n{USAGE}"
++            "expected plugin new <directory> [--sdk <path>]\n\n{PLUGIN_USAGE}"
+         ));
+     }
+     Ok(Command::PluginNew {
+@@ -254,13 +283,13 @@ fn parse_plugin_dev_args(args: &[String]) -> Result<Command> {
+         [flag, directory] if flag == "--locked" => (directory, true),
+         _ => {
+             return Err(eyre!(
+-                "expected plugin dev <directory> [--locked]\n\n{USAGE}"
++                "expected plugin dev <directory> [--locked]\n\n{PLUGIN_USAGE}"
+             ));
+         }
+     };
+     if directory.starts_with('-') {
+         return Err(eyre!(
+-            "expected plugin dev <directory> [--locked]\n\n{USAGE}"
++            "expected plugin dev <directory> [--locked]\n\n{PLUGIN_USAGE}"
+         ));
+     }
+     Ok(Command::PluginDev {
+@@ -274,10 +303,12 @@ fn parse_plugin_state_args(args: &[String]) -> Result<Command> {
+         .iter()
+         .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
+     {
+-        return Ok(Command::Help);
++        return Ok(Command::PluginHelp);
+     }
+     if args.first().map(String::as_str) != Some("purge") {
+-        return Err(eyre!("expected `mimir plugin-state purge`\n\n{USAGE}"));
++        return Err(eyre!(
++            "expected `mimir plugin-state purge`\n\n{PLUGIN_USAGE}"
++        ));
+     }
+ 
+     let mut scope = None;
+@@ -290,21 +321,21 @@ fn parse_plugin_state_args(args: &[String]) -> Result<Command> {
+                 scope = Some(match required_value(args, index, "--scope")? {
+                     "project" => mimir_plugin::StateScope::TrustedProject,
+                     "global" => mimir_plugin::StateScope::Global,
+-                    _ => return Err(eyre!("--scope must be project or global\n\n{USAGE}")),
++                    _ => return Err(eyre!("--scope must be project or global\n\n{PLUGIN_USAGE}")),
+                 });
+             }
+             flag if flag.starts_with('-') => {
+-                return Err(eyre!("unknown flag: {flag}\n\n{USAGE}"));
++                return Err(eyre!("unknown flag: {flag}\n\n{PLUGIN_USAGE}"));
+             }
+             value if plugin_id.is_none() => plugin_id = Some(value.to_string()),
+-            extra => return Err(eyre!("unexpected argument: {extra}\n\n{USAGE}")),
++            extra => return Err(eyre!("unexpected argument: {extra}\n\n{PLUGIN_USAGE}")),
+         }
+         index += 1;
+     }
+ 
+     Ok(Command::PluginStatePurge(PluginStatePurgeArgs {
+-        plugin_id: plugin_id.ok_or_else(|| eyre!("plugin ID is required\n\n{USAGE}"))?,
+-        scope: scope.ok_or_else(|| eyre!("--scope is required\n\n{USAGE}"))?,
++        plugin_id: plugin_id.ok_or_else(|| eyre!("plugin ID is required\n\n{PLUGIN_USAGE}"))?,
++        scope: scope.ok_or_else(|| eyre!("--scope is required\n\n{PLUGIN_USAGE}"))?,
+     }))
+ }
+ 
+@@ -315,7 +346,7 @@ fn reject_extra_args(
+ ) -> Result<Command> {
+     if let Some(extra) = args.next() {
+         return Err(eyre!(
+-            "unexpected argument after {command}: {extra}\n\n{USAGE}"
++            "unexpected argument after {command}: {extra}\n\n{HELP}"
+         ));
+     }
+     Ok(parsed)
+@@ -377,7 +408,7 @@ impl RunArgParser {
+                 self.parse_value(arg, required_value(args, *index, arg)?)?;
+             }
+             "-" => self.read_stdin = true,
+-            flag if flag.starts_with('-') => return Err(eyre!("unknown flag: {flag}\n\n{USAGE}")),
++            flag if flag.starts_with('-') => return Err(eyre!("unknown flag: {flag}\n\n{HELP}")),
+             text => self.prompt_parts.push(text.to_string()),
+         }
+         Ok(false)
+@@ -410,13 +441,13 @@ impl RunArgParser {
+     fn finish(self) -> Result<Command> {
+         if self.read_stdin && !self.prompt_parts.is_empty() {
+             return Err(eyre!(
+-                "use either a prompt argument or '-', not both\n\n{USAGE}"
++                "use either a prompt argument or '-', not both\n\n{HELP}"
+             ));
+         }
+         let prompt = if self.read_stdin {
+             PromptSource::Stdin
+         } else if self.prompt_parts.is_empty() {
+-            return Err(eyre!("mimir run requires a prompt or '-'\n\n{USAGE}"));
++            return Err(eyre!("mimir run requires a prompt or '-'\n\n{HELP}"));
+         } else {
+             PromptSource::Text(self.prompt_parts.join(" "))
+         };
+@@ -433,7 +464,7 @@ impl RunArgParser {
+ 
+ fn set_project_trust_override(current: &mut Option<bool>, trusted: bool, flag: &str) -> Result<()> {
+     if current.is_some_and(|existing| existing != trusted) {
+-        return Err(eyre!("conflicting project trust flags: {flag}\n\n{USAGE}"));
++        return Err(eyre!("conflicting project trust flags: {flag}\n\n{HELP}"));
+     }
+     *current = Some(trusted);
+     Ok(())
+@@ -443,14 +474,14 @@ fn required_value<'a>(args: &'a [String], index: usize, flag: &str) -> Result<&'
+     args.get(index)
+         .map(String::as_str)
+         .filter(|value| !value.starts_with('-'))
+-        .ok_or_else(|| eyre!("{flag} requires a value\n\n{USAGE}"))
++        .ok_or_else(|| eyre!("{flag} requires a value\n\n{HELP}"))
+ }
+ 
+ fn parse_mode(value: &str) -> Result<SessionMode> {
+     match value {
+         "build" => Ok(SessionMode::Build),
+         "plan" => Ok(SessionMode::Plan),
+-        _ => Err(eyre!("--mode must be build or plan\n\n{USAGE}")),
++        _ => Err(eyre!("--mode must be build or plan\n\n{HELP}")),
+     }
+ }
+ 
+@@ -459,6 +490,6 @@ fn parse_output(value: &str) -> Result<OutputFormat> {
+         "text" => Ok(OutputFormat::Text),
+         "json" => Ok(OutputFormat::Json),
+         "jsonl" => Ok(OutputFormat::Jsonl),
+-        _ => Err(eyre!("--output must be text, json, or jsonl\n\n{USAGE}")),
++        _ => Err(eyre!("--output must be text, json, or jsonl\n\n{HELP}")),
+     }
+ }
+diff --git a/mimir/crates/mimir-cli/src/headless/mod.rs b/mimir/crates/mimir-cli/src/headless/mod.rs
+index 90809fbdf0..de52b6cfd4 100644
+--- a/mimir/crates/mimir-cli/src/headless/mod.rs
++++ b/mimir/crates/mimir-cli/src/headless/mod.rs
+@@ -8,9 +8,9 @@ mod args;
+ mod events;
+ mod runner;
+ 
+-use args::USAGE;
+ #[allow(unused_imports)]
+ pub(crate) use args::{Command, PluginStatePurgeArgs, ResumeRequest, RunArgs};
++use args::{PLUGIN_USAGE, USAGE};
+ 
+ pub(crate) use runner::run;
+ 
+@@ -24,6 +24,10 @@ pub(crate) fn usage() -> &'static str {
+     USAGE
+ }
+ 
++pub(crate) fn plugin_usage() -> &'static str {
++    PLUGIN_USAGE
++}
++
+ pub(crate) fn parse_env() -> Result<Command> {
+     args::parse_args(std::env::args_os())
+ }
+diff --git a/mimir/crates/mimir-cli/src/main.rs b/mimir/crates/mimir-cli/src/main.rs
+index 8d73e73f81..7ea47964c0 100644
+--- a/mimir/crates/mimir-cli/src/main.rs
++++ b/mimir/crates/mimir-cli/src/main.rs
+@@ -94,6 +94,10 @@ async fn run(studio: Option<runtime::studio_local::StudioLocal>) -> color_eyre::
+             print!("{}", headless::usage());
+             Ok(())
+         }
++        headless::Command::PluginHelp => {
++            print!("{}", headless::plugin_usage());
++            Ok(())
++        }
+         headless::Command::Version => {
+             println!("{}", headless::version());
+             Ok(())
+-- 
+2.98.0
+

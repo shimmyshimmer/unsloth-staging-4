@@ -1,0 +1,464 @@
+From 0047142bf60f53d9f9ffc9d9041167c1e9bc2c01 Mon Sep 17 00:00:00 2001
+From: Daniel Han <23090290+danielhanchen@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 05:02:29 -0800
+Subject: [PATCH 02/14] Say once what to do about a failed request
+
+---
+ .../src/app/agent_event/lifecycle.rs          |  14 +-
+ .../mimir-cli/src/app/session_events.rs       |   2 +-
+ mimir/crates/mimir-cli/src/headless/runner.rs |  25 ++-
+ mimir/crates/mimir-cli/src/llm/advice.rs      | 158 ++++++++++++++++++
+ mimir/crates/mimir-cli/src/llm/connection.rs  |  22 +--
+ mimir/crates/mimir-cli/src/llm/mod.rs         |   1 +
+ mimir/crates/mimir-cli/src/main.rs            |   4 +-
+ .../mimir-cli/src/runtime/controller.rs       |   6 +-
+ mimir/crates/mimir-cli/src/state/app_state.rs |   6 +-
+ .../src/state/transcript_state/mod.rs         |   8 +
+ mimir/crates/mimir-cli/tests/tui_cli.rs       |   3 +
+ .../mimir-cli/tests/tui_cli/journeys.rs       |  59 +++++++
+ 12 files changed, 288 insertions(+), 20 deletions(-)
+ create mode 100644 mimir/crates/mimir-cli/src/llm/advice.rs
+ create mode 100644 mimir/crates/mimir-cli/tests/tui_cli/journeys.rs
+
+diff --git a/mimir/crates/mimir-cli/src/app/agent_event/lifecycle.rs b/mimir/crates/mimir-cli/src/app/agent_event/lifecycle.rs
+index d43882a192..f668c9f665 100644
+--- a/mimir/crates/mimir-cli/src/app/agent_event/lifecycle.rs
++++ b/mimir/crates/mimir-cli/src/app/agent_event/lifecycle.rs
+@@ -36,7 +36,19 @@ impl App {
+         self.state.plan.restore_review_after_revision();
+         self.subagent_wait_eligible = false;
+         self.state.transcript.set_subagent_waiting(0);
+-        self.state.fail_stream(message);
++        self.fail_turn(message);
++    }
++
++    /// Shows a failed turn with what to do about it.
++    pub(in crate::app) fn fail_turn(&mut self, message: &str) {
++        let base_url = self.session.connection.as_ref().and_then(|connection| {
++            crate::llm::connection::registry_for_session(&self.session.config)
++                .provider(connection.provider_id())
++                .map(|provider| provider.base_url.clone())
++        });
++        let text = crate::llm::advice::next_step(message, base_url.as_deref())
++            .map_or_else(|| message.to_string(), |step| format!("{message}\n{step}"));
++        self.state.fail_stream(text);
+     }
+ 
+     pub(super) fn handle_run_complete(
+diff --git a/mimir/crates/mimir-cli/src/app/session_events.rs b/mimir/crates/mimir-cli/src/app/session_events.rs
+index 063b6d3524..8911545fff 100644
+--- a/mimir/crates/mimir-cli/src/app/session_events.rs
++++ b/mimir/crates/mimir-cli/src/app/session_events.rs
+@@ -280,7 +280,7 @@ impl App {
+         }
+         self.pending_turn_input_echo = None;
+         match result {
+-            Err(error) => self.state.fail_stream(error.to_string()),
++            Err(error) => self.fail_turn(&error.to_string()),
+             Ok(outcome)
+                 if outcome.stop_reason == mimir_types::StopReason::Cancelled
+                     && self.state.view.is_streaming =>
+diff --git a/mimir/crates/mimir-cli/src/headless/runner.rs b/mimir/crates/mimir-cli/src/headless/runner.rs
+index 8ff6a8303f..9e86e79631 100644
+--- a/mimir/crates/mimir-cli/src/headless/runner.rs
++++ b/mimir/crates/mimir-cli/src/headless/runner.rs
+@@ -282,10 +282,28 @@ async fn run_prepared_headless(
+         }
+         Ok(())
+     } else {
+-        validate_terminal_state(&state)
++        with_next_step(validate_terminal_state(&state), &session, &connection)
+     }
+ }
+ 
++fn with_next_step(
++    result: Result<()>,
++    session: &SessionConfig,
++    connection: &Connection,
++) -> Result<()> {
++    result.map_err(|error| {
++        let registry = crate::llm::connection::registry_for_session(session);
++        let base_url = registry
++            .provider(connection.provider_id())
++            .map(|provider| provider.base_url.as_str());
++        if let Some(step) = crate::llm::advice::next_step(&error.to_string(), base_url) {
++            eyre!("{error}\n{step}")
++        } else {
++            error
++        }
++    })
++}
++
+ fn write_headless_command_display(
+     format: OutputFormat,
+     session_id: &str,
+@@ -638,8 +656,11 @@ impl<'a> RunOutput<'a> {
+             .iter()
+             .find(|entry| entry.entry_id == entry_id)
+         {
++            // A failed reply holds the error, which goes to stderr.
++            let failed = matches!(message, mimir_types::Message::Assistant(reply)
++                if reply.stop_reason == Some(mimir_types::StopReason::Error));
+             let text = mimir_types::proposed_plan::untagged(&message.display_text());
+-            if !text.is_empty() {
++            if !failed && !text.is_empty() {
+                 stdout.write_all(text.as_bytes())?;
+                 if !text.ends_with('\n') {
+                     writeln!(stdout)?;
+diff --git a/mimir/crates/mimir-cli/src/llm/advice.rs b/mimir/crates/mimir-cli/src/llm/advice.rs
+new file mode 100644
+index 0000000000..ad60a90760
+--- /dev/null
++++ b/mimir/crates/mimir-cli/src/llm/advice.rs
+@@ -0,0 +1,158 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++//! What a person can do about a failed model request.
++
++/// Mimir's own instructions and tools take about this many tokens.
++const FIXED_REQUEST_TOKENS: u64 = 5_000;
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Cause {
++    Loading,
++    NoAnswer,
++    Key,
++    NotFound,
++    UnknownModel,
++    Window(Option<u64>),
++}
++
++fn cause(error: &str) -> Option<Cause> {
++    let error = error.to_lowercase();
++    let has = |words: &[&str]| words.iter().any(|word| error.contains(word));
++    if is_loading(&error) {
++        Some(Cause::Loading)
++    } else if has(&["error sending request", "connection refused"]) {
++        Some(Cause::NoAnswer)
++    } else if has(&["http 401", "http 403", "error 401", "error 403"]) {
++        Some(Cause::Key)
++    } else if has(&[
++        "context window",
++        "context size",
++        "context length",
++        "context_length",
++    ]) {
++        let window = error
++            .split_once("exceeding the ")
++            .and_then(|(_, rest)| rest.split_once("-token context window"))
++            .and_then(|(window, _)| window.parse().ok());
++        Some(Cause::Window(window))
++    } else if has(&["http 404", "error 404"]) {
++        Some(if error.contains("model") {
++            Cause::UnknownModel
++        } else {
++            Cause::NotFound
++        })
++    } else {
++        None
++    }
++}
++
++/// Whether a server refused only because it is still loading its model.
++pub(crate) fn is_loading(error: &str) -> bool {
++    error.contains("503") && mimir_types::says_model_is_loading(error)
++}
++
++/// The next step after a failed turn, in one or two sentences.
++pub(crate) fn next_step(error: &str, base_url: Option<&str>) -> Option<String> {
++    let server = base_url.unwrap_or("the server");
++    Some(match cause(error)? {
++        Cause::Loading => {
++            "The server is still loading its model. Send the message again in a moment.".into()
++        }
++        Cause::NoAnswer => format!(
++            "No answer from {server}. Start the server and send the message again, or choose another model with /model."
++        ),
++        Cause::Key => format!(
++            "{server} refused the API key. Open /model, highlight the provider and press F6 to enter another one."
++        ),
++        Cause::NotFound => format!(
++            "{server} answers, but has no chat endpoint there. The address usually ends in /v1; /model changes it."
++        ),
++        Cause::UnknownModel => {
++            "Load this model on the server, or choose another one with /model.".into()
++        }
++        Cause::Window(Some(window)) if window < FIXED_REQUEST_TOKENS * 2 => format!(
++            "Mimir's instructions and tools alone take about {FIXED_REQUEST_TOKENS} tokens. Start the server with a larger context, 16384 or more (llama-server: -c 16384, Unsloth Studio: Context Length), then open a /new session."
++        ),
++        Cause::Window(_) => {
++            "The request does not fit the context window. /compress shortens the conversation, /new starts a fresh one.".into()
++        }
++    })
++}
++
++/// What to correct in the provider form, short enough for one line of it.
++pub(crate) fn setup_error(error: &str, base_url: &str) -> Option<String> {
++    Some(match cause(error)? {
++        Cause::Loading => {
++            "The server is still loading its model. Press Enter again in a moment.".into()
++        }
++        Cause::NoAnswer => format!("No answer from {base_url}. Is the server running?"),
++        Cause::Key => "The server refused the API key. Enter the one it was started with.".into(),
++        Cause::NotFound | Cause::UnknownModel => {
++            format!("{base_url}/models was not found. Check the address.")
++        }
++        Cause::Window(_) => return None,
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_failed_turn_names_the_next_step() {
++        let url = Some("http://127.0.0.1:8080/v1");
++        for (error, expected) in [
++            (
++                r#"Provider stream error: HTTP 503: {"error":{"message":"Loading model","code":503}}"#,
++                "still loading",
++            ),
++            (
++                "Provider stream error: error sending request for url (http://127.0.0.1:8080/v1/chat/completions)",
++                "No answer from http://127.0.0.1:8080/v1",
++            ),
++            (
++                r#"Provider stream error: HTTP 401: {"error":{"message":"Invalid API Key"}}"#,
++                "F6",
++            ),
++            (
++                r#"Provider stream error: HTTP 404: {"error":{"message":"File Not Found"}}"#,
++                "/v1; /model",
++            ),
++            (
++                "Provider stream error: HTTP 404: model `x` not found",
++                "Load this model",
++            ),
++            (
++                "Provider error: Assembled request needs an estimated 4997 input tokens plus 256 safety tokens, exceeding the 4096-token context window; recovery stopped",
++                "-c 16384",
++            ),
++            (
++                "Provider error: Assembled request needs an estimated 40000 input tokens plus 256 safety tokens, exceeding the 32768-token context window; recovery stopped",
++                "/compress",
++            ),
++        ] {
++            let step = next_step(error, url).unwrap_or_default();
++            assert!(step.contains(expected), "{error}\n-> {step}");
++        }
++        assert_eq!(next_step("tool failed", url), None);
++    }
++
++    #[test]
++    fn a_refused_setup_says_what_to_correct() {
++        let url = "http://127.0.0.1:8080/v1";
++        for (error, expected) in [
++            (
++                "HTTP error: error sending request for url (x)",
++                "Is the server running?",
++            ),
++            ("Provider error 401: Invalid API Key", "refused the API key"),
++            ("Provider error 404: File Not Found", "Check the address"),
++            ("Provider error 503: Loading model", "Press Enter again"),
++        ] {
++            let shown = setup_error(error, url).unwrap_or_default();
++            assert!(shown.contains(expected), "{error}\n-> {shown}");
++            assert!(shown.len() <= 90, "{shown}");
++        }
++    }
++}
+diff --git a/mimir/crates/mimir-cli/src/llm/connection.rs b/mimir/crates/mimir-cli/src/llm/connection.rs
+index f49e050a7e..d036f0b56c 100644
+--- a/mimir/crates/mimir-cli/src/llm/connection.rs
++++ b/mimir/crates/mimir-cli/src/llm/connection.rs
+@@ -885,17 +885,17 @@ pub async fn fetch_models_detailed(draft: ConnectionDraft) -> Result<FetchedMode
+     {
+         match bounded_list_provider_models(&draft, &CancellationToken::new()).await {
+             Ok(models) => return Ok(FetchedModels { models, live: true }),
+-            Err(error) if is_auth_error(&error) => {
+-                return Err(format!(
+-                    "Could not authenticate with {} while fetching models: {error}",
+-                    draft.provider.name
+-                ));
+-            }
+-            Err(error) if draft.models == ModelSource::Live => {
+-                return Err(format!(
+-                    "Could not list models from {}: {error}",
+-                    draft.provider.name
+-                ));
++            Err(error) if is_auth_error(&error) || draft.models == ModelSource::Live => {
++                return Err(super::advice::setup_error(
++                    &error.to_string(),
++                    &draft.provider.base_url,
++                )
++                .unwrap_or_else(|| {
++                    format!(
++                        "Could not list models from {}: {error}",
++                        draft.provider.name
++                    )
++                }));
+             }
+             Err(_) => {}
+         }
+diff --git a/mimir/crates/mimir-cli/src/llm/mod.rs b/mimir/crates/mimir-cli/src/llm/mod.rs
+index ce69e8769a..eb019cee8c 100644
+--- a/mimir/crates/mimir-cli/src/llm/mod.rs
++++ b/mimir/crates/mimir-cli/src/llm/mod.rs
+@@ -2,4 +2,5 @@
+ // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ // Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+ 
++pub(crate) mod advice;
+ pub mod connection;
+diff --git a/mimir/crates/mimir-cli/src/main.rs b/mimir/crates/mimir-cli/src/main.rs
+index 31c22e6e0b..8d73e73f81 100644
+--- a/mimir/crates/mimir-cli/src/main.rs
++++ b/mimir/crates/mimir-cli/src/main.rs
+@@ -275,7 +275,9 @@ async fn run_tui(
+         Err(error) => {
+             attachment.controller.detach_tui().await;
+             let _ = attachment.release().await;
+-            return Err(error.into());
++            return Err(color_eyre::eyre::eyre!(
++                "Mimir needs a terminal ({error}). In a script use `mimir run \"...\"`"
++            ));
+         }
+     };
+     let events = EventHandler::new(terminal.event_reader());
+diff --git a/mimir/crates/mimir-cli/src/runtime/controller.rs b/mimir/crates/mimir-cli/src/runtime/controller.rs
+index 60d533de84..46b2053e0a 100644
+--- a/mimir/crates/mimir-cli/src/runtime/controller.rs
++++ b/mimir/crates/mimir-cli/src/runtime/controller.rs
+@@ -734,9 +734,9 @@ impl SessionController {
+         let host = host.as_ref().ok_or("session is closed")?;
+         Ok((
+             host.config().clone(),
+-            host.connected_provider
+-                .clone()
+-                .ok_or("session has no connected model")?,
++            host.connected_provider.clone().ok_or(
++                "no model is set up. Start `mimir` in a terminal and choose one with /model",
++            )?,
+         ))
+     }
+ 
+diff --git a/mimir/crates/mimir-cli/src/state/app_state.rs b/mimir/crates/mimir-cli/src/state/app_state.rs
+index c569b34bf6..590683c032 100644
+--- a/mimir/crates/mimir-cli/src/state/app_state.rs
++++ b/mimir/crates/mimir-cli/src/state/app_state.rs
+@@ -286,7 +286,11 @@ impl AppState {
+ 
+     pub fn fail_stream(&mut self, message: impl Into<String>) {
+         self.commit_assistant();
+-        self.push_system(format!("Error: {}", message.into()));
++        // The run and the request that carried it report one failure each.
++        let text = format!("Error: {}", message.into());
++        if !self.transcript.ends_with_system(&text) {
++            self.push_system(text);
++        }
+         self.view.finish_stream();
+     }
+ 
+diff --git a/mimir/crates/mimir-cli/src/state/transcript_state/mod.rs b/mimir/crates/mimir-cli/src/state/transcript_state/mod.rs
+index 9b76642bda..123b4cdaa3 100644
+--- a/mimir/crates/mimir-cli/src/state/transcript_state/mod.rs
++++ b/mimir/crates/mimir-cli/src/state/transcript_state/mod.rs
+@@ -447,6 +447,14 @@ impl TranscriptState {
+             vec![TurnPart::Text(TextPart::from(content.into()))],
+         );
+     }
++
++    pub(crate) fn ends_with_system(&self, content: &str) -> bool {
++        self.turns.last().is_some_and(|turn| {
++            turn.role == TurnRole::System
++                && matches!(turn.parts.as_slice(), [TurnPart::Text(text)] if text.content() == content)
++        })
++    }
++
+     pub(crate) fn push_keymaps(&mut self) {
+         if !self
+             .turns
+diff --git a/mimir/crates/mimir-cli/tests/tui_cli.rs b/mimir/crates/mimir-cli/tests/tui_cli.rs
+index 643fcd1431..0b630b5575 100644
+--- a/mimir/crates/mimir-cli/tests/tui_cli.rs
++++ b/mimir/crates/mimir-cli/tests/tui_cli.rs
+@@ -8,6 +8,9 @@ mod process;
+ #[path = "support/provider.rs"]
+ mod provider;
+ 
++#[path = "tui_cli/journeys.rs"]
++mod journeys;
++
+ #[path = "tui_cli/sessions.rs"]
+ mod sessions;
+ 
+diff --git a/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs b/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs
+new file mode 100644
+index 0000000000..a8cd8b3202
+--- /dev/null
++++ b/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs
+@@ -0,0 +1,59 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++//! What a person with a local model meets: no model yet, a server that is not
++//! ready or refuses, a stopped answer, a headless run in a terminal.
++
++use super::{
++    process::{ENTER, ProcessSandbox, PtyProcess},
++    provider::ProviderServer,
++};
++
++const REFUSED_KEY: &str = r#"{"error":{"message":"Invalid API Key","code":401}}"#;
++
++#[test]
++fn a_refused_key_is_reported_once_with_the_next_step() {
++    let provider = ProviderServer::start();
++    let sandbox = ProcessSandbox::offline(provider.base_url());
++    let mut tui = PtyProcess::spawn(&sandbox, &["--no-approve"], 34, 110);
++    tui.wait_for_screen("offline");
++    tui.type_text("Hello");
++    tui.send(ENTER);
++    provider
++        .request()
++        .reply("401 Unauthorized", "application/json", REFUSED_KEY);
++    tui.wait_for_screen("refused the API key");
++    // The next answer comes after everything the failed turn had to say.
++    tui.type_text("Again");
++    tui.send(ENTER);
++    provider.request().text("SECOND_ANSWER");
++    tui.wait_for_screen("SECOND_ANSWER");
++    let screen = tui.screen();
++    assert_eq!(screen.matches("HTTP 401").count(), 1, "{screen}");
++}
++
++#[test]
++fn a_failed_headless_run_reports_on_stderr_what_to_do() {
++    let provider = ProviderServer::start();
++    let sandbox = ProcessSandbox::offline(provider.base_url());
++    let output = std::thread::scope(|scope| {
++        let run = scope.spawn(|| sandbox.run(&["run", "--no-approve", "Hello"], None));
++        provider
++            .request()
++            .reply("401 Unauthorized", "application/json", REFUSED_KEY);
++        run.join().unwrap()
++    });
++    assert_eq!(output.status.code(), Some(1));
++    let (out, err) = (
++        String::from_utf8_lossy(&output.stdout),
++        String::from_utf8_lossy(&output.stderr),
++    );
++    assert!(!out.contains("HTTP 401"), "{out}");
++    assert!(err.contains("refused the API key"), "{err}");
++    // Nothing but the error: progress is for a terminal.
++    assert!(!err.contains("Working with"), "{err}");
++
++    let empty = ProcessSandbox::empty().run(&["run", "--no-approve", "Hello"], None);
++    let err = String::from_utf8_lossy(&empty.stderr).into_owned();
++    assert!(err.contains("/model"), "{err}");
++}
+-- 
+2.98.0
+

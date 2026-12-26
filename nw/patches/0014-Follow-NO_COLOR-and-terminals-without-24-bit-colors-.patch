@@ -1,0 +1,236 @@
+From 2b3997279345788a7a801c52586c9cf8cf87ece7 Mon Sep 17 00:00:00 2001
+From: Daniel Han <23090290+danielhanchen@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 05:02:59 -0800
+Subject: [PATCH 14/14] Follow NO_COLOR and terminals without 24-bit colors
+ [skip ci]
+
+---
+ .../mimir-cli/src/ui/terminal/colors.rs       | 145 ++++++++++++++++++
+ mimir/crates/mimir-cli/src/ui/terminal/mod.rs |  12 +-
+ 2 files changed, 156 insertions(+), 1 deletion(-)
+ create mode 100644 mimir/crates/mimir-cli/src/ui/terminal/colors.rs
+
+diff --git a/mimir/crates/mimir-cli/src/ui/terminal/colors.rs b/mimir/crates/mimir-cli/src/ui/terminal/colors.rs
+new file mode 100644
+index 0000000000..79b1b51d2a
+--- /dev/null
++++ b/mimir/crates/mimir-cli/src/ui/terminal/colors.rs
+@@ -0,0 +1,145 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++//! Themes use 24-bit colors. A terminal that cannot show them gets the nearest
++//! of its 256 colors, and `NO_COLOR` gets none.
++
++use std::env;
++
++use ratatui::{
++    buffer::Buffer,
++    style::{Color, Modifier},
++};
++
++use crate::ui::theme::{accent_color, highlight_bg};
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(super) enum ColorSupport {
++    True,
++    Indexed,
++    None,
++}
++
++impl ColorSupport {
++    pub(super) fn from_env() -> Self {
++        Self::detect(|name| env::var(name).ok())
++    }
++
++    fn detect(var: impl Fn(&str) -> Option<String>) -> Self {
++        let is = |name: &str, value: &str| var(name).is_some_and(|found| found == value);
++        if var("NO_COLOR").is_some_and(|value| !value.is_empty()) {
++            return Self::None;
++        }
++        if is("COLORTERM", "truecolor") || is("COLORTERM", "24bit") {
++            return Self::True;
++        }
++        // Only terminals known not to understand 24-bit colors: many that do
++        // are not named by the environment, for example over SSH.
++        if is("TERM_PROGRAM", "Apple_Terminal") || is("TERM", "linux") {
++            Self::Indexed
++        } else {
++            Self::True
++        }
++    }
++
++    pub(super) fn apply(self, buffer: &mut Buffer) {
++        if self == Self::True {
++            return;
++        }
++        let marks = [accent_color(), highlight_bg()];
++        for cell in &mut buffer.content {
++            // The cursor, a chosen row and selected text differ only by color.
++            if self == Self::None && marks.contains(&cell.bg) {
++                cell.modifier.insert(Modifier::REVERSED);
++            }
++            cell.fg = self.color(cell.fg);
++            cell.bg = self.color(cell.bg);
++        }
++    }
++
++    fn color(self, color: Color) -> Color {
++        match (self, color) {
++            (Self::None, _) => Color::Reset,
++            (Self::Indexed, Color::Rgb(red, green, blue)) => {
++                Color::Indexed(nearest([red, green, blue]))
++            }
++            _ => color,
++        }
++    }
++}
++
++/// The nearest color of the 6x6x6 cube or the gray ramp.
++fn nearest(color: [u8; 3]) -> u8 {
++    const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
++    let distance = |other: [u8; 3]| -> u32 {
++        color
++            .iter()
++            .zip(other)
++            .map(|(left, right)| u32::from(left.abs_diff(right)).pow(2))
++            .sum()
++    };
++    let steps = color.map(|value| {
++        (0_u8..6)
++            .min_by_key(|step| LEVELS[usize::from(*step)].abs_diff(value))
++            .unwrap_or(0)
++    });
++    let cube = steps.map(|step| LEVELS[usize::from(step)]);
++    let mean = color.iter().map(|value| u32::from(*value)).sum::<u32>() / 3;
++    let ramp = u8::try_from((mean.saturating_sub(3) / 10).min(23)).unwrap_or(23);
++    let gray = 8 + ramp * 10;
++    if distance([gray; 3]) < distance(cube) {
++        232 + ramp
++    } else {
++        16 + 36 * steps[0] + 6 * steps[1] + steps[2]
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn colors_follow_what_the_terminal_can_show() {
++        for (vars, expected) in [
++            (&[][..], ColorSupport::True),
++            (&[("TERM", "xterm-256color")], ColorSupport::True),
++            (&[("TERM_PROGRAM", "Apple_Terminal")], ColorSupport::Indexed),
++            (
++                &[
++                    ("TERM_PROGRAM", "Apple_Terminal"),
++                    ("COLORTERM", "truecolor"),
++                ],
++                ColorSupport::True,
++            ),
++            (&[("TERM", "linux")], ColorSupport::Indexed),
++            (
++                &[("NO_COLOR", "1"), ("COLORTERM", "truecolor")],
++                ColorSupport::None,
++            ),
++            (&[("NO_COLOR", "")], ColorSupport::True),
++        ] {
++            let found = ColorSupport::detect(|name| {
++                vars.iter()
++                    .find(|(key, _)| *key == name)
++                    .map(|(_, value)| (*value).to_string())
++            });
++            assert_eq!(found, expected, "{vars:?}");
++        }
++        assert_eq!(nearest([255, 0, 0]), 196);
++        assert_eq!(nearest([255, 255, 255]), 231);
++        assert_eq!(nearest([36, 41, 51]), 235);
++        assert_eq!(ColorSupport::None.color(Color::Red), Color::Reset);
++    }
++
++    #[test]
++    fn the_cursor_stays_visible_without_colors() {
++        let mut buffer = Buffer::with_lines(["ab"]);
++        buffer[(0, 0)].set_bg(accent_color());
++        buffer[(1, 0)].set_fg(accent_color());
++        ColorSupport::None.apply(&mut buffer);
++        assert!(buffer[(0, 0)].modifier.contains(Modifier::REVERSED));
++        assert!(!buffer[(1, 0)].modifier.contains(Modifier::REVERSED));
++        assert_eq!(buffer[(0, 0)].bg, Color::Reset);
++        assert_eq!(buffer[(1, 0)].fg, Color::Reset);
++    }
++}
+diff --git a/mimir/crates/mimir-cli/src/ui/terminal/mod.rs b/mimir/crates/mimir-cli/src/ui/terminal/mod.rs
+index cb7383dba7..b9eb852cc8 100644
+--- a/mimir/crates/mimir-cli/src/ui/terminal/mod.rs
++++ b/mimir/crates/mimir-cli/src/ui/terminal/mod.rs
+@@ -26,6 +26,10 @@ use crate::{
+     },
+ };
+ 
++mod colors;
++
++use colors::ColorSupport;
++
+ const FRAME_METRICS_WINDOW: usize = 120;
+ const FRAME_METRICS_REPORT_EVERY: u64 = 120;
+ 
+@@ -41,6 +45,7 @@ pub struct TerminalHost {
+     prompt_cache: PromptRenderCache,
+     restored: bool,
+     mouse_capture: bool,
++    colors: ColorSupport,
+ 
+     frame_metrics: FrameMetrics,
+ }
+@@ -71,6 +76,7 @@ impl TerminalHost {
+             prompt_cache: PromptRenderCache::default(),
+             restored: false,
+             mouse_capture,
++            colors: ColorSupport::from_env(),
+ 
+             frame_metrics: FrameMetrics::from_env(),
+         })
+@@ -90,6 +96,7 @@ impl TerminalHost {
+             app,
+             &mut self.transcript_cache,
+             &mut self.prompt_cache,
++            self.colors,
+             &mut self.frame_metrics,
+         )?;
+         Ok(())
+@@ -125,12 +132,13 @@ fn draw_terminal<B: Backend<Error = io::Error>>(
+     transcript_cache: &mut TranscriptRenderCache,
+ 
+     prompt_cache: &mut PromptRenderCache,
++    colors: ColorSupport,
+     frame_metrics: &mut FrameMetrics,
+ ) -> io::Result<()> {
+     let total_start = Instant::now();
+     let mut timing = FrameTiming::default();
+     terminal.draw(|frame| {
+-        timing = render_frame(frame, app, transcript_cache, prompt_cache);
++        timing = render_frame(frame, app, transcript_cache, prompt_cache, colors);
+     })?;
+     timing.total = total_start.elapsed();
+     frame_metrics.record(timing);
+@@ -143,6 +151,7 @@ fn render_frame(
+     transcript_cache: &mut TranscriptRenderCache,
+ 
+     prompt_cache: &mut PromptRenderCache,
++    colors: ColorSupport,
+ ) -> FrameTiming {
+     let mut timing = FrameTiming::default();
+     let area = frame.area();
+@@ -157,6 +166,7 @@ fn render_frame(
+ 
+     let selection_start = Instant::now();
+     update_selection_snapshot(app, &prepared, frame.buffer_mut());
++    colors.apply(frame.buffer_mut());
+     timing.selection = selection_start.elapsed();
+     timing
+ }
+-- 
+2.98.0
+
