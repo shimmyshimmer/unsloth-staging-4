@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+// Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+package mimir:bus@1.0.0;
+
+/// Services that plugins provide to each other. A provider lists them under
+/// `[services] provides` in its manifest; a consumer lists them under
+/// `requires` (it activates only with a provider) or `optional`. When a
+/// provider reactivates, its consumers reactivate too.
+interface bus {
+    use mimir:plugin-core/plugin-runtime@3.0.0.{call-context};
+    use mimir:json/types@1.0.0.{json-value};
+
+    /// Call `method` on a declared service. Fails when the service is not
+    /// declared or has no provider.
+    call: async func(context: borrow<call-context>, service: string, method: string, input: json-value) -> result<json-value, string>;
+}
+
+interface bus-provider {
+    use mimir:plugin-core/plugin-runtime@3.0.0.{call-context};
+    use mimir:json/types@1.0.0.{json-value};
+
+    /// Answer a call to one of the services this plugin provides.
+    handle: async func(context: borrow<call-context>, service: string, method: string, input: json-value) -> result<json-value, string>;
+}
