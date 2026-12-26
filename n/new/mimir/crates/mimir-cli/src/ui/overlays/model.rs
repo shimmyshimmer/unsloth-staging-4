@@ -504,7 +504,7 @@ fn model_line(model: &ModelOverlay, choice: &ModelChoice, width: u16) -> Line<'s
 /// A llama-server without an alias names its model by the path of the file. The
 /// last row of the overlay shows it whole.
 fn short_name(name: &str) -> &str {
-    if name.ends_with(".gguf") {
+    if name.to_ascii_lowercase().ends_with(".gguf") {
         name.rsplit(['/', '\\']).next().unwrap_or(name)
     } else {
         name

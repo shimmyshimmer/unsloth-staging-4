@@ -417,6 +417,10 @@ fn thinking_lines(
 ) -> Vec<LinkedLine> {
     let header = match state {
         ThinkingState::Streaming => streaming_thinking_header(elapsed_secs, animation_tick),
+        ThinkingState::Complete if elapsed_secs == 0 => Line::from(Span::styled(
+            "∴︎ Thought briefly",
+            theme::thinking_label_style(),
+        )),
         ThinkingState::Complete => Line::from(Span::styled(
             format!(
                 "∴︎ Thought for {}",

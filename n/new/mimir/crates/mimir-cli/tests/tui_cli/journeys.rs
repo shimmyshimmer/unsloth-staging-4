@@ -99,6 +99,23 @@ fn a_model_that_reads_a_long_prompt_is_waited_for() {
         ))
         .unwrap();
     tui.wait_for_screen("Working");
+    stream
+        .send(format!(
+            "data: {}\n\n",
+            json!({"choices":[{"delta":{"content":"READ_IT"},"finish_reason":null}]})
+        ))
+        .unwrap();
+    // Neither the wait before the thought nor the answer after it counts.
+    let screen = tui.wait_until(
+        |screen| screen.contains("READ_IT") && screen.contains("Thought"),
+        "the end of the thought",
+    );
+    assert!(
+        ["Thought briefly", "Thought for 1s", "Thought for 2s"]
+            .iter()
+            .any(|time| screen.contains(time)),
+        "{screen}"
+    );
 }
 
 #[test]

@@ -1607,6 +1607,11 @@ impl ProgressingTranscript {
         };
         match (existing.kind, kind) {
             (previous, ThinkingKind::Hidden) if previous.is_visible() => false,
+            (ThinkingKind::Hidden, ThinkingKind::Full) => {
+                // Streamed whole: the wait before it was not thinking.
+                *existing = ThinkingPart::streaming(thinking, kind, Instant::now());
+                true
+            }
             (ThinkingKind::Hidden, visible) if visible.is_visible() => {
                 existing.content = thinking.to_string();
                 existing.kind = kind;
