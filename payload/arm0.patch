@@ -1,0 +1,176 @@
+diff --git a/tests/test_tp_host_weight_collectives.py b/tests/test_tp_host_weight_collectives.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..9371dee48aa5315d3477d42a96078630165520ba
+--- /dev/null
++++ b/tests/test_tp_host_weight_collectives.py
+@@ -0,0 +1,60 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""A trainable weight the loader keeps in host RAM (Qwen4's n-gram table in full finetuning) under tensor parallel:
++NCCL carries no CPU tensors, so its broadcast, its gradient average and the clip go through the GPU."""
++
++import pytest
++import torch
++
++from tests._rendezvous_port import free_port
++from unsloth.models import tp_native
++
++
++@pytest.mark.parametrize("dense", [True, False], ids = ["dense", "strided"])
++def test_slices_reach_every_element_once(monkeypatch, dense):
++    monkeypatch.setattr(tp_native, "_HOST_SLICE_BYTES", 28)
++    whole = torch.arange(60.0).view(6, 10)
++    weight = whole if dense else whole[:, ::2]
++    want, sizes = weight.clone() * 2 + 1, []
++
++    def op(part):
++        sizes.append(part.numel())
++        part.mul_(2).add_(1)
++
++    tp_native._collective_in_slices(weight, torch.device("cpu"), op)
++    assert torch.equal(weight, want) and max(sizes) == 7 and sum(sizes) == weight.numel()
++
++
++@pytest.mark.gpu
++@pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a CUDA GPU")
++def test_host_weights_train_over_nccl(monkeypatch):
++    import torch.distributed as dist
++    from torch.distributed.device_mesh import init_device_mesh
++
++    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
++    monkeypatch.setenv("MASTER_PORT", str(free_port()))
++    dist.init_process_group("nccl", rank = 0, world_size = 1)
++    try:
++        mesh = init_device_mesh("cuda", (1,))
++        group = mesh.get_group()
++        model = torch.nn.ModuleList([torch.nn.Embedding(8, 4), torch.nn.Linear(4, 4).cuda()])
++        with pytest.raises(RuntimeError, match = "cpu"):
++            dist.broadcast(model[0].weight.data, src = 0, group = group)
++        before = [p.detach().clone() for p in model.parameters()]
++        tp_native._sync_trainable(model, group, 0)
++        from unsloth.models.tp_env import _broadcast_trainable
++
++        _broadcast_trainable(model, mesh)
++        assert all(torch.equal(a, b) for a, b in zip(before, model.parameters()))
++        for p in model.parameters():
++            p.grad = torch.ones_like(p)
++        tp_native._dp_average(list(model.parameters()), mesh)
++        count = sum(p.numel() for p in model.parameters())
++        total = tp_native.tp_clip_grad_norm_(list(model.parameters()), 1.0, mesh = mesh)
++        assert float(total) == pytest.approx(count**0.5, rel = 1e-5)
++        for p in model.parameters():
++            assert p.grad.device == p.device
++            torch.testing.assert_close(p.grad, torch.full_like(p, count**-0.5), rtol = 1e-4, atol = 0)
++    finally:
++        dist.destroy_process_group()
+diff --git a/unsloth/models/tp_env.py b/unsloth/models/tp_env.py
+index a46d76ab845a775ee916556318e810e9f30cbea8..20390fa10a13e6000df0982e3e6e75a36262d80a 100644
+--- a/unsloth/models/tp_env.py
++++ b/unsloth/models/tp_env.py
+@@ -604,6 +604,8 @@ def _broadcast_trainable(model, dp_mesh):
+     """DDP's start: every dp replica begins from dp rank 0's trainable weights (same tp index)."""
+     import torch.distributed as dist
+ 
++    from .tp_native import _collective
++
+     group = dp_mesh.get_group()
+     src = dist.get_global_rank(group, 0)
+     with torch.no_grad():
+@@ -615,7 +617,7 @@ def _broadcast_trainable(model, dp_mesh):
+                 work = (
+                     local if local.is_contiguous() else local.contiguous()
+                 )  # NCCL takes dense tensors
+-                dist.broadcast(work, src = src, group = group)
++                _collective(work, group, lambda t: dist.broadcast(t, src = src, group = group))
+                 if work is not local:
+                     local.copy_(work)
+ 
+diff --git a/unsloth/models/tp_native.py b/unsloth/models/tp_native.py
+index 6023a6065fe2f795f63565b1a772ae77e47c5a2a..ff6f90b321bb4c6c84bde199692f590215aa0cf0 100644
+--- a/unsloth/models/tp_native.py
++++ b/unsloth/models/tp_native.py
+@@ -4350,6 +4350,7 @@ def _sync_rng(group, dist_rank0):
+         backend.set_rng_state(states[1].cpu())
+ 
+ 
++<<<<<<< HEAD
+ def _sync_trainable(
+     model,
+     group,
+@@ -4357,18 +4358,49 @@ def _sync_trainable(
+     skip = (),
+ ):
+     """Every tp rank starts from rank `src`'s trainable weights. skip: ids of the ones only some ranks hold."""
++=======
++_HOST_SLICE_BYTES = 256 << 20
++
++
++def _collective(tensor, group, op):
++    """op(tensor) in place. NCCL carries no CPU tensors: a weight the loader keeps in host RAM (Qwen4's n-gram
++    table, trained in full finetuning) or its gradient visits the GPU in slices."""
++    device = _flag_device(group)
++    if tensor.device.type != "cpu" or device.type == "cpu":
++        op(tensor)
++    else:
++        _collective_in_slices(tensor, device, op)
++
++
++def _collective_in_slices(tensor, device, op):
++    dense = tensor if tensor.is_contiguous() else tensor.contiguous()
++    for part in dense.view(-1).split(max(1, _HOST_SLICE_BYTES // tensor.element_size())):
++        staged = part.to(device, copy = True)
++        op(staged)
++        part.copy_(staged)
++    if dense is not tensor:
++        tensor.copy_(dense)
++
++
++def _sync_trainable(model, group, src):
++>>>>>>> 2f1864caef (Tensor parallel full finetuning of models that keep a lookup table in host RAM)
+     import torch.distributed as dist
+     with torch.no_grad():
+         for param in model.parameters():
+             if id(param) in skip:
+                 continue
+             # sharded_loading slices differ per rank (read from the same checkpoint)
++<<<<<<< HEAD
+             if (
+                 param.requires_grad
+                 and _preloaded(param) is None
+                 and getattr(param, _EXPERT_PRELOAD, None) is None
+             ):
+                 dist.broadcast(param.data, src = src, group = group)
++=======
++            if param.requires_grad and _preloaded(param) is None:
++                _collective(param.data, group, lambda t: dist.broadcast(t, src = src, group = group))
++>>>>>>> 2f1864caef (Tensor parallel full finetuning of models that keep a lookup table in host RAM)
+ 
+ 
+ def _set_local_heads(module, region, tp):
+@@ -6332,6 +6364,8 @@ def tp_clip_grad_norm_(
+         if not _is_dtensor(params[0].grad)
+         else params[0].grad.to_local().device
+     )
++    if device.type == "cpu" and group is not None:
++        device = _flag_device(group)  # the first weight may be one the loader keeps in host RAM
+     total = torch.zeros((), device = device) if replicated is None else replicated.to(device)
+     if group is not None:
+         shard_sq = torch.zeros((), device = device) if sharded is None else sharded.to(device)
+@@ -9247,14 +9281,14 @@ def _dp_average(params, mesh):
+                 and tensors[0].is_contiguous()
+                 and tensors[0].dtype != torch.float16
+             ):
+-                dist.all_reduce(tensors[0], group = group)
++                _collective(tensors[0], group, lambda t: dist.all_reduce(t, group = group))
+                 tensors[0].div_(n)
+                 continue
+             flat = _flatten_dense_tensors(tensors)
+             if flat.dtype == torch.float16:
+                 # fp16 sum can overflow past 65504 though the mean is finite.
+                 flat = flat.float()
+-            dist.all_reduce(flat, group = group)
++            _collective(flat, group, lambda t: dist.all_reduce(t, group = group))
+             flat.div_(n)
+             _copy_reduced_bucket(tensors, flat)
+             del flat
