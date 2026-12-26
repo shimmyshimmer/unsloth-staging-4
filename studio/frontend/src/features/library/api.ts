@@ -36,7 +36,21 @@ export interface LibraryItem {
   openedAt: number | null;
   model: LibraryModel | null;
   audio?: LibraryAudio | null;
+  media?: LibraryMedia | null;
   archived?: boolean;
+}
+
+export interface LibraryMedia {
+  width: number | null;
+  height: number | null;
+  durationS: number | null;
+  prompt: string;
+  /** `prompt` is shortened to fit a tile: use `fullPrompt`. */
+  promptCut?: boolean;
+  draft?: boolean;
+  orderAt?: number | null;
+  edited?: boolean;
+  sourceId?: string | null;
 }
 
 export interface LibraryAudio {
@@ -147,6 +161,14 @@ export function updateLibraryItem(
   return inOrder(`item:${id}`, (check) =>
     authFetch("/api/library/items", jsonInit("PATCH", { id, ...patch }), { beforeRetry: check }),
   );
+}
+
+export async function fullPrompt({ id, media }: LibraryItem): Promise<string> {
+  if (!media?.promptCut) return media?.prompt.trim() ?? "";
+  const response = await ensureOk(
+    await authFetch(`/api/library/items/prompt?${new URLSearchParams({ id })}`),
+  );
+  return ((await response.json()) as { prompt: string }).prompt;
 }
 
 export async function markLibraryItemOpened(id: string): Promise<void> {

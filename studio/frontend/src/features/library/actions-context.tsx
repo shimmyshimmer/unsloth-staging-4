@@ -15,6 +15,7 @@ export interface LibraryActions {
   openFolder: (folderId: string) => void;
   chatAbout: (target: LibraryTarget) => void;
   editImage: (item: LibraryItem) => void;
+  makeVideo: (item: LibraryItem) => void;
   toggleFavorite: (item: LibraryItem) => void;
   download: (item: LibraryItem) => void;
   rename: (target: LibraryTarget) => void;
@@ -29,7 +30,23 @@ const LibraryActionsContext = createContext<LibraryActions | null>(null);
 export function LibraryActionsProvider({ value, children }: { value: LibraryActions; children?: ReactNode }) {
   const actions = useSteadyActions(value);
   const { folders } = value;
-  const steady = useMemo<LibraryActions>(() => ({ folders, ...actions }), [folders, actions]);
+  const steady = useMemo<LibraryActions>(
+    () => ({
+      folders,
+      openItem: (item) => latest.current.openItem(item),
+      openFolder: (id) => latest.current.openFolder(id),
+      chatAbout: (target) => latest.current.chatAbout(target),
+      editImage: (item) => latest.current.editImage(item),
+      makeVideo: (item) => latest.current.makeVideo(item),
+      toggleFavorite: (item) => latest.current.toggleFavorite(item),
+      download: (item) => latest.current.download(item),
+      rename: (target) => latest.current.rename(target),
+      moveTo: (target, folderId) => latest.current.moveTo(target, folderId),
+      moveToNewFolder: (target) => latest.current.moveToNewFolder(target),
+      remove: (target) => latest.current.remove(target),
+    }),
+    [folders],
+  );
   return <LibraryActionsContext.Provider value={steady}>{children}</LibraryActionsContext.Provider>;
 }
 

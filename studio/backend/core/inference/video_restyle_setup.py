@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 from loggers import get_logger
+from .torch_free import torch_absent
 from utils.download_capacity import download_free_bytes
 
 logger = get_logger(__name__)
@@ -121,7 +122,15 @@ def hardware_plan(
     devices: Any = "probe",
     working_set: Any = "probe",
 ) -> dict[str, Any]:
-    """devices: [] means no CUDA, None unknown (not refused); working_set is Metal's bytes, else None."""
+    """Returns {weights: bf16 | q8_0 | None, refusal, vram_gib}; devices from get_cuda_device_info()
+    ([] no CUDA; None unknown, not refused); working_set is Metal's bytes, else None."""
+    if torch_absent():
+        # Setup converts NVIDIA's VAE with torch, after a download of tens of GB.
+        return {
+            "weights": None,
+            "vram_gib": None,
+            "refusal": "Setting up Restyle needs PyTorch, which this install does not have. Upgrade to the full install.",
+        }
     platform = sys.platform if platform is None else platform
     if platform == "darwin":
         if working_set == "probe":

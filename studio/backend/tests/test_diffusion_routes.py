@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import itertools
 import types
 
@@ -317,6 +319,53 @@ def test_load_generate_status_unload_roundtrip(client):
     unloaded = client.post("/api/inference/images/unload")
     assert unloaded.status_code == 200 and unloaded.json()["loaded"] is False
     assert client.get("/api/inference/images/status").json()["loaded"] is False
+
+
+def test_a_draft_records_the_settings_it_stands_for(client):
+    _post_load(
+        client,
+        model_path = "unsloth/Z-Image-Turbo-GGUF",
+        gguf_filename = "z-image-turbo-Q4_K_S.gguf",
+        base_repo = "unsloth/Z-Image-base",
+    )
+    full = {"width": 1024, "height": 1024, "steps": 8}
+    _post_generate(client, prompt = "a boat", width = 768, height = 768, draft = full)
+    _post_generate(client, prompt = "a boat")
+    images = client.get("/api/inference/images/gallery").json()["images"]
+    assert sorted((image["width"], image["draft"] == full) for image in images) == [
+        (768, True),
+        (1024, False),
+    ]
+    assert _post_generate(client, prompt = "x", draft = {**full, "steps": 0}).status_code == 422
+
+
+def test_an_edit_is_kept_beside_its_original_under_the_users_words(client):
+    from PIL import Image
+
+    _post_load(
+        client,
+        model_path = "unsloth/Z-Image-Turbo-GGUF",
+        gguf_filename = "z-image-turbo-Q4_K_S.gguf",
+        base_repo = "unsloth/Z-Image-base",
+    )
+    made = client.post(
+        "/api/inference/images/generate",
+        json = {"prompt": "add a hat. The marks are notes.", "saved_prompt": "add a hat"},
+    ).json()["images"][0]
+    assert (made["prompt"], made["enhanced_prompt"]) == (
+        "add a hat",
+        "add a hat. The marks are notes.",
+    )
+
+    out = io.BytesIO()
+    Image.new("RGBA", (24, 16)).save(out, format = "PNG")
+    copy = {"image": base64.b64encode(out.getvalue()).decode(), "workflow": "cutout"}
+    url = "/api/inference/images/gallery"
+    kept = client.post(url, json = {**copy, "source_image_id": made["id"]}).json()
+    assert (kept["width"], kept["height"], kept["workflow"]) == (24, 16, "cutout")
+    assert kept["sources"] == {"init": {"id": made["id"]}}
+    assert client.post(url, json = {**copy, "source_image_id": "x"}).json()["sources"] is None
+    assert client.post(url, json = {**copy, "image": "not a picture"}).status_code == 400
 
 
 def test_gallery_serve_refuses_unowned_id(client):
@@ -3026,10 +3075,10 @@ def test_edit_without_a_size_lets_the_backend_match_image_1(client, monkeypatch)
 
 def test_generate_schema_bounds_for_unified_editing(client):
     _post_load(client, model_path = "x/z-image", gguf_filename = "q.gguf")
-    nine = _post_generate(client, prompt = "p", init_image = "QUJD", reference_images = ["QUJD"] * 9)
-    assert nine.status_code == 200
-    ten = _post_generate(client, prompt = "p", init_image = "QUJD", reference_images = ["QUJD"] * 10)
-    assert ten.status_code == 422
+    most = _post_generate(client, prompt = "p", init_image = "QUJD", reference_images = ["QUJD"] * 15)
+    assert most.status_code == 200
+    over = _post_generate(client, prompt = "p", init_image = "QUJD", reference_images = ["QUJD"] * 16)
+    assert over.status_code == 422
     assert _post_generate(client, prompt = "p", workflow = "inpaint").status_code == 422
     # The transport ceiling admits every family's largest side; the loaded family enforces its own.
     from core.inference.diffusion_conditioning import MAX_REQUEST_SIDE

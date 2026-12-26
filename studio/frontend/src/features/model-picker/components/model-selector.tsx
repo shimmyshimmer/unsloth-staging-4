@@ -125,6 +125,8 @@ interface ModelSelectorProps {
   opaqueKind?: "diffusers_pipeline" | "diffusers_modular_pipeline";
   mediaCards?: MediaListCards;
   rowFilter?: ModelPickerRowFilter;
+  rowNote?: (id: string) => ReactNode;
+  /** Audio's "Load model into: CPU RAM": audio.cpp variants skip their GPU estimate. */
   cpuLoad?: boolean;
   moreModels?: {
     label: string;
@@ -134,6 +136,8 @@ interface ModelSelectorProps {
   hubCapability?: HubCapabilityFilter;
   hubRepo?: string;
   placeholder?: string;
+  triggerLabel?: string;
+  align?: "start" | "end";
 }
 
 // Inside the text box so the gap truncates away with the text.
@@ -313,8 +317,10 @@ function ModelSelectorContent({
   opaqueKind,
   mediaCards,
   rowFilter,
+  rowNote,
   cpuLoad,
   moreModels,
+  align = "start",
 }: {
   open: boolean;
   openedByTouch?: RefObject<boolean>;
@@ -337,11 +343,13 @@ function ModelSelectorContent({
   opaqueKind?: "diffusers_pipeline" | "diffusers_modular_pipeline";
   mediaCards?: MediaListCards;
   rowFilter?: ModelPickerRowFilter;
+  rowNote?: (id: string) => ReactNode;
   cpuLoad?: boolean;
   moreModels?: {
     label: string;
     models: (ModelOption & { sizeBytes?: number | null })[];
   };
+  align?: "start" | "end";
 }) {
   const t = useT();
   const smallScreen = useIsMobile();
@@ -495,8 +503,8 @@ function ModelSelectorContent({
 
   return (
     <PopoverContent
-      align="start"
-      alignOffset={10}
+      align={align}
+      alignOffset={align === "start" ? 10 : 0}
       dropdownGlow="picker"
       collisionPadding={smallScreen ? 8 : undefined}
       ref={surfaceRef}
@@ -587,6 +595,7 @@ function ModelSelectorContent({
               opaqueKind={opaqueKind}
               mediaCards={mediaCards}
               rowFilter={rowFilter}
+              rowNote={rowNote}
               cpuLoad={cpuLoad}
               moreModels={moreModels}
               npu={npu}
@@ -639,11 +648,14 @@ export function ModelSelector({
   opaqueKind,
   mediaCards,
   rowFilter,
+  rowNote,
   cpuLoad,
   moreModels,
   hubCapability,
   hubRepo,
   placeholder,
+  triggerLabel,
+  align,
   loaded,
 }: ModelSelectorProps) {
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
@@ -789,13 +801,13 @@ export function ModelSelector({
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <ModelSelectorTrigger
-        currentModel={currentModel}
-        isLoaded={isLoaded}
+        currentModel={triggerLabel ? undefined : currentModel}
+        isLoaded={isLoaded && !triggerLabel}
         variant={variant}
         className={className}
         dataTour={triggerDataTour}
         onEject={onEject ? () => handleEject() : undefined}
-        placeholder={placeholder}
+        placeholder={triggerLabel ?? placeholder}
         onPointerDown={(event) => {
           openedByTouch.current =
             !open && event.pointerType === "touch" && isMobileViewport();
@@ -827,8 +839,10 @@ export function ModelSelector({
         opaqueKind={opaqueKind}
         mediaCards={mediaCards}
         rowFilter={rowFilter}
+        rowNote={rowNote}
         cpuLoad={cpuLoad}
         moreModels={moreModels}
+        align={align}
       />
     </Popover>
   );
