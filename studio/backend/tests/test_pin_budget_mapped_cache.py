@@ -39,6 +39,8 @@ def cg(tmp_path, monkeypatch):
     monkeypatch.setattr(llama_cpp, "_CGROUP_ROOT", str(root))
     monkeypatch.setattr(llama_cpp, "_PROC_SELF_CGROUP", str(proc))
     monkeypatch.delenv(dm.PIN_CREDIT_MAPPED_ENV, raising = False)
+    # the commit limit of a Windows machine must not cap the readings below
+    monkeypatch.setattr(dm, "_windows_commit_headroom_mib", lambda: 1 << 30)
 
     import psutil
 
@@ -275,12 +277,13 @@ def _mapped_linear(tmp_path, monkeypatch, name, mib):
     """A Linear whose weight is a view of a file; ``_file_mapped_ranges`` is stated so that every OS runs this."""
     import torch
 
+    from ._sparse_file import extend_sparse
     from core.inference import video_load_host_ram as host_ram
 
     count = mib * MIB // 4
     path = tmp_path / name
     with open(path, "wb") as f:
-        f.truncate(count * 4)
+        extend_sparse(f, count * 4)
     module = torch.nn.Linear(1, 1, bias = False)
     module.weight = torch.nn.Parameter(
         torch.from_file(str(path), shared = False, size = count).view(1, -1), requires_grad = False
