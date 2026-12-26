@@ -46,25 +46,16 @@ def _mask_login(
     if (
         field
         and field[1] == "'"
-        and (
-            "'" not in value[field.end() :]
-            or (
-                value.startswith(",'", field.end())
-                and not match.string.endswith(":", 0, match.start())
-            )
-        )
+        and "'" not in value[field.end() :]
         and _URL_END_QUOTE.match(match.string, match.end())
     ):
         field = None
-    # Bare host:port,key=value@text can also be a single login. Mask both readings.
-    if (
-        field
-        and not field[1]
-        and not field.start()
-        and ":" in field[0]
-        and not value.startswith("[")
-    ):
-        return prefix + REDACTED
+    # A standalone host:port,key=value@text can also be a login. Mask both readings.
+    if field and not field.start() and ":" in field[0] and not value.startswith("["):
+        if not field[1] or (
+            field[1] == "'" and not match.string.endswith((":", "=", "("), 0, match.start())
+        ):
+            return prefix + REDACTED
     at = value.rfind("@", 0, field.start() if field else len(value))
     if at < 0 or (password_only and ":" not in value[:at]):
         return match[0]

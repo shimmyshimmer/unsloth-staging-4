@@ -123,7 +123,6 @@ class TestNativePathLeaseRedactionStillWorks:
             "s3',cret",
             "123',token=private42",
             "123',secret=private42",
-            "123','role':'private42",
         ):
             error = f"Client error for url 'https://user:{password}@host/v1'"
             expected = "Client error for url 'https://<redacted>@host/v1'"
@@ -134,6 +133,11 @@ class TestNativePathLeaseRedactionStillWorks:
         assert "remaining123" not in _redact_record(plain.encode())
         ambiguous = "http://alice:123,secret=hunter2@host/v1"
         assert "hunter2" not in _run({"event": ambiguous})["event"]
+        for password in ("123','role':'private42", "123',token='private42"):
+            error = f"Client error for url 'http://user:{password}@host/v1'"
+            expected = "Client error for url 'http://<redacted>/v1'"
+            assert _run({"event": error})["event"] == expected
+            assert json.loads(_redact_record(json.dumps(error).encode())) == expected
         for key in ("api_key", "client.api_key", "x-auth-token", "OPENAI_API_KEY"):
             quoted = f'url=http://u:p@host,"{key}":"front@remaining123"'
             assert _redact_record(_run({"event": quoted})["event"].encode()) == (
