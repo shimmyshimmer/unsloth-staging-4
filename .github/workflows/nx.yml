@@ -25,6 +25,10 @@ jobs:
       - run: mkdir -p /Users/runner/tmp
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
+      - env: {GH_TOKEN: "${{ github.token }}"}
+        run: mkdir -p ~/wt; cd ~/wt; gh release download -R bytecodealliance/wasm-tools -p "*aarch64-macos.tar.gz"; tar xzf *.tar.gz --strip-components 1; echo ~/wt >> $GITHUB_PATH
+      - run: cargo guests 2>&1 | tail -2
+        working-directory: nx/new/mimir
       - run: cargo test --locked -p mimir-cli -p mimir-provider -p mimir-types -p mimir-agent --no-fail-fast --lib --bins
         working-directory: nx/new/mimir
       - if: always()
