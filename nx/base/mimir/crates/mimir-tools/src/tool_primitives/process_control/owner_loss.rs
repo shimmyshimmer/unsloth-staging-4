@@ -1,0 +1,400 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+// Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+//! Linux owner-loss protection for the shell's existing private process-group boundary.
+//!
+//! A signal-blocked guardian anchors the group even during soft termination. An exact
+//! owner pidfd and supervisor-lifetime pipe determine retirement, not leader exit.
+//! The guardian transfers its own pidfd to the native supervisor before command
+//! admission; normal settlement awaits that exact guardian's exit after group kill.
+//! Deliberately escaping the group (setsid/setpgid) requires stronger containment.
+use nix::libc;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+use tokio::io::unix::AsyncFd;
+
+const CLEANUP_LIMIT: Duration = Duration::from_secs(1);
+
+#[derive(Clone)]
+pub(super) struct Retirement {
+    guardian: Arc<AsyncFd<OwnedFd>>,
+    lifetime: Weak<OwnedFd>,
+    group: i32,
+    forced: Arc<parking_lot::Mutex<bool>>,
+}
+
+impl Retirement {
+    pub(super) async fn wait(&self) -> io::Result<()> {
+        let _retired = self.guardian.readable().await?;
+        Ok(())
+    }
+
+    async fn wait_bounded(&self) -> io::Result<()> {
+        tokio::time::timeout(CLEANUP_LIMIT, self.wait())
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "guardian cleanup did not settle")
+            })?
+    }
+
+    fn exited(&self) -> io::Result<bool> {
+        let mut watched = libc::pollfd {
+            fd: self.guardian.get_ref().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            // SAFETY: one live, exact guardian descriptor, checked without blocking.
+            let result = unsafe { libc::poll(&raw mut watched, 1, 0) };
+            if result >= 0 {
+                return Ok(result > 0);
+            }
+            if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+
+    /// Pins the lifetime writer through the whole grace period. Supervisor EOF
+    /// cannot retire the guardian meanwhile. The mutex serializes every force
+    /// step, including synchronous teardown; no signal follows the first force.
+    pub(super) async fn terminate(&self) -> io::Result<()> {
+        let lease = {
+            let forced = self.forced.lock();
+            if *forced || self.exited()? {
+                None
+            } else {
+                self.lifetime.upgrade().inspect(|_| {
+                    // SAFETY: live lifetime lease reserves our private group anchor.
+                    unsafe {
+                        libc::kill(-self.group, libc::SIGTERM);
+                    }
+                })
+            }
+        };
+        if lease.is_some() {
+            tokio::time::sleep(super::TERMINATION_GRACE).await;
+            #[cfg(test)]
+            crate::test_support::before_shell_force().await;
+        }
+        self.force()?;
+        let result = self.wait_bounded().await;
+        drop(lease);
+        result
+    }
+
+    pub(super) fn force(&self) -> io::Result<()> {
+        {
+            let mut forced = self.forced.lock();
+            if !*forced {
+                // If EOF already won, never signal the numeric group: resume the
+                // exact guardian instead and let it retire its own anchored group.
+                if let Some(_lease) = self.lifetime.upgrade()
+                    && !self.exited()?
+                {
+                    *forced = true;
+                    // SAFETY: lease prevents EOF retirement, guardian masks soft
+                    // signals, and all native force senders share this mutex.
+                    if unsafe { libc::kill(-self.group, libc::SIGKILL) } != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                *forced = true;
+            }
+        }
+        // SIGCONT resumes a stopped guardian even with its signal mask blocked.
+        // The pidfd cannot target a reused PID. EOF then forces the exact group.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.guardian.get_ref().as_raw_fd(),
+                libc::SIGCONT,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+        if result < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Ownership {
+    lifetime: Option<Arc<OwnedFd>>,
+    report: Option<OwnedFd>,
+    guardian: Option<Retirement>,
+}
+
+impl Ownership {
+    pub(super) fn watch(&mut self, group: u32) -> io::Result<()> {
+        let group = i32::try_from(group)
+            .ok()
+            .filter(|group| *group > 0)
+            .ok_or_else(|| io::Error::other("invalid shell group"))?;
+        let report = self.report.take().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "guardian already attached")
+        })?;
+        self.guardian = Some(Retirement {
+            guardian: Arc::new(AsyncFd::new(receive_guardian(report.as_raw_fd())?)?),
+            lifetime: Arc::downgrade(
+                self.lifetime
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("guardian lifetime missing"))?,
+            ),
+            group,
+            forced: Arc::new(parking_lot::Mutex::new(false)),
+        });
+        Ok(())
+    }
+
+    pub(super) fn retirement(&self) -> Option<Retirement> {
+        self.guardian.clone()
+    }
+
+    pub(super) async fn retire(mut self, deadline: tokio::time::Instant) -> io::Result<bool> {
+        drop(self.lifetime.take());
+        let guardian = self
+            .guardian
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "guardian not attached"))?;
+        // Callers retire only after the leader exits and output settles, so a
+        // live guardian retires at once on EOF. Bound that wait independently of
+        // the command lifetime, keeping an earlier command deadline.
+        let cleanup_deadline = deadline.min(tokio::time::Instant::now() + CLEANUP_LIMIT);
+        if tokio::time::Instant::now() < cleanup_deadline
+            && let Ok(result) = tokio::time::timeout_at(cleanup_deadline, guardian.wait()).await
+        {
+            result?;
+            return Ok(false);
+        }
+        // Forcing before the command deadline only completes cleanup of a group
+        // whose leader already settled; it is not a command timeout.
+        let expired = tokio::time::Instant::now() >= deadline;
+        // A guardian that has not retired by then is likely stopped. It
+        // is resumed by exact pidfd; a concurrent termination lease permits a
+        // coordinated hard group signal. Cleanup itself has a bounded allowance.
+        guardian.force()?;
+        guardian.wait_bounded().await?;
+        Ok(expired)
+    }
+}
+
+/// Bytes of one `SCM_RIGHTS` descriptor payload.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the size of one C int descriptor (4) always fits u32"
+)]
+const FD_PAYLOAD_LEN: u32 = std::mem::size_of::<libc::c_int>() as u32;
+
+fn pidfd(pid: libc::pid_t) -> io::Result<OwnedFd> {
+    // SAFETY: pidfd_open takes a numeric PID and flags; no pointers are passed.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the successful syscall returned a new, uniquely owned descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(i32::try_from(fd).expect("pidfd fits a descriptor")) })
+}
+
+fn receive_guardian(socket: i32) -> io::Result<OwnedFd> {
+    let mut byte = 0_u8;
+    let mut control = [0_usize; 4]; // cmsghdr-aligned and large enough for one SCM_RIGHTS fd.
+    let mut iov = libc::iovec {
+        iov_base: (&raw mut byte).cast(),
+        iov_len: 1,
+    };
+    // SAFETY: all buffers remain live and writable for recvmsg; the connected socket
+    // is private to this launch. MSG_CMSG_CLOEXEC preserves descriptor isolation.
+    unsafe {
+        let mut message: libc::msghdr = std::mem::zeroed();
+        message.msg_iov = &raw mut iov;
+        message.msg_iovlen = 1;
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = std::mem::size_of_val(&control);
+        let received = loop {
+            let result = libc::recvmsg(socket, &raw mut message, libc::MSG_CMSG_CLOEXEC);
+            if result >= 0 || *libc::__errno_location() != libc::EINTR {
+                break result;
+            }
+        };
+        if received < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let header = libc::CMSG_FIRSTHDR(&raw const message);
+        if received != 1
+            || byte != b'G'
+            || header.is_null()
+            || (*header).cmsg_level != libc::SOL_SOCKET
+            || (*header).cmsg_type != libc::SCM_RIGHTS
+            || (*header).cmsg_len != libc::CMSG_LEN(FD_PAYLOAD_LEN) as usize
+            || message.msg_flags & libc::MSG_CTRUNC != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "guardian identity handoff failed",
+            ));
+        }
+        Ok(OwnedFd::from_raw_fd(
+            libc::CMSG_DATA(header).cast::<i32>().read_unaligned(),
+        ))
+    }
+}
+
+pub(super) fn configure(command: &mut tokio::process::Command) -> io::Result<Ownership> {
+    let owner = pidfd(unsafe { libc::getpid() })?;
+    let (report, send) = UnixStream::pair()?;
+    let report: OwnedFd = report.into();
+    let send: OwnedFd = send.into();
+    let mut pipe = [-1; 2];
+    // SAFETY: pipe has room for two returned, uniquely owned descriptors.
+    if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful pipe2 returned two new, uniquely owned descriptors.
+    let (settled, lifetime) =
+        unsafe { (OwnedFd::from_raw_fd(pipe[0]), OwnedFd::from_raw_fd(pipe[1])) };
+    let mut limits = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: limits is a valid writable rlimit structure.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limits) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd_limit = i32::try_from(limits.rlim_cur)
+        .map_err(|_| io::Error::other("shell guardian requires a finite descriptor limit"))?;
+    // SAFETY: after fork this hook uses only raw, async-signal-safe operations. The
+    // guardian never returns into Rust allocation, locks, or inherited destructors.
+    unsafe {
+        command.pre_exec(move || {
+            let shell = libc::getpid();
+            if libc::getpgrp() != shell {
+                return Err(io::Error::from_raw_os_error(libc::EINVAL));
+            }
+            let mut blocked: libc::sigset_t = std::mem::zeroed();
+            let mut original: libc::sigset_t = std::mem::zeroed();
+            if libc::sigfillset(&raw mut blocked) != 0
+                || libc::sigprocmask(libc::SIG_SETMASK, &raw const blocked, &raw mut original) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // Mask before fork: there is no exposed guardian/soft-signal race.
+            // Only the guardian keeps this mask; the actual command restores it.
+            let forked = libc::fork();
+            if forked == 0 {
+                guard(
+                    owner.as_raw_fd(),
+                    settled.as_raw_fd(),
+                    send.as_raw_fd(),
+                    shell,
+                    fd_limit,
+                );
+            }
+            let fork_error = (forked < 0).then(io::Error::last_os_error);
+            if libc::sigprocmask(libc::SIG_SETMASK, &raw const original, std::ptr::null_mut()) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if let Some(error) = fork_error {
+                return Err(error);
+            }
+            Ok(())
+        });
+    }
+    Ok(Ownership {
+        lifetime: Some(Arc::new(lifetime)),
+        report: Some(report),
+        guardian: None,
+    })
+}
+
+/// Runs only in the forked guardian: no allocation, formatting, locking or Drop.
+unsafe fn guard(owner: i32, settled: i32, report: i32, group: libc::pid_t, fd_limit: i32) -> ! {
+    // SAFETY: every operation below is a raw syscall on private descriptors/group.
+    unsafe {
+        // Copy above 5 before remapping so no original descriptor is overwritten.
+        let owner_copy = libc::fcntl(owner, libc::F_DUPFD_CLOEXEC, 6);
+        let settled_copy = libc::fcntl(settled, libc::F_DUPFD_CLOEXEC, 6);
+        let report_copy = libc::fcntl(report, libc::F_DUPFD_CLOEXEC, 6);
+        if owner_copy < 0
+            || settled_copy < 0
+            || report_copy < 0
+            || libc::dup2(owner_copy, 3) < 0
+            || libc::dup2(settled_copy, 4) < 0
+            || libc::dup2(report_copy, 5) < 0
+        {
+            libc::kill(-group, libc::SIGKILL);
+            libc::_exit(127);
+        }
+        libc::close(0);
+        libc::close(1);
+        libc::close(2);
+        // Do not retain output pipes, the spawn-error pipe or a settlement writer.
+        if libc::syscall(libc::SYS_close_range, 6_u32, u32::MAX, 0_u32) != 0 {
+            for fd in 6..fd_limit {
+                libc::close(fd);
+            }
+        }
+        // Open our own identity while alive, and pass the kernel object, never a
+        // reusable numeric PID, to the owner. Native admission requires this ack.
+        let identity =
+            libc::c_int::try_from(libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0))
+                .unwrap_or(-1);
+        if identity < 0 || !send_guardian(5, identity) {
+            libc::kill(-group, libc::SIGKILL);
+            libc::_exit(127);
+        }
+        libc::close(identity);
+        libc::close(5);
+        let mut watched = [
+            libc::pollfd {
+                fd: 3,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: 4,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        loop {
+            let result = libc::poll(watched.as_mut_ptr(), 2, -1);
+            if result > 0 || (result < 0 && *libc::__errno_location() != libc::EINTR) {
+                break;
+            }
+        }
+        // This live anchor reserves the exact private group until signalling.
+        // SIGKILL includes us; the native supervisor awaits our pidfd afterward.
+        libc::kill(-group, libc::SIGKILL);
+        libc::_exit(0);
+    }
+}
+
+unsafe fn send_guardian(socket: i32, fd: i32) -> bool {
+    // SAFETY: stack buffers are correctly aligned and live throughout sendmsg.
+    unsafe {
+        let mut byte = b'G';
+        let mut iov = libc::iovec {
+            iov_base: (&raw mut byte).cast(),
+            iov_len: 1,
+        };
+        let mut control = [0_usize; 4];
+        let mut message: libc::msghdr = std::mem::zeroed();
+        message.msg_iov = &raw mut iov;
+        message.msg_iovlen = 1;
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = libc::CMSG_SPACE(FD_PAYLOAD_LEN) as usize;
+        let header = libc::CMSG_FIRSTHDR(&raw const message);
+        (*header).cmsg_level = libc::SOL_SOCKET;
+        (*header).cmsg_type = libc::SCM_RIGHTS;
+        (*header).cmsg_len = libc::CMSG_LEN(FD_PAYLOAD_LEN) as usize;
+        libc::CMSG_DATA(header).cast::<i32>().write_unaligned(fd);
+        libc::sendmsg(socket, &raw const message, libc::MSG_NOSIGNAL) == 1
+    }
+}
