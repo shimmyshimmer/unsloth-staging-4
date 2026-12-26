@@ -11,23 +11,23 @@ concurrency:
 env:
   CARGO_TERM_PROGRESS_WHEN: never
   CARGO_INCREMENTAL: "0"
+  TMPDIR: /Users/runner/tmp
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
 defaults:
   run:
     shell: bash
 jobs:
-  term:
-    strategy: {fail-fast: false, matrix: {tree: [new, base]}}
-    runs-on: windows-latest
-    timeout-minutes: 60
+  suite:
+    runs-on: macos-15
+    timeout-minutes: 90
     steps:
-      - run: git config --global core.autocrlf false; git config --global core.longpaths true
+      - run: mkdir -p /Users/runner/tmp
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
-      - run: cargo test --locked -p mimir-cli --test tui_cli --no-run
-        working-directory: nx/${{ matrix.tree }}/mimir
-      - run: |
-          set +e; B=$(ls target/debug/deps/tui_cli-*.exe | head -1)
-          for t in $("$B" --list | tr -d '\r' | sed -n 's/: test$//p'); do timeout 70 "$B" --exact "$t" > out.txt 2>&1; r=$?; echo "TERM $t rc=$r"; [ $r = 0 ] || tail -c 700 out.txt | sed 's/^/    /'; taskkill //F //IM mimir.exe > /dev/null 2>&1; done; true
-        working-directory: nx/${{ matrix.tree }}/mimir
+      - run: cargo test --locked -p mimir-cli -p mimir-provider -p mimir-types -p mimir-agent --no-fail-fast --lib --bins
+        working-directory: nx/new/mimir
+      - if: always()
+        timeout-minutes: 20
+        run: cargo test --locked -p mimir-cli --no-fail-fast --test tui_cli
+        working-directory: nx/new/mimir

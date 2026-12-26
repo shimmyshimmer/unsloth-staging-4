@@ -136,13 +136,18 @@ pub(super) async fn emit_projected_context_snapshot(
     turn: u32,
 ) {
     let messages = agent.messages();
-    let analysis = crate::context_analyzer::analyze_context(None, None, &messages);
-    let prompt = crate::context_analyzer::reconcile_projected_prompt_tokens(&messages);
     let model = agent.model.model.as_deref().unwrap_or_default();
+    let context_window = agent.window();
+    let analysis = crate::context_analyzer::analyze_context(None, None, &messages, context_window);
+    let prompt =
+        crate::context_analyzer::reconcile_projected_prompt_tokens(&messages, context_window);
     emit_context_snapshot(agent, event_tx, turn, &messages, &analysis, prompt, model).await;
 }
 
-pub(super) fn request_context_analysis(request: &CompletionRequest) -> ContextAnalysis {
+pub(super) fn request_context_analysis(
+    request: &CompletionRequest,
+    context_window: crate::context_analyzer::ContextWindow,
+) -> ContextAnalysis {
     let tool_defs = serde_json::to_string(&request.tools).ok();
     let mut messages = request.messages.clone();
     if let Some(context) = request.request_local_instructions() {
@@ -152,6 +157,7 @@ pub(super) fn request_context_analysis(request: &CompletionRequest) -> ContextAn
         request.instructions.stable.as_deref(),
         tool_defs.as_deref(),
         &messages,
+        context_window,
     )
 }
 

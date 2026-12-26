@@ -17,10 +17,12 @@ use crate::STREAM_IDLE_TIMEOUT;
 /// loopback, and leaving `NO_PROXY` unset is the common case.
 pub(crate) fn client_for(base_url: &str) -> reqwest::Client {
     if is_loopback_url(base_url) {
-        reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .expect("loopback provider HTTP client")
+        let mut builder = reqwest::Client::builder().no_proxy();
+        if base_url.trim().starts_with("http://") {
+            // Reading the system's certificates delays the start, and plain HTTP needs none.
+            builder = builder.tls_certs_only([]);
+        }
+        builder.build().expect("loopback provider HTTP client")
     } else {
         reqwest::Client::new()
     }

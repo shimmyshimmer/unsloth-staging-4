@@ -435,6 +435,7 @@ impl AgentBuilder {
                 id: execution_model.clone(),
                 name: None,
                 context_window: Some(provider.context_window(&execution_model)),
+                context_window_measured: false,
                 max_output_tokens: None,
                 capabilities: provider.capabilities(&execution_model),
                 thinking_level_map: None,
