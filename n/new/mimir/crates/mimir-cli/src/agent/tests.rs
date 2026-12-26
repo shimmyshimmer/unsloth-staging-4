@@ -74,6 +74,7 @@ fn custom_provider_with_cap(
             catalog_model_id: None,
             api_format: None,
             context_window: Some(context_window),
+            context_window_measured: false,
             max_output_tokens,
             input_modalities: Some(vec!["text".into(), "image".into()]),
             capabilities: ProviderCapabilities {

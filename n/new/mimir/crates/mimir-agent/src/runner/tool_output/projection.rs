@@ -15,7 +15,7 @@ use super::{TOOL_OUTPUT_PROJECTION_DETAILS_KEY, usize_to_u64};
 
 use super::artifacts::{
     RawOutputArtifact, SAVED_OUTPUT_HINT, VerifiedArtifact, artifact_hint,
-    checkpoint_artifacts_from_details, runtime_artifact_hint_at_root, verified_artifact,
+    checkpoint_artifacts_from_details, runtime_artifact_hint, verified_artifact,
     write_raw_output_artifact_with_runtime,
 };
 use super::retention::{ToolRetentionFacts, retention_facts};
@@ -218,23 +218,32 @@ impl ToolOutputProjection {
         }
     }
 
-    fn runtime_model_text(&self, artifact_root: &ContainedDir) -> String {
+    fn runtime_model_text(&self, artifact_root: &ArtifactFilesystem) -> String {
         let Some(artifact) = self.raw_artifact.as_ref() else {
             return self.model_text.clone();
         };
         let persisted_hint = artifact_hint(artifact);
-        let Some(runtime_hint) = runtime_artifact_hint_at_root(artifact_root, artifact) else {
+        let Some(runtime_hint) = runtime_artifact_hint(artifact_root, artifact) else {
             return self.model_text.clone();
         };
         let runtime_hint_chars = runtime_hint.chars().count();
         if runtime_hint_chars.saturating_add(2) >= MAX_MODEL_TEXT_CHARS {
             return self.model_text.clone();
         }
-        let Some(hint_start) = self.model_text.find(&persisted_hint) else {
+        // This runs over every kept result in every request, so the usual case,
+        // the hint at the end, neither searches nor copies the text.
+        let Some(hint_start) = self.model_text.rfind(&persisted_hint) else {
             return self.model_text.clone();
         };
-        let mut body = self.model_text.clone();
-        body.replace_range(hint_start..hint_start + persisted_hint.len(), "");
+        let (before, after) = (
+            &self.model_text[..hint_start],
+            &self.model_text[hint_start + persisted_hint.len()..],
+        );
+        let body = if after.is_empty() {
+            std::borrow::Cow::Borrowed(before)
+        } else {
+            std::borrow::Cow::Owned(format!("{before}{after}"))
+        };
         let body_budget = MAX_MODEL_TEXT_CHARS - runtime_hint_chars - 2;
         let body = generic_excerpt(body.trim_end(), body_budget);
         format!("{body}\n\n{runtime_hint}")
@@ -254,13 +263,13 @@ pub(in crate::runner) async fn project_tool_output_with_runtime(
         if raw.chars().count() <= MAX_MODEL_TEXT_CHARS {
             return unchanged_projection(raw, retention);
         }
-        return match write_raw_output_artifact_with_runtime(runtime, raw).await {
+        return match write_raw_output_artifact_with_runtime(runtime, raw, true).await {
             Some(artifact) => exact_recoverable_projection(raw, artifact, retention),
             None => unchanged_projection(raw, retention),
         };
     }
     if let Some(full) = result.full_output.as_deref()
-        && let Some(artifact) = write_raw_output_artifact_with_runtime(runtime, full).await
+        && let Some(artifact) = write_raw_output_artifact_with_runtime(runtime, full, false).await
     {
         return shortened_by_tool_projection(raw, full, artifact, retention);
     }
@@ -268,7 +277,8 @@ pub(in crate::runner) async fn project_tool_output_with_runtime(
         return unchanged_projection(raw, retention);
     }
 
-    let Some(written_artifact) = write_raw_output_artifact_with_runtime(runtime, raw).await else {
+    let Some(written_artifact) = write_raw_output_artifact_with_runtime(runtime, raw, true).await
+    else {
         return unavailable_artifact_projection(raw.to_string(), Vec::new(), retention);
     };
     let hint = artifact_hint(&written_artifact);
@@ -298,14 +308,14 @@ pub(in crate::runner) async fn project_tool_output_with_runtime(
 }
 /// The tool kept the parts of its output it shows; the whole goes to a file.
 fn shortened_by_tool_projection(
-    shown: &str,
+    raw: &str,
     full: &str,
     artifact: RawOutputArtifact,
     retention: ToolRetentionFacts,
 ) -> ToolOutputProjection {
     let hint = artifact_hint(&artifact);
     let target = MAX_MODEL_TEXT_CHARS.saturating_sub(hint.chars().count().saturating_add(2));
-    let shown = generic_excerpt(shown, target);
+    let shown = generic_excerpt(raw, target);
     let reduction = OutputReduction::new(
         OutputReductionKind::GenericExcerpt,
         "tool-excerpt",
@@ -316,7 +326,9 @@ fn shortened_by_tool_projection(
     );
     ToolOutputProjection {
         display: ToolDisplayProjection {
-            text: full.to_string(),
+            // The file holds the rest; a copy of every long output would stay in
+            // memory for the whole session.
+            text: raw.to_string(),
             availability: ToolDisplayAvailability::RawArtifactPreferred,
         },
         model_text: format!("{}\n\n{hint}", shown.trim_end()),
@@ -454,7 +466,7 @@ pub(in crate::runner) fn project_largest_file_read_for_pressure(
         .raw_artifact
         .as_ref()
         .expect("candidate was verified");
-    let hint = runtime_artifact_hint_at_root(&filesystem.root, artifact)
+    let hint = runtime_artifact_hint(filesystem, artifact)
         .ok_or_else(|| "an oversized file-read artifact could not be verified".to_string())?;
     let minimum = hint
         .chars()
@@ -563,7 +575,9 @@ fn both_ends(output: &str, savings: usize) -> Option<String> {
 pub(in crate::runner) fn clear_oldest_tool_output_for_pressure(
     messages: &mut [mimir_types::Message],
     required_tokens: u64,
+    context_window: impl Into<crate::context_analyzer::ContextWindow>,
 ) -> Option<crate::events::ToolResultCompaction> {
+    let context_window = context_window.into();
     let required_tokens = usize::try_from(required_tokens).unwrap_or(usize::MAX);
     for message in messages {
         let mimir_types::Message::ToolResult(result) = message else {
@@ -573,7 +587,10 @@ pub(in crate::runner) fn clear_oldest_tool_output_for_pressure(
             continue;
         };
         // Dense text gives up fewer characters for the same tokens.
-        let tokens = usize::try_from(crate::context_analyzer::estimate_tokens(text));
+        let tokens = usize::try_from(crate::context_analyzer::estimate_tokens(
+            text,
+            context_window,
+        ));
         let required_savings_bytes = required_tokens
             .saturating_mul(text.len())
             .div_ceil(tokens.unwrap_or(usize::MAX).max(1));
@@ -649,7 +666,9 @@ const REPLY_TAIL_BYTES: usize = 1_024;
 pub(in crate::runner) fn shorten_oldest_reply_for_pressure(
     messages: &mut [mimir_types::Message],
     required_tokens: u64,
+    context_window: impl Into<crate::context_analyzer::ContextWindow>,
 ) -> bool {
+    let context_window = context_window.into();
     use mimir_types::{ContentBlock, Message, MessageContent};
 
     let required_tokens = usize::try_from(required_tokens).unwrap_or(usize::MAX);
@@ -657,7 +676,10 @@ pub(in crate::runner) fn shorten_oldest_reply_for_pressure(
         if text.len() <= REPLY_TAIL_BYTES + REPLY_START_NOTE.len() * 2 {
             return false;
         }
-        let tokens = usize::try_from(crate::context_analyzer::estimate_tokens(text));
+        let tokens = usize::try_from(crate::context_analyzer::estimate_tokens(
+            text,
+            context_window,
+        ));
         let cut = required_tokens
             .saturating_mul(text.len())
             .div_ceil(tokens.unwrap_or(usize::MAX).max(1))
@@ -705,7 +727,7 @@ pub(in crate::runner) fn hydrate_artifact_recovery_paths_from_filesystem(
                 else {
                     continue;
                 };
-                let runtime_text = projection.runtime_model_text(&filesystem.root);
+                let runtime_text = projection.runtime_model_text(filesystem);
                 if runtime_text != projection.model_text {
                     replace_tool_result_text(
                         &mut result.content,
@@ -717,9 +739,7 @@ pub(in crate::runner) fn hydrate_artifact_recovery_paths_from_filesystem(
             mimir_types::Message::User(user) => {
                 let hints = checkpoint_artifacts_from_details(&user.details)
                     .iter()
-                    .filter_map(|artifact| {
-                        runtime_artifact_hint_at_root(&filesystem.root, artifact)
-                    })
+                    .filter_map(|artifact| runtime_artifact_hint(filesystem, artifact))
                     .collect::<Vec<_>>();
                 if hints.is_empty() {
                     continue;
@@ -742,6 +762,9 @@ fn replace_tool_result_text(
     runtime_text: &str,
 ) {
     match content {
+        mimir_types::ToolResultContent::Text(text) if text == persisted_text => {
+            runtime_text.clone_into(text);
+        }
         mimir_types::ToolResultContent::Text(text) => {
             *text = text.replace(persisted_text, runtime_text);
         }
@@ -756,14 +779,14 @@ fn replace_tool_result_text(
 }
 
 fn generic_excerpt(content: &str, target: usize) -> String {
-    if content.chars().count() <= target {
+    let total_chars = content.chars().count();
+    if total_chars <= target {
         return content.to_string();
     }
     if target == 0 {
         return String::new();
     }
 
-    let total_chars = content.chars().count();
     let maximum_marker = format!("\n\n[... {total_chars} chars omitted ...]\n\n");
     let marker_budget = maximum_marker.chars().count();
     if marker_budget >= target {
@@ -825,6 +848,9 @@ fn file_read_excerpt(content: &str, target: usize) -> String {
 }
 
 fn byte_index_after_chars(content: &str, chars: usize) -> usize {
+    if content.is_ascii() {
+        return chars.min(content.len());
+    }
     content
         .char_indices()
         .nth(chars)
@@ -856,12 +882,12 @@ mod tests {
             Message::assistant(format!("{}the end", "word ".repeat(1_000))),
         ];
         let before = messages.clone();
-        assert!(shorten_oldest_reply_for_pressure(&mut messages, 100));
+        assert!(shorten_oldest_reply_for_pressure(&mut messages, 100, 8_192));
         assert_ne!(messages[2], before[2]);
         assert_eq!(messages[3], before[3]);
 
         let mut steps = 0;
-        while shorten_oldest_reply_for_pressure(&mut messages, 100_000) {
+        while shorten_oldest_reply_for_pressure(&mut messages, 100_000, 8_192) {
             steps += 1;
             assert!(steps < 10, "every step must make progress");
         }
@@ -881,15 +907,15 @@ mod tests {
         let mut messages = vec![Message::tool_result("call", "shell", output, false)];
         let text = |messages: &[Message]| messages[0].model_text();
 
-        assert!(clear_oldest_tool_output_for_pressure(&mut messages, 1_000).is_some());
+        assert!(clear_oldest_tool_output_for_pressure(&mut messages, 1_000, 8_192).is_some());
         let shown = text(&messages);
         assert!(shown.starts_with("step 0 ok\n"), "{shown}");
         assert!(shown.contains("\n[... lines not shown ...]\nstep "));
         assert!(shown.ends_with(&format!("build finished with 1 failed step\n\n{hint}")));
 
-        assert!(clear_oldest_tool_output_for_pressure(&mut messages, 100_000).is_some());
+        assert!(clear_oldest_tool_output_for_pressure(&mut messages, 100_000, 8_192).is_some());
         assert_eq!(text(&messages), hint);
-        assert!(clear_oldest_tool_output_for_pressure(&mut messages, 100_000).is_none());
+        assert!(clear_oldest_tool_output_for_pressure(&mut messages, 100_000, 8_192).is_none());
     }
 
     #[test]
