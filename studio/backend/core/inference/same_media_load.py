@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-"""Is a load the one that made the resident image or video model? Then the model stays, as it does for chat."""
-
 from __future__ import annotations
 
 import os
@@ -24,15 +22,11 @@ _ROOM_MIB = 512
 class LoadKey:
     request: str
     env: dict[str, str]
-    # {reference: what is on disk}; None: nothing yet, the load downloads it.
     files: dict[str, Optional[tuple]]
     ordinal: Optional[int]
     others_mib: Optional[int]
-    # The VRAM Budget setting, which a load pins.
     budget: Optional[float] = None
-    # Without the network a missing file is replaced by a fallback.
     cache_only: bool = False
-    # What the asking account may read of the resident; None: everything.
     readable: Optional[frozenset] = None
     hf_token: Optional[str] = field(default = None, repr = False)
     # Copies on other cards, each with the first loader's token.
@@ -40,7 +34,6 @@ class LoadKey:
 
 
 def _others_mib(ordinal: Optional[int]) -> Optional[int]:
-    """VRAM held by everything but this process's tensors."""
     try:
         import torch
 
@@ -49,7 +42,7 @@ def _others_mib(ordinal: Optional[int]) -> Optional[int]:
         card = 0 if ordinal is None else ordinal
         free, total = torch.cuda.mem_get_info(card)
         return (total - free - torch.cuda.memory_reserved(card)) // (1024 * 1024)
-    except Exception:  # noqa: BLE001 - unknown memory decides nothing
+    except Exception:  # noqa: BLE001
         return None
 
 
@@ -69,12 +62,11 @@ def _on_disk(reference: str, filename: Optional[str]) -> Optional[tuple]:
     for name in (filename, "model_index.json", "modular_model_index.json"):
         found = try_to_load_from_cache(reference, name) if name else None
         if isinstance(found, str):
-            return (found,)  # the path names the revision
+            return (found,)
     return None
 
 
 def _component_files(request: Any) -> dict:
-    """{as asked: (path or repo, file)} of the text encoder and VAE files, which only image loads name."""
     supplied = getattr(request, "supplied_text_encoder_files", None)
     specs = [*((supplied() if supplied else None) or ()), getattr(request, "vae_file", None)]
     if not any(specs):
@@ -152,7 +144,7 @@ def load_key(
                 for name in ("_card_replica_pool", "_replicas")
             ),
         )
-    except Exception:  # noqa: BLE001 - an unreadable file: the load itself says what is wrong
+    except Exception:  # noqa: BLE001
         return None
 
 
@@ -161,7 +153,6 @@ def _difference(then: LoadKey, now: LoadKey, state: Any) -> Optional[str]:
         return "another setting"
     if then.ordinal != now.ordinal:
         return "another card"
-    # New names do not count: the first load imports Unsloth, which sets some.
     changed = [name for name, value in then.env.items() if now.env.get(name) != value]
     if changed:
         return ", ".join(changed)

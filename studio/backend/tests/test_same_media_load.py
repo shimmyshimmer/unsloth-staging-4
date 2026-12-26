@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-"""Load pressed again for the image or video model that is already on the card, with the same settings."""
-
 from __future__ import annotations
 
 import importlib
@@ -28,8 +26,6 @@ FAMILY = detect_family("Tongyi-MAI/Z-Image-Turbo")
 
 
 class _Engine(_FakeBackend):
-    """Counts real loads and keeps a state per load, as the engines do."""
-
     def __init__(self):
         super().__init__()
         self._load_token = 0
@@ -83,7 +79,6 @@ def test_the_same_load_keeps_the_model(client, engine):  # noqa: F811
     again = _load(client, load_token = "tab-2", memory_mode = "auto", local_files_only = True)
     assert engine._load_token == 1 and engine._state is state
     assert again["repo_id"] == first["repo_id"]
-    # The second tab's token names the model now, as after a real load.
     assert media_load_ids.current_id("diffusion", engine) == "tab-2"
 
 
@@ -218,7 +213,6 @@ def test_a_file_that_changed_on_disk_loads(tmp_path):
     state = types.SimpleNamespace(offload_policy = "none")
     assert not same_media_load.same_load(key({"m": then}), key({"m": now}), state)
     assert same_media_load.same_load(key({"m": now}), key({"m": now}), state)
-    # Not on disk before the first load: that load downloaded it, and a later change counts.
     first = key({"m": None})
     assert same_media_load.same_load(first, key({"m": now}), state)
     assert not same_media_load.same_load(first, key({"m": then}), state)
@@ -265,7 +259,6 @@ def test_the_kept_model_fetches_with_the_new_token(client, engine):  # noqa: F81
     assert state.hf_token == "first"
     _load(client, hf_token = " second ")
     assert engine._state is state and state.hf_token == "second"
-    # The copies on other cards keep the first token.
     engine._card_replica_pool = object()
     _load(client, hf_token = "second")
     assert engine._load_token == 1
@@ -332,7 +325,6 @@ def test_the_video_model_stays_too(video):
     assert load(load_token = "tab-2") == first
     assert media_load_ids.current_id("video", video.backend) == "tab-2"
     assert load(memory_mode = "low_vram") == first + 1
-    # A clip that failed: the next load is a real one.
     video.backend.broken = True
     assert (
         video.client.post("/api/inference/video/generate", json = {"prompt": "a cat"}).status_code

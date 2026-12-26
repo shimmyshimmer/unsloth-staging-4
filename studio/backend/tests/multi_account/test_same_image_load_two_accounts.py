@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-"""A second account that loads the image model the first one just loaded: kept for it, unless it has no access."""
-
 from __future__ import annotations
 
 import pytest
@@ -21,7 +19,6 @@ MODEL, BASE = PICK["model_path"], "Tongyi-MAI/Z-Image-Turbo"
 
 @pytest.fixture
 def clients(accounts, engine, monkeypatch):  # noqa: F811
-    """No repo is public here: only a recorded grant of its own token lets an account in."""
     monkeypatch.setattr(access, "repo_is_public", lambda *_a, **_k: False)
     for repo in (MODEL, BASE):
         run_as(accounts["alice"], access.record_model_grant, repo)
@@ -40,7 +37,6 @@ def test_the_second_account_takes_over_without_a_reload(clients, accounts, engin
     answer = clients["bob"].post(URL + "load", json = {**PICK, "load_token": "bob"})
     assert answer.status_code == 200 and answer.json()["loaded"] is True
     assert engine._load_token == 1
-    # As after a load of bob's own: he may use and unload it, and his token names it.
     assert not run_as(accounts["bob"], access.resident_hidden, "diffusion", MODEL)
     assert _loader() == accounts["bob"].account_id
     assert media_load_ids.current_id("diffusion", engine) == "bob"
@@ -58,7 +54,6 @@ def test_a_gated_model_is_not_joined_without_access(clients, accounts, engine): 
 
 
 def test_a_gated_base_the_request_does_not_name_is_not_joined(clients, accounts, engine):  # noqa: F811
-    # The route cannot know this base; a real load reads it with bob's own token and settles it.
     engine.base = "org/gated-base"
     assert clients["alice"].post(URL + "load", json = PICK).status_code == 200
     for repo in (MODEL, BASE):

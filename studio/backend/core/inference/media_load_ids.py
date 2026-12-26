@@ -32,7 +32,6 @@ class _Record:
     engine: Any
     epoch: Any
     prior: Callable[[], Any]
-    # What was asked for (same_media_load.LoadKey); None: an equal load still loads again.
     key: Any = None
 
 
@@ -115,7 +114,7 @@ def admitting(modality: str, engine: Any, load_token: Optional[str]) -> Any:
 def rejoin(
     modality: str, engine: Any, load_token: Optional[str], same: Callable[[Any, Any], bool]
 ) -> bool:
-    """Call under media_load_lock. True: ``same(key, state)`` holds for the resident, which now answers to this token."""
+    """Call under media_load_lock."""
     global _generation
     refuse_cancelled(modality, load_token)
     with _lock:

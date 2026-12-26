@@ -57770,7 +57770,6 @@ async def load_diffusion_model(
 
 
 def _reload_after_a_failed_render() -> None:
-    """The next load of the same model is a real one: it may be how the user repairs it."""
     from core.inference import media_load_ids
     media_load_ids.forget_key("diffusion")
 
