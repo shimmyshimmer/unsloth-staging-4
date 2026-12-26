@@ -1,7 +1,7 @@
-From 190e753e9fed5dfabddbaa33736c7dee30f2f1b5 Mon Sep 17 00:00:00 2001
+From d827244bc12529694c15ee71d247d03ffe4beb6c Mon Sep 17 00:00:00 2001
 From: Daniel Han <23090290+danielhanchen@users.noreply.github.com>
-Date: Sat, 26 Dec 2026 05:22:52 -0800
-Subject: [PATCH 03/14] Wait for a local server that is not ready when a turn
+Date: Sat, 26 Dec 2026 07:00:11 -0800
+Subject: [PATCH 03/15] Wait for a local server that is not ready when a turn
  starts
 
 ---
@@ -35,10 +35,10 @@ index d3c42739c5..a5fb9b7eaa 100644
              EventOutcome::ExecutionFinished(_) => self.handle_execution_finished(stream_kind),
              EventOutcome::ExecutionStarted(snapshot) => self.handle_execution_started(snapshot),
 diff --git a/mimir/crates/mimir-cli/src/llm/connection.rs b/mimir/crates/mimir-cli/src/llm/connection.rs
-index d036f0b56c..8e5fdc759c 100644
+index f201878ce0..11632ed846 100644
 --- a/mimir/crates/mimir-cli/src/llm/connection.rs
 +++ b/mimir/crates/mimir-cli/src/llm/connection.rs
-@@ -793,27 +793,15 @@ async fn read_local_context_window(
+@@ -795,27 +795,15 @@ async fn read_local_context_window(
      if !is_local_server(&provider.base_url) || !supports_live_model_listing(provider.api_format) {
          return None;
      }
@@ -70,8 +70,8 @@ index d036f0b56c..8e5fdc759c 100644
 +        let window = entry.and_then(|entry| entry.metadata.context_length);
          if window.is_some() {
              model.context_window = window;
-             session_config
-@@ -826,6 +814,14 @@ async fn read_local_context_window(
+             model.context_window_measured = true;
+@@ -829,6 +817,14 @@ async fn read_local_context_window(
          .model(model_id)
          .is_some_and(|model| model.context_window.is_some());
      (!known).then(|| {
@@ -86,7 +86,7 @@ index d036f0b56c..8e5fdc759c 100644
          format!(
              "{provider_id}/{model_id}: the server does not say how large its context window is, so long sessions are only compressed after it refuses a request. Set limit.context for this model in {}.",
              store.models_path().display()
-@@ -833,6 +829,68 @@ async fn read_local_context_window(
+@@ -836,6 +832,68 @@ async fn read_local_context_window(
      })
  }
  

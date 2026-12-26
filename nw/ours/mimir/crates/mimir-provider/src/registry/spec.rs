@@ -364,6 +364,8 @@ pub struct ModelSpec {
     pub api_format: Option<ApiFormat>,
     /// Context window in tokens.
     pub context_window: Option<u64>,
+    /// Whether the running server reported this window itself.
+    pub context_window_measured: bool,
     /// Maximum output tokens.
     pub max_output_tokens: Option<u32>,
     /// Input modalities when declared by metadata or configuration.
@@ -393,6 +395,7 @@ impl ModelSpec {
             catalog_model_id: None,
             api_format: None,
             context_window: None,
+            context_window_measured: false,
             max_output_tokens: None,
             input_modalities: None,
             capabilities: ProviderCapabilities {

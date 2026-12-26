@@ -159,6 +159,7 @@ impl MimirAgentBuilder {
         let models = vec![(
             mimir_provider::catalog::ModelDescriptor {
                 context_window: Some(provider.context_window(model_id)),
+                context_window_measured: false,
                 capabilities: provider.capabilities(model_id),
                 thinking_level_map,
                 thinking_toggle: false,

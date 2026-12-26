@@ -294,6 +294,19 @@ struct PromptSettings {
 #[derive(Debug, Clone)]
 struct ArtifactFilesystem {
     root: mimir_memory::contained_fs::ContainedDir,
+    /// Size and time of change of the saved outputs whose hash was right.
+    /// Every request names them, and reading each file again took longer the
+    /// more a run had saved.
+    checked: Arc<parking_lot::Mutex<HashMap<PathBuf, (u64, std::time::SystemTime)>>>,
+}
+
+impl ArtifactFilesystem {
+    fn new(root: mimir_memory::contained_fs::ContainedDir) -> Self {
+        Self {
+            root,
+            checked: Arc::default(),
+        }
+    }
 }
 
 /// Session-owned tool state and output storage, shared by model and plugin calls.
@@ -619,6 +632,11 @@ impl Agent {
         model: &str,
     ) -> mimir_types::Result<mimir_provider::catalog::CatalogModel> {
         self.model_runtime.resolve(model)
+    }
+
+    fn window(&self) -> context_analyzer::ContextWindow {
+        self.model_runtime
+            .window(self.model.model.as_deref().unwrap_or_default())
     }
 
     fn model_context_window(&self, model: &str) -> u64 {

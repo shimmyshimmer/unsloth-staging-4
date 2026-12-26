@@ -1,7 +1,7 @@
-From c5ab9385236077150d592b57b9c7946e3113d26a Mon Sep 17 00:00:00 2001
+From 4c26ac31820ca8d9879f342a61a67592d3ce87dc Mon Sep 17 00:00:00 2001
 From: Daniel Han <23090290+danielhanchen@users.noreply.github.com>
-Date: Sat, 26 Dec 2026 05:22:15 -0800
-Subject: [PATCH 01/14] Keep a request waiting while the server loads its model
+Date: Sat, 26 Dec 2026 07:00:07 -0800
+Subject: [PATCH 01/15] Keep a request waiting while the server loads its model
 
 ---
  .../mimir-agent/src/runner/model_turn.rs      | 10 +++++
@@ -11,10 +11,10 @@ Subject: [PATCH 01/14] Keep a request waiting while the server loads its model
  4 files changed, 99 insertions(+), 1 deletion(-)
 
 diff --git a/mimir/crates/mimir-agent/src/runner/model_turn.rs b/mimir/crates/mimir-agent/src/runner/model_turn.rs
-index 4d37500a50..4d606259e9 100644
+index 5c1b3d8f25..2339868f26 100644
 --- a/mimir/crates/mimir-agent/src/runner/model_turn.rs
 +++ b/mimir/crates/mimir-agent/src/runner/model_turn.rs
-@@ -422,6 +422,7 @@ struct ModelTurnState {
+@@ -443,6 +443,7 @@ struct ModelTurnState {
      context_window: u64,
      retry_count: u32,
      stream_retry_count: u32,
@@ -22,7 +22,7 @@ index 4d37500a50..4d606259e9 100644
      overflow_checkpoint_attempted: bool,
      empty_replies: u32,
  }
-@@ -662,6 +663,7 @@ async fn prepare_model_turn(
+@@ -693,6 +694,7 @@ async fn prepare_model_turn(
          context_window,
          retry_count: 0,
          stream_retry_count: 0,
@@ -30,7 +30,7 @@ index 4d37500a50..4d606259e9 100644
          overflow_checkpoint_attempted: false,
          empty_replies: 0,
      };
-@@ -1074,11 +1076,19 @@ async fn recover_failed_attempt(
+@@ -1108,11 +1110,19 @@ async fn recover_failed_attempt(
          .await?;
      }
  

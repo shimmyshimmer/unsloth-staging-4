@@ -332,13 +332,15 @@ fn terminal_candidate(
     context_window: u64,
 ) -> PreparedCandidate {
     if trigger == SessionCompactionTrigger::Automatic {
+        let calls = counts_calls(context_window, ActiveCut::Proactive);
         let candidate_chars = message_chars(
             std::iter::once(Message::user(
                 prepared.facts.render_for(trigger, prepared.kind),
             ))
             .chain(prepared.observation_messages.iter().cloned()),
+            calls,
         );
-        let current_chars = message_chars(current.model_messages.iter().cloned());
+        let current_chars = message_chars(current.model_messages.iter().cloned(), calls);
         if !checkpoint_reducing(
             candidate_chars,
             current_chars,
@@ -373,7 +375,8 @@ async fn prepare_active_checkpoint(
     let checkpoint_follow_ups = retained_follow_ups(carried);
     facts.merge_retained_follow_ups(&checkpoint_follow_ups);
     let started = Instant::now();
-    let current_chars = message_chars(snapshot.model_messages.iter().cloned());
+    let calls = counts_calls(context_window, cut);
+    let current_chars = message_chars(snapshot.model_messages.iter().cloned(), calls);
 
     // Only the newest complete tool round stays verbatim. The model has not
     // seen a new one yet, so it stays whatever its size: folded, it would be
@@ -419,6 +422,7 @@ async fn prepare_active_checkpoint(
         checkpoint_reducing(
             current_chars.saturating_sub(message_chars(
                 dropped.iter().map(ProjectedSessionEntry::message),
+                calls,
             )),
             current_chars,
             oversized_dropped_entry(&dropped),
@@ -483,6 +487,7 @@ async fn prepare_active_checkpoint(
             CheckpointKind::Active,
         )))
         .chain(observation_messages.iter().cloned()),
+        calls,
     );
     // Proactive mid-run cuts must clear the automatic projected-savings floor.
     // Overflow recovery
@@ -720,7 +725,7 @@ fn recent_round_fits(round: &[ProjectedSessionEntry], context_window: u64) -> bo
         .iter()
         .map(ProjectedSessionEntry::message)
         .collect::<Vec<_>>();
-    crate::context_analyzer::analyze_context(None, None, &messages).total_tokens
+    crate::context_analyzer::analyze_context(None, None, &messages, context_window).total_tokens
         <= context_window / ACTIVE_RECENT_ROUND_WINDOW_DIVISOR
 }
 
@@ -758,7 +763,8 @@ fn fit_checkpoint_budget(
     }
     let budget = context_window / ACTIVE_CHECKPOINT_WINDOW_DIVISOR;
     let mut kept =
-        crate::context_analyzer::analyze_context(None, None, observation_messages).total_tokens;
+        crate::context_analyzer::analyze_context(None, None, observation_messages, context_window)
+            .total_tokens;
     if kept >= budget {
         // The share cannot be met. The sections get half of it, or the list of
         // what was done would shrink to one row.
@@ -768,9 +774,13 @@ fn fit_checkpoint_budget(
         let rendered = Message::user(
             facts.render_for(SessionCompactionTrigger::Automatic, CheckpointKind::Active),
         );
-        let checkpoint =
-            crate::context_analyzer::analyze_context(None, None, std::slice::from_ref(&rendered))
-                .total_tokens;
+        let checkpoint = crate::context_analyzer::analyze_context(
+            None,
+            None,
+            std::slice::from_ref(&rendered),
+            context_window,
+        )
+        .total_tokens;
         if checkpoint.saturating_add(kept) <= budget {
             return;
         }
@@ -791,15 +801,23 @@ fn preserved_active_user_message(entry: &ProjectedSessionEntry) -> Option<Messag
         .then_some(message)
 }
 
-/// Characters the messages put into a request: their text and tool calls. A
-/// written file is all in the call, and its result is one line.
-fn message_chars(messages: impl IntoIterator<Item = Message>) -> usize {
+/// Whether the savings of a checkpoint count tool calls. A written file is all
+/// in the call, and its result is one line, so a small window or a refused
+/// request would see nothing to save. A large window keeps its start.
+const fn counts_calls(context_window: u64, cut: ActiveCut) -> bool {
+    crate::context_analyzer::is_small_window(context_window) || matches!(cut, ActiveCut::Refused)
+}
+
+/// Characters the messages put into a request: their text, and their tool
+/// calls when asked for.
+fn message_chars(messages: impl IntoIterator<Item = Message>, calls: bool) -> usize {
     messages
         .into_iter()
         .map(|message| {
-            let calls = message
-                .get_tool_call_blocks()
+            let calls = calls
+                .then(|| message.get_tool_call_blocks())
                 .into_iter()
+                .flatten()
                 .map(|block| match block {
                     mimir_types::ContentBlock::ToolCall {
                         arguments,
@@ -855,8 +873,9 @@ fn terminal_possible_savings(
     run: &TerminalRun,
     window: u64,
 ) -> bool {
-    let retained = message_chars(run.observation_messages.iter().cloned());
-    let current = message_chars(snapshot.model_messages.iter().cloned());
+    let calls = counts_calls(window, ActiveCut::Proactive);
+    let retained = message_chars(run.observation_messages.iter().cloned(), calls);
+    let current = message_chars(snapshot.model_messages.iter().cloned(), calls);
     let oversized = snapshot.projected_entries.iter().any(|entry| {
         let message = entry.message();
         !run.observation_messages.contains(&message)
@@ -908,8 +927,8 @@ impl HistoryProcessor {
         let snapshot = load_snapshot(memory, agent.session_id()).await?;
         let load = load_started.elapsed();
         if !crate::history_compression::checkpoint_input_pressure(
-            projected_prompt_tokens(&snapshot),
-            agent.model_context_window(agent.model.model.as_deref().unwrap_or_default()),
+            projected_prompt_tokens(&snapshot, agent.window()),
+            agent.window(),
         ) {
             return Ok(());
         }
@@ -919,11 +938,7 @@ impl HistoryProcessor {
             return Ok(());
         };
 
-        if !terminal_possible_savings(
-            &snapshot,
-            &terminal_run,
-            agent.model_context_window(agent.model.model.as_deref().unwrap_or_default()),
-        ) {
+        if !terminal_possible_savings(&snapshot, &terminal_run, agent.window().tokens) {
             tracing::debug!(target: "mimir_agent", reason = "insufficient_possible_savings", "checkpoint preparation skipped");
             return Ok(());
         }
@@ -974,11 +989,12 @@ impl HistoryProcessor {
             None,
             None,
             std::slice::from_ref(prospective_user_message),
+            agent.window(),
         )
         .total_tokens;
         if !crate::history_compression::checkpoint_input_pressure(
-            projected_prompt_tokens(&snapshot).saturating_add(prospective_tokens),
-            agent.model_context_window(agent.model.model.as_deref().unwrap_or_default()),
+            projected_prompt_tokens(&snapshot, agent.window()).saturating_add(prospective_tokens),
+            agent.window(),
         ) {
             return Ok(());
         }
@@ -1290,7 +1306,9 @@ impl HistoryProcessor {
             CompressionCancellation::new(cancel, cancel, &agent.runtime.cancel_token);
         cancellation.check()?;
         let before = load_snapshot(memory(agent)?, agent.session_id()).await?;
-        let before_tokens = projected_prompt_tokens(&before);
+        let context_window =
+            agent.model_context_window(agent.model.model.as_deref().unwrap_or_default());
+        let before_tokens = projected_prompt_tokens(&before, agent.window());
         // `terminal_candidate` only returns BelowFloor for automatic
         // checkpoints; manual compression forces the rewrite.
         let PreparedCandidate::Ready(prepared) = self
@@ -1329,9 +1347,7 @@ impl HistoryProcessor {
         )
         .await?;
 
-        let usage = projected_prompt_usage(&projection);
-        let context_window =
-            agent.model_context_window(agent.model.model.as_deref().unwrap_or_default());
+        let usage = projected_prompt_usage(&projection, agent.window());
         emit(
             &event_tx,
             &SessionEvent::Context(ContextEvent::Projection {
@@ -1341,7 +1357,7 @@ impl HistoryProcessor {
             }),
         );
         Ok(crate::HistoryCompressionOutcome::Applied {
-            used_prompt_tokens: projected_prompt_tokens(&projection),
+            used_prompt_tokens: projected_prompt_tokens(&projection, agent.window()),
             projection,
         })
     }
@@ -1501,7 +1517,7 @@ impl HistoryProcessor {
             return Ok(PreparedCandidate::NotEligible);
         };
         if trigger == SessionCompactionTrigger::Automatic
-            && !terminal_possible_savings(&snapshot, &terminal_run, context_window)
+            && !terminal_possible_savings(&snapshot, &terminal_run, agent.window().tokens)
         {
             tracing::debug!(target: "mimir_agent", reason = "insufficient_possible_savings", "checkpoint preparation skipped");
             return Ok(PreparedCandidate::BelowFloor(
@@ -1644,9 +1660,9 @@ fn finish_applied_checkpoint(
             execution: diagnostics.map(|value| value.execution.snapshot()),
         })),
     );
-    let usage = projected_prompt_usage(&projection);
     let context_window =
         agent.model_context_window(agent.model.model.as_deref().unwrap_or_default());
+    let usage = projected_prompt_usage(&projection, agent.window());
     emit(
         event_tx,
         &SessionEvent::Context(ContextEvent::Projection {
@@ -1664,12 +1680,19 @@ fn finish_applied_checkpoint(
 
 fn projected_prompt_usage(
     snapshot: &SessionProjectionSnapshot,
+    context_window: crate::context_analyzer::ContextWindow,
 ) -> crate::context_analyzer::PromptTokenUsage {
-    crate::context_analyzer::reconcile_projected_prompt_tokens(&snapshot.model_messages)
+    crate::context_analyzer::reconcile_projected_prompt_tokens(
+        &snapshot.model_messages,
+        context_window,
+    )
 }
 
-fn projected_prompt_tokens(snapshot: &SessionProjectionSnapshot) -> u64 {
-    projected_prompt_usage(snapshot).used_prompt_tokens
+fn projected_prompt_tokens(
+    snapshot: &SessionProjectionSnapshot,
+    context_window: crate::context_analyzer::ContextWindow,
+) -> u64 {
+    projected_prompt_usage(snapshot, context_window).used_prompt_tokens
 }
 
 fn checkpoint_eligible(
@@ -5057,19 +5080,22 @@ mod tests {
                 Message::tool_result(&call_id, "write_file", "Wrote the file", false),
             ));
         }
-        let (summary, _) = summary_capture(Duration::ZERO, "");
-        let prepared = prepare_active_checkpoint(
-            active_snapshot("written-files", entries),
-            &summary,
-            &test_cancellation(),
-            None,
-            ActiveCut::Proactive,
-            32_768,
-        )
-        .await
-        .expect("active checkpoint preparation should succeed")
-        .expect("folding eight written files clears the savings floor");
-        assert_eq!(prepared.source_boundary, "result-6");
+        // From 64k on the start of a checkpoint counts text alone.
+        for (window, boundary) in [(32_768, Some("result-6")), (131_072, None)] {
+            let (summary, _) = summary_capture(Duration::ZERO, "");
+            let prepared = prepare_active_checkpoint(
+                active_snapshot("written-files", entries.clone()),
+                &summary,
+                &test_cancellation(),
+                None,
+                ActiveCut::Proactive,
+                window,
+            )
+            .await
+            .expect("active checkpoint preparation should succeed");
+            let folded = prepared.map(|checkpoint| checkpoint.source_boundary);
+            assert_eq!(folded.as_deref(), boundary);
+        }
     }
 
     #[tokio::test]
@@ -6222,7 +6248,7 @@ mod tests {
     #[tokio::test]
     async fn early_image_round_prepares_reducing_checkpoint_with_recovery_artifact() {
         let (snapshot, artifact) = early_image_checkpoint_fixture();
-        let current_chars = message_chars(snapshot.model_messages.iter().cloned());
+        let current_chars = message_chars(snapshot.model_messages.iter().cloned(), false);
         let (summary, _) = summary_capture(Duration::ZERO, "image evidence retained");
 
         let prepared = prepare_active_checkpoint(
@@ -6247,6 +6273,7 @@ mod tests {
                 recovery_details.clone(),
             ))
             .chain(prepared.observation_messages.iter().cloned()),
+            false,
         );
 
         assert!(candidate_chars < current_chars);
@@ -6929,6 +6956,7 @@ mod tests {
                     SessionCompactionTrigger::Automatic,
                     CheckpointKind::Active,
                 ))],
+                32_768,
             )
             .total_tokens
         };
@@ -6938,7 +6966,8 @@ mod tests {
             "z".repeat(12_000),
             false,
         )];
-        let kept_tokens = crate::context_analyzer::analyze_context(None, None, &kept).total_tokens;
+        let kept_tokens =
+            crate::context_analyzer::analyze_context(None, None, &kept, 32_768).total_tokens;
         assert!(tokens(&facts) + kept_tokens > 32_768 / ACTIVE_CHECKPOINT_WINDOW_DIVISOR);
 
         fit_checkpoint_budget(&mut facts, &kept, 32_768);

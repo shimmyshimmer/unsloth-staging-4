@@ -351,10 +351,10 @@ pub(super) fn display_path(path: &Path, working_dir: &Path) -> String {
 /// The context band, when the window is known. Each band spans a tenth of
 /// the window, so this changes a handful of times per session.
 fn context_fact(agent: &Agent, messages: &[Message]) -> Option<String> {
-    let used =
-        crate::context_analyzer::reconcile_projected_prompt_tokens(messages).used_prompt_tokens;
-    let model = agent.model.model.as_deref().unwrap_or("claude-sonnet-4-6");
-    let context_window = agent.model_context_window(model);
+    let window = agent.window();
+    let context_window = window.tokens;
+    let used = crate::context_analyzer::reconcile_projected_prompt_tokens(messages, window)
+        .used_prompt_tokens;
     (used > 0 && context_window > 0).then(|| {
         let band = used.saturating_mul(10) / context_window * 10;
         format!("Context: about {band}% of the {context_window}-token window used")

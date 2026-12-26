@@ -1,0 +1,33 @@
+From 9750287b7a89f01e110c04dae75e54d1c4029989 Mon Sep 17 00:00:00 2001
+From: Daniel Han <23090290+danielhanchen@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 07:00:35 -0800
+Subject: [PATCH 14/15] Start faster with a server on this machine
+
+---
+ mimir/crates/mimir-provider/src/provider_http.rs | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/mimir/crates/mimir-provider/src/provider_http.rs b/mimir/crates/mimir-provider/src/provider_http.rs
+index f39b6c9fca..29be4687e4 100644
+--- a/mimir/crates/mimir-provider/src/provider_http.rs
++++ b/mimir/crates/mimir-provider/src/provider_http.rs
+@@ -17,10 +17,12 @@ use crate::STREAM_IDLE_TIMEOUT;
+ /// loopback, and leaving `NO_PROXY` unset is the common case.
+ pub(crate) fn client_for(base_url: &str) -> reqwest::Client {
+     if is_loopback_url(base_url) {
+-        reqwest::Client::builder()
+-            .no_proxy()
+-            .build()
+-            .expect("loopback provider HTTP client")
++        let mut builder = reqwest::Client::builder().no_proxy();
++        if base_url.trim().starts_with("http://") {
++            // Reading the system's certificates delays the start, and plain HTTP needs none.
++            builder = builder.tls_certs_only([]);
++        }
++        builder.build().expect("loopback provider HTTP client")
+     } else {
+         reqwest::Client::new()
+     }
+-- 
+2.98.0
+

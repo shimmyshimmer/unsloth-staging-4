@@ -247,6 +247,7 @@ impl Connection {
             id: model.clone(),
             name: Some(model),
             context_window: resolved.context_window(),
+            context_window_measured: resolved.model.context_window_measured,
             max_output_tokens: resolved.max_output_tokens(),
             capabilities: resolved.capabilities(),
             thinking_level_map: resolved.model.thinking_level_map.clone(),
@@ -524,6 +525,7 @@ pub async fn prepare_session_catalog<SAuth: BuildHasher>(
             id: row.model_id,
             name: row.model_name,
             context_window: resolved.context_window(),
+            context_window_measured: resolved.model.context_window_measured,
             max_output_tokens: resolved.max_output_tokens(),
             capabilities,
             thinking_level_map: resolved.model.thinking_level_map.clone(),
@@ -816,6 +818,7 @@ async fn read_local_context_window(
             .and_then(|entry| entry.metadata.context_length);
         if window.is_some() {
             model.context_window = window;
+            model.context_window_measured = true;
             session_config
                 .custom_providers
                 .insert(provider_id.to_string(), provider);
@@ -1125,6 +1128,10 @@ mod tests {
             let connection =
                 connection_for_saved_model("local", "m", &session, &credentials).unwrap();
             assert_eq!(connection.context_window(), window, "{entry}");
+            let measured = session.custom_providers["local"]
+                .model("m")
+                .is_some_and(|model| model.context_window_measured);
+            assert_eq!(measured, window > 0 && limit.is_none(), "{entry}");
         }
     }
 }

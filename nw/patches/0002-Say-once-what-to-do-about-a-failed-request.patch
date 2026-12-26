@@ -1,7 +1,7 @@
-From 737c81b7200069fac2da2e6ed35364d6949fac86 Mon Sep 17 00:00:00 2001
+From 3e138499ef612199c0ac47ff8f33f83388460e18 Mon Sep 17 00:00:00 2001
 From: Daniel Han <23090290+danielhanchen@users.noreply.github.com>
-Date: Sat, 26 Dec 2026 05:22:35 -0800
-Subject: [PATCH 02/14] Say once what to do about a failed request
+Date: Sat, 26 Dec 2026 07:00:09 -0800
+Subject: [PATCH 02/15] Say once what to do about a failed request
 
 ---
  .../src/app/agent_event/lifecycle.rs          |  14 +-
@@ -270,10 +270,10 @@ index 0000000000..ad60a90760
 +    }
 +}
 diff --git a/mimir/crates/mimir-cli/src/llm/connection.rs b/mimir/crates/mimir-cli/src/llm/connection.rs
-index f49e050a7e..d036f0b56c 100644
+index c159658d06..f201878ce0 100644
 --- a/mimir/crates/mimir-cli/src/llm/connection.rs
 +++ b/mimir/crates/mimir-cli/src/llm/connection.rs
-@@ -885,17 +885,17 @@ pub async fn fetch_models_detailed(draft: ConnectionDraft) -> Result<FetchedMode
+@@ -888,17 +888,17 @@ pub async fn fetch_models_detailed(draft: ConnectionDraft) -> Result<FetchedMode
      {
          match bounded_list_provider_models(&draft, &CancellationToken::new()).await {
              Ok(models) => return Ok(FetchedModels { models, live: true }),

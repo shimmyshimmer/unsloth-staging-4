@@ -34,7 +34,7 @@ pub(crate) fn open_artifact_filesystem(
     ensure_session_marker(&root, &file, session_id)?;
     root.ensure_still_named()?;
     drop(file);
-    Ok(ArtifactFilesystem { root })
+    Ok(ArtifactFilesystem::new(root))
 }
 
 #[derive(Clone, Copy)]
@@ -127,7 +127,10 @@ fn recovery_candidate(
     if !has_valid_recovery_markers(&root, session_id)? {
         return Ok(None);
     }
-    Ok(Some((session_id.to_string(), ArtifactFilesystem { root })))
+    Ok(Some((
+        session_id.to_string(),
+        ArtifactFilesystem::new(root),
+    )))
 }
 
 fn open_recovery_root(
@@ -219,6 +222,17 @@ pub struct RawOutputArtifact {
     pub publication_id: String,
 }
 
+impl RawOutputArtifact {
+    fn new(path: String, sha256: String, raw_output: &str) -> Self {
+        Self {
+            path,
+            sha256,
+            bytes: usize_to_u64(raw_output.len()),
+            publication_id: uuid::Uuid::new_v4().to_string(),
+        }
+    }
+}
+
 /// Deterministic shell facts retained independently from reduced prose.
 pub(crate) struct InFlightArtifact {
     _lifecycle_lock: std::fs::File,
@@ -239,12 +253,13 @@ pub(super) async fn write_raw_output_artifact(
     agent: &Agent,
     raw_output: &str,
 ) -> Option<RawOutputArtifact> {
-    write_raw_output_artifact_with_runtime(&agent.runtime.tools, raw_output).await
+    write_raw_output_artifact_with_runtime(&agent.runtime.tools, raw_output, true).await
 }
 
 pub(super) async fn write_raw_output_artifact_with_runtime(
     runtime: &ToolExecutionRuntime,
     raw_output: &str,
+    durable: bool,
 ) -> Option<RawOutputArtifact> {
     let filesystem = runtime.artifact_filesystem.as_ref()?;
     let _lifecycle = runtime.artifact_lifecycle.lock().await;
@@ -280,7 +295,9 @@ pub(super) async fn write_raw_output_artifact_with_runtime(
         return None;
     }
     let written = match inject_artifact_fault_runtime(runtime, ARTIFACT_FAULT_PUBLICATION_OPEN) {
-        Ok(()) => write_content_addressed_artifact_at_root(&filesystem.root, raw_output).await,
+        Ok(()) => {
+            write_content_addressed_artifact_at_root(&filesystem.root, raw_output, durable).await
+        }
         Err(error) => Err(error),
     };
     match written {
@@ -360,9 +377,12 @@ impl Drop for TemporaryArtifact {
     }
 }
 
+/// `durable` keeps the file through a power loss. Without it a torn file is only
+/// not named any more, as its hash is compared first.
 async fn write_content_addressed_artifact_at_root(
     artifact_dir: &ContainedDir,
     raw_output: &str,
+    durable: bool,
 ) -> std::io::Result<WrittenArtifact> {
     let sha256 = sha256_hex(raw_output.as_bytes());
     let prefix = sha256.get(..2).unwrap_or("00");
@@ -373,6 +393,16 @@ async fn write_content_addressed_artifact_at_root(
         .parent()
         .ok_or_else(|| artifact_path_error("artifact path has no parent"))?;
     artifact_dir.create_dir_all(parent)?;
+    if !durable {
+        let created = artifact_dir.metadata(relative)?.is_none();
+        if created || artifact_dir.read(relative)? != raw_output.as_bytes() {
+            artifact_dir.write_cache(relative, raw_output.as_bytes())?;
+        }
+        return Ok(WrittenArtifact {
+            artifact: RawOutputArtifact::new(relative_path, sha256, raw_output),
+            created,
+        });
+    }
     let temporary_path = parent.join(format!(".{sha256}.{}.tmp", uuid::Uuid::new_v4()));
     let temporary = TemporaryArtifact::new(artifact_dir, temporary_path.clone());
     let file = artifact_dir.create_new(&temporary_path)?;
@@ -401,12 +431,7 @@ async fn write_content_addressed_artifact_at_root(
     }
 
     Ok(WrittenArtifact {
-        artifact: RawOutputArtifact {
-            path: relative_path,
-            sha256,
-            bytes: usize_to_u64(raw_output.len()),
-            publication_id: uuid::Uuid::new_v4().to_string(),
-        },
+        artifact: RawOutputArtifact::new(relative_path, sha256, raw_output),
         created,
     })
 }
@@ -441,14 +466,32 @@ pub(super) fn checkpoint_artifacts_from_details(
 /// Starts the line that names the file with the whole output.
 pub(super) const SAVED_OUTPUT_HINT: &str = "The whole output is in `";
 
-pub(super) fn runtime_artifact_hint_at_root(
-    root: &ContainedDir,
+pub(super) fn runtime_artifact_hint(
+    filesystem: &ArtifactFilesystem,
     artifact: &RawOutputArtifact,
 ) -> Option<String> {
-    let verified = verified_artifact(root, artifact)?;
+    let relative = canonical_artifact_relative_path(artifact)?;
+    let root = &filesystem.root;
+    // Only compared with the stamp of a file that was read through the root, so
+    // a plain look at the path is enough.
+    let path = root.display_path().join(relative);
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    let stamp = metadata
+        .modified()
+        .ok()
+        .map(|modified| (metadata.len(), modified));
+    if stamp.is_none() || filesystem.checked.lock().get(relative) != stamp.as_ref() {
+        verified_artifact(root, artifact)?;
+        if let Some(stamp) = stamp {
+            filesystem
+                .checked
+                .lock()
+                .insert(relative.to_path_buf(), stamp);
+        }
+    }
     Some(format!(
         "{SAVED_OUTPUT_HINT}{}`. To find the lines you need, use `search_contents_by_grep` with this file as `path`, or `read_file` with a line range.",
-        verified.path.display()
+        path.display()
     ))
 }
 

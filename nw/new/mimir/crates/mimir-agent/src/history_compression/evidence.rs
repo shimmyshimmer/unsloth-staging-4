@@ -14,7 +14,7 @@ use crate::ToolOutputProjection;
 
 pub(super) const EVIDENCE_HEADING: &str = "DONE SO FAR";
 const EVIDENCE_NOTE: &str = "Calls already made, oldest first. Of a result that is no longer shown, only the lines quoted here are left. A file can be read again and a command run again.\n";
-const MAX_EVIDENCE_CHARS: usize = 32_000;
+const MAX_EVIDENCE_CHARS: usize = 16_384;
 const LINE_CHARS: usize = 320;
 const SOURCE_CHARS: usize = 160;
 const LINES_PER_RESULT: usize = 8;
@@ -49,12 +49,35 @@ impl Folded {
     }
 }
 
-/// A sixteenth of the window at four characters per token.
-fn evidence_budget(context_window: u64) -> usize {
-    usize::try_from(context_window / 4)
-        .ok()
-        .filter(|chars| *chars > 0)
-        .map_or(MAX_EVIDENCE_CHARS, |chars| chars.min(MAX_EVIDENCE_CHARS))
+/// The room for the quotes: a sixteenth of the window at four characters per
+/// token, and no more than at 64k, as they stay in every request from then on.
+#[derive(Clone, Copy)]
+struct Room {
+    chars: usize,
+    /// A table of numbers takes a token for every digit.
+    digits_as_tokens: bool,
+}
+
+impl Room {
+    fn of(context_window: u64) -> Self {
+        let small = crate::context_analyzer::is_small_window(context_window);
+        Self {
+            chars: usize::try_from(context_window / 4)
+                .ok()
+                .filter(|_| small)
+                .unwrap_or(MAX_EVIDENCE_CHARS),
+            digits_as_tokens: !small,
+        }
+    }
+
+    fn cost(self, text: &str) -> usize {
+        let digits = if self.digits_as_tokens {
+            text.bytes().filter(u8::is_ascii_digit).count()
+        } else {
+            0
+        };
+        text.chars().count() + 3 * digits
+    }
 }
 
 /// Lists the calls so far, with lines of every result that `kept` no longer
@@ -70,9 +93,10 @@ pub(super) fn render_evidence(
     if folded.iter().all(|result| result.shown) {
         return String::new();
     }
-    let chosen = choose_lines(&folded, requests, evidence_budget(context_window));
+    let room = Room::of(context_window);
+    let chosen = choose_lines(&folded, requests, room);
     let mut output = String::new();
-    let notices = missing_lines(&folded, &chosen, evidence_budget(context_window));
+    let notices = missing_lines(&folded, &chosen, room);
     let mut listed = folded.iter().zip(chosen).zip(notices).collect::<Vec<_>>();
     listed.sort_by_key(|((result, _), _)| result.first);
     for ((result, picked), notice) in listed {
@@ -99,7 +123,7 @@ pub(super) fn render_evidence(
 /// How many lines of each result are gone: without it the rows still shown were
 /// taken for all of them. A few are not worth a line. Quoted lines take the room
 /// first, then the newest results.
-fn missing_lines(folded: &[Folded], chosen: &[Option<Vec<usize>>], budget: usize) -> Vec<String> {
+fn missing_lines(folded: &[Folded], chosen: &[Option<Vec<usize>>], limit: Room) -> Vec<String> {
     let used = folded
         .iter()
         .zip(chosen)
@@ -107,11 +131,11 @@ fn missing_lines(folded: &[Folded], chosen: &[Option<Vec<usize>>], budget: usize
             let quoted = picked
                 .as_ref()?
                 .iter()
-                .map(|line| result.lines[*line].chars().count() + 5);
-            Some(result.label().chars().count() + 3 + quoted.sum::<usize>())
+                .map(|line| limit.cost(&result.lines[*line]) + 5);
+            Some(limit.cost(&result.label()) + 3 + quoted.sum::<usize>())
         })
         .sum::<usize>();
-    let mut room = budget.saturating_sub(used);
+    let mut room = limit.chars.saturating_sub(used);
     let mut notices = vec![String::new(); folded.len()];
     for (index, picked) in chosen.iter().enumerate().rev() {
         let missing = picked
@@ -245,17 +269,14 @@ fn kept_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
 /// take turns: lines that share words with the user's requests, best first, the
 /// first and the last line, and at the end asked rows of a table, whose rows
 /// all read alike.
-fn choose_lines(
-    folded: &[Folded],
-    requests: &[String],
-    mut budget: usize,
-) -> Vec<Option<Vec<usize>>> {
+fn choose_lines(folded: &[Folded], requests: &[String], limit: Room) -> Vec<Option<Vec<usize>>> {
+    let mut budget = limit.chars;
     let mut names = budget / 2;
     let mut chosen = folded
         .iter()
         .rev()
         .map(|result| {
-            let cost = result.label().chars().count() + 3;
+            let cost = limit.cost(&result.label()) + 3;
             let fits = cost <= names;
             if fits {
                 names -= cost;
@@ -266,13 +287,15 @@ fn choose_lines(
         .collect::<Vec<Option<Vec<usize>>>>();
     chosen.reverse();
 
-    let asked = requests
-        .iter()
-        .flat_map(|text| words(text))
-        .collect::<HashSet<_>>();
-    let mut uses = HashMap::<String, usize>::new();
+    let mut asked = HashSet::<String>::new();
+    for text in requests {
+        each_word(text, |word| {
+            asked.insert(word.to_string());
+        });
+    }
+    let mut uses = HashMap::<&str, usize>::new();
     // The newest result with a line, and the files or commands that show it.
-    let mut holders = HashMap::<&str, (usize, HashSet<&str>)>::new();
+    let mut holders = HashMap::<&str, (usize, Vec<&str>)>::new();
     let mut total = 0usize;
     let shared = folded
         .iter()
@@ -281,24 +304,34 @@ fn choose_lines(
             for line in &result.lines {
                 let (newest, sources) = holders.entry(line).or_default();
                 *newest = index;
-                sources.insert(result.path.as_ref().unwrap_or(&result.source));
+                let source = result.path.as_deref().unwrap_or(&result.source);
+                // More than this many are all the same to `own`.
+                if sources.len() <= COMMON_SOURCES && !sources.contains(&source) {
+                    sources.push(source);
+                }
             }
             result
                 .lines
                 .iter()
                 .map(|line| {
                     total += 1;
-                    let mut shared = words(line);
-                    shared.retain(|word| asked.contains(word));
+                    let mut shared = Vec::new();
+                    each_word(line, |word| {
+                        if let Some(word) = asked.get(word)
+                            && !shared.contains(&word.as_str())
+                        {
+                            shared.push(word.as_str());
+                        }
+                    });
                     for word in &shared {
-                        *uses.entry(word.clone()).or_default() += 1;
+                        *uses.entry(*word).or_default() += 1;
                     }
                     shared
                 })
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
-    let weight = |word: &String| {
+    let weight = |word: &&str| {
         let uses = uses[word];
         if uses > 3 && uses * COMMON_SHARE > total {
             return 0;
@@ -350,7 +383,7 @@ fn choose_lines(
         (*turn, std::cmp::Reverse(*score), std::cmp::Reverse(*index))
     });
     for (_, _, index, line) in candidates {
-        let cost = folded[index].lines[line].chars().count() + 5;
+        let cost = limit.cost(&folded[index].lines[line]) + 5;
         let picked = chosen[index]
             .as_mut()
             .expect("only named results have candidates");
@@ -380,23 +413,30 @@ fn shape(line: &str) -> String {
     shape
 }
 
-/// Distinct lower-case words and numbers; scripts without spaces give pairs of
-/// characters.
-fn words(text: &str) -> HashSet<String> {
-    let mut found = HashSet::new();
+/// Calls `found` with every word and number in lower case; scripts without
+/// spaces give pairs of characters. One buffer serves all words, as this runs
+/// over the whole history.
+fn each_word(text: &str, mut found: impl FnMut(&str)) {
+    let mut word = String::new();
     for run in text.split(|ch: char| !ch.is_alphanumeric()) {
-        let run = run.to_lowercase();
-        let chars = run.chars().collect::<Vec<_>>();
-        if chars
-            .iter()
-            .any(|ch| ('\u{2E80}'..='\u{D7FF}').contains(ch))
+        word.clear();
+        word.extend(run.chars().flat_map(char::to_lowercase));
+        if word
+            .chars()
+            .any(|ch| ('\u{2E80}'..='\u{D7FF}').contains(&ch))
         {
-            found.extend(chars.windows(2).map(|pair| pair.iter().collect::<String>()));
-        } else if chars.len() > 1 {
-            found.insert(run);
+            let starts = word
+                .char_indices()
+                .map(|(start, _)| start)
+                .chain([word.len()])
+                .collect::<Vec<_>>();
+            for pair in starts.windows(3) {
+                found(&word[pair[0]..pair[2]]);
+            }
+        } else if word.chars().nth(1).is_some() {
+            found(&word);
         }
     }
-    found
 }
 
 #[cfg(test)]
@@ -548,6 +588,24 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_large_window_quotes_no_more_than_64k_would() {
+        // Rows of digits take about a token per character.
+        let rows = (0..200)
+            .map(|row| format!("report {row}: {}", "1234567890".repeat(8)))
+            .collect::<Vec<_>>();
+        let originals = (0..40)
+            .map(|index| read(index, &rows.join(&format!(" {index}\n"))))
+            .collect::<Vec<_>>();
+        let requests = ["Read every report.".to_string()];
+        for window in [65_536, 1_048_576] {
+            let text = render_evidence(&originals, &[], &requests, window);
+            let digits = text.bytes().filter(u8::is_ascii_digit).count();
+            let tokens = digits + (text.len() - digits) / 4;
+            assert!((2_000..4_400).contains(&tokens), "{tokens}");
+        }
+    }
+
+    #[test]
     fn asked_lines_of_every_folded_result_stay_word_for_word() {
         let originals = reports(40);
         let kept = [Message::tool_result("call-39", "shell", "", false)];
@@ -560,7 +618,7 @@ pub(super) mod tests {
             assert!(text.contains(&line), "{line} in {text}");
         }
         assert!(text.ends_with("- shell: cat report_39.txt (result shown below)\n"));
-        assert!(text.chars().count() <= evidence_budget(16_384) + 400);
+        assert!(text.chars().count() <= Room::of(16_384).chars + 400);
     }
 
     #[test]
@@ -577,7 +635,7 @@ pub(super) mod tests {
         // Quoted lines and names take the room first.
         let text = render_evidence(&reports(40), &[], &asked, 8_192);
         assert!(text.contains("The code of report 39 is"), "{text}");
-        assert!(text.chars().count() <= evidence_budget(8_192) + 400);
+        assert!(text.chars().count() <= Room::of(8_192).chars + 400);
     }
 
     #[test]

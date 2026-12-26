@@ -1,7 +1,7 @@
-From 888510d8b997a6654f5844e6ff704788d2572805 Mon Sep 17 00:00:00 2001
+From 7b5e8a2d83cbcfa2a010852a87a693d97a98389a Mon Sep 17 00:00:00 2001
 From: Daniel Han <23090290+danielhanchen@users.noreply.github.com>
-Date: Sat, 26 Dec 2026 05:24:23 -0800
-Subject: [PATCH 11/14] Say that a turn waits for the model and why it
+Date: Sat, 26 Dec 2026 07:00:28 -0800
+Subject: [PATCH 11/15] Say that a turn waits for the model and why it
  compresses
 
 ---

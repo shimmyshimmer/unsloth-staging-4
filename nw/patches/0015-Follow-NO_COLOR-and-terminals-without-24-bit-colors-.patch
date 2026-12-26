@@ -1,7 +1,7 @@
-From 65853ab760bfcd1ef2c954692370dfd46840bdd2 Mon Sep 17 00:00:00 2001
+From 7ea631dd62018c5a79f10ff5934d3da603614b06 Mon Sep 17 00:00:00 2001
 From: Daniel Han <23090290+danielhanchen@users.noreply.github.com>
-Date: Sat, 26 Dec 2026 05:24:46 -0800
-Subject: [PATCH 14/14] Follow NO_COLOR and terminals without 24-bit colors
+Date: Sat, 26 Dec 2026 07:00:37 -0800
+Subject: [PATCH 15/15] Follow NO_COLOR and terminals without 24-bit colors
  [skip ci]
 
 ---

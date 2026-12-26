@@ -67,6 +67,7 @@ impl SummaryRuntime {
             id: model.to_string(),
             name: None,
             context_window: Some(provider.context_window(model)),
+            context_window_measured: false,
             max_output_tokens,
             capabilities: provider.capabilities(model),
             thinking_level_map: None,

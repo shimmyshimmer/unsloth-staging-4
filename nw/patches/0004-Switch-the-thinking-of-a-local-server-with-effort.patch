@@ -1,21 +1,21 @@
-From 01ff336f7cb84ae481c76061c467f6fba7d170f9 Mon Sep 17 00:00:00 2001
+From 335958321da78d2db9b53da30df5147b45db8f9d Mon Sep 17 00:00:00 2001
 From: Daniel Han <23090290+danielhanchen@users.noreply.github.com>
-Date: Sat, 26 Dec 2026 05:23:06 -0800
-Subject: [PATCH 04/14] Switch the thinking of a local server with /effort
+Date: Sat, 26 Dec 2026 07:00:14 -0800
+Subject: [PATCH 04/15] Switch the thinking of a local server with /effort
 
 ---
- mimir/crates/mimir-cli/src/app/prompt_flow.rs | 41 ++++++++++++---
+ mimir/crates/mimir-cli/src/app/prompt_flow.rs | 41 +++++++++++---
  .../crates/mimir-cli/src/app/session_flow.rs  |  6 +++
  mimir/crates/mimir-cli/src/config/mod.rs      |  3 ++
  mimir/crates/mimir-cli/src/config/settings.rs |  1 +
- mimir/crates/mimir-cli/src/llm/connection.rs  | 51 +++++++++++++++++--
+ mimir/crates/mimir-cli/src/llm/connection.rs  | 53 +++++++++++++++++--
  mimir/crates/mimir-cli/src/session/paths.rs   | 11 ++++
- .../mimir-cli/tests/tui_cli/journeys.rs       | 34 ++++++++++++-
+ .../mimir-cli/tests/tui_cli/journeys.rs       | 34 +++++++++++-
  mimir/crates/mimir-provider/src/discovery.rs  | 10 ++++
  mimir/crates/mimir-provider/src/openai.rs     | 31 +++++++----
- .../mimir-provider/src/openai/request.rs      | 32 ++++++++++++
+ .../mimir-provider/src/openai/request.rs      | 32 +++++++++++
  .../mimir-provider/src/provider_http.rs       |  2 +-
- 11 files changed, 199 insertions(+), 23 deletions(-)
+ 11 files changed, 200 insertions(+), 24 deletions(-)
 
 diff --git a/mimir/crates/mimir-cli/src/app/prompt_flow.rs b/mimir/crates/mimir-cli/src/app/prompt_flow.rs
 index d9dcf74630..7eeef72de3 100644
@@ -148,15 +148,16 @@ index 517ba2184d..aca468f4e8 100644
      if let Some(default_provider) = value.get("defaultProvider") {
          settings.default_provider = non_empty_string(default_provider);
 diff --git a/mimir/crates/mimir-cli/src/llm/connection.rs b/mimir/crates/mimir-cli/src/llm/connection.rs
-index 8e5fdc759c..03fed04e35 100644
+index 11632ed846..7b38c5c533 100644
 --- a/mimir/crates/mimir-cli/src/llm/connection.rs
 +++ b/mimir/crates/mimir-cli/src/llm/connection.rs
-@@ -802,11 +802,25 @@ async fn read_local_context_window(
+@@ -804,12 +804,26 @@ async fn read_local_context_window(
          let wire_id = model.api_model_id.as_deref().unwrap_or(&model.id);
          let entry = listed_model(&listed, wire_id);
          let window = entry.and_then(|entry| entry.metadata.context_length);
 -        if window.is_some() {
 -            model.context_window = window;
+-            model.context_window_measured = true;
 +        if entry.and_then(|entry| entry.metadata.thinking_switch) == Some(true)
 +            && !model.thinking_toggle
 +            && model.thinking_level_map.is_none()
@@ -170,6 +171,7 @@ index 8e5fdc759c..03fed04e35 100644
 +        if window.is_some() || model.thinking_toggle {
 +            if window.is_some() {
 +                model.context_window = window;
++                model.context_window_measured = true;
 +            }
              session_config
                  .custom_providers
@@ -180,7 +182,7 @@ index 8e5fdc759c..03fed04e35 100644
              return None;
          }
      }
-@@ -829,6 +843,35 @@ async fn read_local_context_window(
+@@ -832,6 +846,35 @@ async fn read_local_context_window(
      })
  }
  
@@ -216,7 +218,7 @@ index 8e5fdc759c..03fed04e35 100644
  fn listed_model<'a>(listed: &'a [DiscoveredModel], wire_id: &str) -> Option<&'a DiscoveredModel> {
      listed
          .iter()
-@@ -892,7 +935,7 @@ pub(crate) async fn ask_local_server(
+@@ -895,7 +938,7 @@ pub(crate) async fn ask_local_server(
  }
  
  /// Whether `base_url` names this machine or its private network.

@@ -1380,6 +1380,9 @@ fn read_terminal_head_and_tail(
 }
 
 fn normalize_terminal_output(text: &str) -> String {
+    if !text.contains(['\u{1b}', '\r']) {
+        return text.to_string();
+    }
     let mut output = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {

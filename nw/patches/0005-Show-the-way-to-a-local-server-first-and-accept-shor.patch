@@ -1,7 +1,7 @@
-From 1e49f7829737486fe0f6f7319202ee0aabc29ab9 Mon Sep 17 00:00:00 2001
+From f0d948dab01ef9af367fcb560a243ed4bc48b039 Mon Sep 17 00:00:00 2001
 From: Daniel Han <23090290+danielhanchen@users.noreply.github.com>
-Date: Sat, 26 Dec 2026 05:23:21 -0800
-Subject: [PATCH 05/14] Show the way to a local server first and accept short
+Date: Sat, 26 Dec 2026 07:00:16 -0800
+Subject: [PATCH 05/15] Show the way to a local server first and accept short
  addresses
 
 ---
@@ -237,7 +237,7 @@ index a3f26c7d54..a7df82bb03 100644
      fn local_servers_report_the_context_they_run_with() {
          for (entry, expected) in [
 diff --git a/mimir/crates/mimir-provider/src/registry/spec.rs b/mimir/crates/mimir-provider/src/registry/spec.rs
-index f6e3d7a183..593b0db8bd 100644
+index 8e9ad5a07d..9cac2925c4 100644
 --- a/mimir/crates/mimir-provider/src/registry/spec.rs
 +++ b/mimir/crates/mimir-provider/src/registry/spec.rs
 @@ -27,7 +27,8 @@ pub enum ApiFormat {
@@ -274,7 +274,7 @@ index f6e3d7a183..593b0db8bd 100644
  }
  
  impl ApiFormat {
-@@ -627,3 +636,25 @@ fn extract_host_port(api_base: &str) -> Option<String> {
+@@ -630,3 +639,25 @@ fn extract_host_port(api_base: &str) -> Option<String> {
          Some(format!("{authority}:{port}"))
      }
  }

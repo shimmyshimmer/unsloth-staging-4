@@ -1,7 +1,7 @@
-From 27cdd57e15d98a1d01abd74413a39d3f77cbd501 Mon Sep 17 00:00:00 2001
+From 6e9bd4651bf92f2299b873162c1939d6453c5a6c Mon Sep 17 00:00:00 2001
 From: Daniel Han <23090290+danielhanchen@users.noreply.github.com>
-Date: Sat, 26 Dec 2026 05:24:38 -0800
-Subject: [PATCH 13/14] Do not leave tasks in progress when the turn is over
+Date: Sat, 26 Dec 2026 07:00:33 -0800
+Subject: [PATCH 13/15] Do not leave tasks in progress when the turn is over
 
 ---
  mimir/crates/mimir-cli/src/state/app_state.rs |  3 ++

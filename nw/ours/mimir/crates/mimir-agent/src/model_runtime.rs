@@ -63,6 +63,13 @@ impl ModelRuntime {
             .unwrap_or_default()
     }
 
+    /// The window with its source, for what decides when history is compacted.
+    pub(crate) fn window(&self, qualified_model: &str) -> crate::context_analyzer::ContextWindow {
+        self.resolve(qualified_model)
+            .map(|model| crate::context_analyzer::ContextWindow::of(&model.model))
+            .unwrap_or_default()
+    }
+
     pub(crate) fn capabilities(&self, qualified_model: &str) -> ProviderCapabilities {
         self.resolve(qualified_model)
             .ok()

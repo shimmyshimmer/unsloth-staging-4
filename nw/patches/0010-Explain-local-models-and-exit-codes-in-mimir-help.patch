@@ -1,7 +1,7 @@
-From 289e9b3d0cd045cfe93baccb30f0869f7721c5d0 Mon Sep 17 00:00:00 2001
+From 5f25172900e14dc36e9e1f9ecb33ce22c295da53 Mon Sep 17 00:00:00 2001
 From: Daniel Han <23090290+danielhanchen@users.noreply.github.com>
-Date: Sat, 26 Dec 2026 05:24:14 -0800
-Subject: [PATCH 10/14] Explain local models and exit codes in mimir --help
+Date: Sat, 26 Dec 2026 07:00:26 -0800
+Subject: [PATCH 10/15] Explain local models and exit codes in mimir --help
 
 ---
  mimir/crates/mimir-cli/src/headless/args.rs | 91 ++++++++++++++-------
