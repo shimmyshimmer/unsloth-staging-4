@@ -282,22 +282,26 @@ async fn run_prepared_headless(
         }
         Ok(())
     } else {
-        validate_terminal_state(&state)
-            .map_err(|error| with_next_step(&error.to_string(), &session, &connection))
+        with_next_step(validate_terminal_state(&state), &session, &connection)
     }
 }
 
 fn with_next_step(
-    error: &str,
+    result: Result<()>,
     session: &SessionConfig,
     connection: &Connection,
-) -> color_eyre::Report {
-    let registry = crate::llm::connection::registry_for_session(session);
-    let base_url = registry
-        .provider(connection.provider_id())
-        .map(|provider| provider.base_url.as_str());
-    crate::llm::advice::next_step(error, base_url)
-        .map_or_else(|| eyre!("{error}"), |step| eyre!("{error}\n{step}"))
+) -> Result<()> {
+    result.map_err(|error| {
+        let registry = crate::llm::connection::registry_for_session(session);
+        let base_url = registry
+            .provider(connection.provider_id())
+            .map(|provider| provider.base_url.as_str());
+        if let Some(step) = crate::llm::advice::next_step(&error.to_string(), base_url) {
+            eyre!("{error}\n{step}")
+        } else {
+            error
+        }
+    })
 }
 
 fn write_headless_command_display(
