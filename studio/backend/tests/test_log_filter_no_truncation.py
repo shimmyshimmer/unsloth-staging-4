@@ -119,10 +119,11 @@ class TestNativePathLeaseRedactionStillWorks:
             assert _run({"event": url})["event"] == expected
             assert _redact_record(url.encode()) == expected
             assert json.loads(_redact_record(json.dumps(url).encode())) == expected
-        error = "Client error for url 'https://user:s3',cret@host/v1'"
-        assert (
-            _run({"event": error})["event"] == "Client error for url 'https://<redacted>@host/v1'"
-        )
+        for password in ("s3',cret", "123',token=private42", "123',secret=private42"):
+            error = f"Client error for url 'https://user:{password}@host/v1'"
+            expected = "Client error for url 'https://<redacted>@host/v1'"
+            assert _run({"event": error})["event"] == expected
+            assert json.loads(_redact_record(json.dumps(error).encode())) == expected
         plain = "Client(url='http://host:8000',api_key=front@remaining123)"
         assert _run({"event": plain})["event"] == plain
         assert "remaining123" not in _redact_record(plain.encode())

@@ -14,6 +14,7 @@ _RAW_PASSWORD = r"(?!\[)[^/\s:@?#]*:(?!\d*[?#])[^/\s@]+"
 _URL_LOGIN = re.compile(
     rf"""((?:(?<!\\)\\*['"][\w+.-]+)?://)((?:[^/\s?#]+|{_RAW_PASSWORD})@)([^/\s?#@,;|&'"\\}}\]]*)"""
 )
+_URL_END_QUOTE = re.compile(r"""[^\s'",@)]*'""")
 
 
 def _mask_login(
@@ -26,6 +27,13 @@ def _mask_login(
     # Inside JSON, a password's escaped quote cannot close its enclosing string.
     opener = prefix if prefix != "://" else '"'
     field = next((m for m in _FIELD_END.finditer(value) if opener.startswith(m[1])), None)
+    if (
+        field
+        and field[1] == "'"
+        and "'" not in value[field.end() :]
+        and _URL_END_QUOTE.match(match.string, match.end())
+    ):
+        field = None
     # Bare host:port,key=value@text can also be a single login. Mask both readings.
     if (
         field
