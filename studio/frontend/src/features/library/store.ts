@@ -39,6 +39,11 @@ interface LibraryState {
   error: string | null;
   refresh: () => Promise<void>;
   patchItem: (id: string, patch: ItemPatch) => Promise<void>;
+  patchMedia: (
+    ids: readonly string[],
+    patch: { archived?: boolean; orderAt?: number },
+    request: () => Promise<void>,
+  ) => Promise<void>;
   removeItem: (id: string, fingerprint: string | undefined) => Promise<void>;
   markOpened: (id: string) => void;
   upload: (batch: LibraryUploadBatch, folderId: string | null) => Promise<string[]>;
@@ -188,6 +193,23 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
         }),
         () => updateLibraryItem(id, patch).finally(star?.settle),
         star?.undo,
+      );
+    },
+    patchMedia: (ids, { archived, ...media }, request) => {
+      const changed = new Set(ids);
+      return optimistic(
+        (state) => ({
+          items: state.items.map((item) =>
+            changed.has(item.id)
+              ? {
+                  ...item,
+                  archived: archived ?? item.archived,
+                  media: item.media && { ...item.media, ...media },
+                }
+              : item,
+          ),
+        }),
+        request,
       );
     },
     // A refresh since the confirmation opened may list a replacement file.

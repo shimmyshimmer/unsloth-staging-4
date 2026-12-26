@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+import { X } from "lucide-react";
+
+import { Button } from "@/components/ui/button";
+import { Spinner } from "@/components/ui/spinner";
+import { COMPOSER_QUEUE } from "@/features/create";
+
+import type { MoreClip } from "./more-clips";
+import { queuedVideoLabel } from "./video-queue";
+
+export function VideoQueuePanel({
+  clips,
+  onCancel,
+  onCancelAll,
+}: {
+  clips: MoreClip[];
+  onCancel: (clip: MoreClip) => void;
+  onCancelAll: () => void;
+}) {
+  if (clips.length === 0) return null;
+  const waiting = clips.filter((clip) => clip.status === "waiting").length;
+  return (
+    <div className={COMPOSER_QUEUE} data-testid="video-queue-panel">
+      <div className="flex items-center justify-between py-1.5 pl-2.5 pr-1">
+        <span className="font-medium">
+          {waiting > 0 ? `Queue · ${waiting} waiting` : `${clips.length} more in progress`}
+        </span>
+        <Button variant="ghost" size="sm" className="px-3 text-ui-12 text-muted-foreground" onClick={onCancelAll}>
+          {clips.length > 1 ? `Cancel all ${clips.length}` : "Cancel"}
+        </Button>
+      </div>
+      <ol className="hover-scrollbar max-h-40 overflow-y-auto">
+        {clips.map((clip) => {
+          const label = clip.status === "rendering" ? "Stop this clip" : "Remove from queue";
+          return (
+            <li key={clip.videoId} className="flex items-center gap-2.5 rounded-xl px-2.5 py-1.5 hover:bg-wash-5" data-status={clip.status}>
+              <span className="flex w-4 shrink-0 justify-center text-muted-foreground">
+                {clip.status === "rendering" ? <Spinner className="size-3" /> : (clip.position ?? "·")}
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="truncate" title={clip.prompt ?? undefined}>
+                  {clip.prompt || "Untitled clip"}
+                </div>
+                <div className="text-ui-12 text-muted-foreground tabular-nums">
+                  {clip.stopping ? "Stopping…" : clip.status === "rendering" ? "Rendering" : queuedVideoLabel(clip.position, clip.etaSeconds)}
+                </div>
+              </div>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="size-7 shrink-0 text-muted-foreground"
+                aria-label={label}
+                title={label}
+                disabled={clip.stopping}
+                onClick={() => onCancel(clip)}
+              >
+                <X className="size-3.5" />
+              </Button>
+            </li>
+          );
+        })}
+      </ol>
+    </div>
+  );
+}

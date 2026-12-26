@@ -26,6 +26,8 @@ export interface HardwareInfo {
     vramFreeGb: number | null;
     gpus: GpuDevice[];
     torch: string | null;
+    /** The backend looked and found no PyTorch; an answer without versions says nothing. */
+    torchMissing: boolean;
     cuda: string | null;
     rocm: string | null;
     xpu: string | null;
@@ -47,6 +49,7 @@ export interface HardwareInfo {
     videoUnsupportedMessage: string | null;
     // True when only Developer mode admitted a CPU-only host for video.
     videoCpuExperimental: boolean;
+    videoNativeOnly: boolean;
     loaded: boolean;
 }
 
@@ -56,6 +59,7 @@ const DEFAULT: HardwareInfo = {
     vramFreeGb: null,
     gpus: [],
     torch: null,
+    torchMissing: false,
     cuda: null,
     rocm: null,
     xpu: null,
@@ -73,6 +77,7 @@ const DEFAULT: HardwareInfo = {
     videoUnsupportedReason: null,
     videoUnsupportedMessage: null,
     videoCpuExperimental: false,
+    videoNativeOnly: false,
     loaded: false,
 };
 
@@ -122,6 +127,7 @@ async function fetchOnce(): Promise<HardwareInfo> {
                     }))
                     : [],
                 torch: data?.versions?.torch ?? null,
+                torchMissing: data?.versions?.torch === null,
                 cuda: data?.versions?.cuda ?? null,
                 rocm: data?.versions?.rocm ?? null,
                 xpu: data?.versions?.xpu ?? null,
@@ -139,6 +145,7 @@ async function fetchOnce(): Promise<HardwareInfo> {
                 videoUnsupportedReason: data?.video_unsupported_reason ?? null,
                 videoUnsupportedMessage: data?.video_unsupported_message ?? null,
                 videoCpuExperimental: data?.video_cpu_experimental === true,
+                videoNativeOnly: data?.video_native_only === true,
                 loaded: true,
             };
             if (generation === cacheGeneration) {

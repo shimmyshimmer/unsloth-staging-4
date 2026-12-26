@@ -43,6 +43,7 @@ import {
   chatAboutItems,
   chatWithModel,
   editLibraryImage,
+  makeVideoFromLibraryImage,
   downloadLibraryItem,
   downloadLibraryItems,
 } from "./actions";
@@ -63,18 +64,19 @@ import { ChatsLibrary } from "./chats/chats-library";
 import { useFavoriteChatMatches } from "./chats/favorites";
 import { useChatFavoritesStore } from "./chats/favorites-store";
 import { CardSelectionProvider } from "./components/card-selection";
+import { LibraryExamples, useLibraryExamples } from "@/features/create/library-examples";
 import { FolderGrid, ItemCard, Masonry } from "./components/library-cards";
 import { ConfirmDestructiveDialog } from "@/components/confirm-destructive-dialog";
 import { NameDialog } from "./components/library-dialogs";
 import { LibraryList } from "./components/library-list";
-import { LibraryPreview } from "./components/library-preview";
+import { LibraryItemViewer } from "./components/library-item-viewer";
 import { LibraryHeader } from "./components/library-header";
 import {
   type LibrarySortChoice,
   LibraryToolbar,
   type NewAction,
 } from "./components/library-toolbar";
-import { audioWorkflowOptions, runSiblings } from "./audio-items";
+import { audioWorkflowOptions } from "./audio-items";
 import { stopLibraryAudio, stopLibraryAudioUnlessShown } from "./audio-playback";
 import { EMPTY_FILTERS, type LibraryFilters, filtersActive, matchesFilters } from "./filters";
 import { LIBRARY_TABS, type LibrarySearch, type LibraryTab } from "./search";
@@ -445,9 +447,9 @@ function LibraryView({
     if (pushedPreview.current === search.item) pushedPreview.current = id;
     go({ ...search, item: id }, true);
   };
-  const previewRun = useMemo(
-    () => (previewItem ? runSiblings(items, previewItem) : []),
-    [items, previewItem],
+  const pictures = useMemo(
+    () => visibleItems.filter((item) => ["image", "video"].includes(fileKind(item))),
+    [visibleItems],
   );
   const closePreview = () => {
     if (!search.item) return;
@@ -531,6 +533,7 @@ function LibraryView({
         ? chatAbout(target.item)
         : void chatAboutItems(navigate, filesInFolder(target.folder.id)),
     editImage: (item) => void editLibraryImage(navigate, item),
+    makeVideo: (item) => void makeVideoFromLibraryImage(navigate, item),
     toggleFavorite: (item) =>
       void patchItem(item.id, { favorite: !item.favorite }).catch(fail(t("library.toast.favoritesFailed"))),
     download: (item) => void downloadLibraryItem(item),
@@ -918,6 +921,17 @@ function LibraryView({
     );
   }
 
+  const examples = useLibraryExamples(
+    tab,
+    status === "ready" && !folderId && !filtersActive(filters),
+    (example) => nameMatches(example, terms),
+  );
+  const onlyExamples =
+    examples.length > 0 &&
+    visibleItems.length === 0 &&
+    visibleFolders.length === 0 &&
+    favoriteChats === 0;
+
   function renderBody() {
     if (status === "loading" || status === "idle") return <LoadingGrid />;
     if (status === "error") {
@@ -1090,7 +1104,10 @@ function LibraryView({
           }
           tabs={folderId ? null : headerTabs}
         />
-        <div className="pl-3 max-md:pl-0">{renderBody()}</div>
+        <div className="pl-3 max-md:pl-0">
+          {!onlyExamples && renderBody()}
+          {examples.length > 0 && <LibraryExamples examples={examples} />}
+        </div>
 
         {dragging && (
           <div className="pointer-events-none fixed inset-0 z-40 flex items-center justify-center bg-background/70 backdrop-blur-sm">
@@ -1227,17 +1244,12 @@ function LibraryView({
         onConfirm={() => pendingDelete && void confirmDelete(pendingDelete)}
         onOpenChange={(open) => !open && setPendingDelete(null)}
       />
-      <LibraryPreview
+      <LibraryItemViewer
         item={previewItem}
-        onOpenChange={(open) => !open && closePreview()}
-        onChat={chatAbout}
-        onDownload={(item) => void downloadLibraryItem(item)}
-        onToggleFavorite={actions.toggleFavorite}
-        onDelete={(item) => actions.remove({ kind: "item", item })}
-        onSaved={() => void refresh()}
-        run={previewRun}
+        pictures={pictures}
+        onClose={closePreview}
         onOpenItem={switchPreview}
-        onDownloadRun={(run) => void downloadLibraryItems(run)}
+        onDelete={(item) => actions.remove({ kind: "item", item })}
       />
     </LibraryActionsProvider>
   );

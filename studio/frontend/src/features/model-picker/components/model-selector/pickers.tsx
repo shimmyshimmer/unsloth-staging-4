@@ -1271,6 +1271,7 @@ interface ModelRowProps {
   showVision?: boolean;
   quantChip?: string | null;
   tags?: string[];
+  note?: ReactNode;
   alignMeta?: "device" | "hub";
   showSize?: boolean;
   memory?: ModelMemorySource;
@@ -1301,6 +1302,7 @@ const ModelRowView = memo(function ModelRowView({
   showVision,
   quantChip,
   tags,
+  note,
   alignMeta,
   showSize,
   memory,
@@ -1515,6 +1517,11 @@ const ModelRowView = memo(function ModelRowView({
               {tags.map((tag) => (
                 <QuantChip key={tag} label={tag} />
               ))}
+            </span>
+          ) : null}
+          {note ? (
+            <span className="ml-2 min-w-0 shrink-[99] truncate text-ui-11 text-muted-foreground">
+              {note}
             </span>
           ) : null}
         </span>
@@ -3885,6 +3892,7 @@ export function HubModelPicker({
   mediaCards,
   npu,
   rowFilter,
+  rowNote,
   moreModels,
   cpuLoad = false,
 }: {
@@ -3920,6 +3928,8 @@ export function HubModelPicker({
   mediaCards?: MediaListCards;
   npu?: NpuPickerSource;
   rowFilter?: ModelPickerRowFilter;
+  rowNote?: (id: string) => ReactNode;
+  /** A second Recommended group under its own ListLabel; rows reuse the recommended renderer. */
   moreModels?: {
     label: string;
     models: (ModelOption & {
@@ -7376,11 +7386,11 @@ export function HubModelPicker({
           <ModelRow
             label={model.name}
             tooltipText={
-              headless ? (
+              headless || model.description ? (
                 <>
                   {providerModelId}
                   <span className="block text-ui-10 mt-1">
-                    {model.providerName}
+                    {model.description ?? model.providerName}
                   </span>
                 </>
               ) : (
@@ -8739,6 +8749,7 @@ export function HubModelPicker({
                               <ModelRow
                                 label={more?.name ?? curatedRow(id).name}
                                 tags={curatedRow(id).tags}
+                                note={rowNote?.(id)}
                                 hubUrl={hubRepoUrl(id)}
                                 tooltipText={
                                   more?.description ? (
