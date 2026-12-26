@@ -119,7 +119,12 @@ class TestNativePathLeaseRedactionStillWorks:
             assert _run({"event": url})["event"] == expected
             assert _redact_record(url.encode()) == expected
             assert json.loads(_redact_record(json.dumps(url).encode())) == expected
-        for password in ("s3',cret", "123',token=private42", "123',secret=private42"):
+        for password in (
+            "s3',cret",
+            "123',token=private42",
+            "123',secret=private42",
+            "123','role':'private42",
+        ):
             error = f"Client error for url 'https://user:{password}@host/v1'"
             expected = "Client error for url 'https://<redacted>@host/v1'"
             assert _run({"event": error})["event"] == expected
@@ -163,6 +168,7 @@ class TestNativePathLeaseRedactionStillWorks:
             assert _redact_record(filtered.encode()).endswith(",api_key='<redacted>')")
         for value, expected in (
             ("http://host:8000", "http://host:8000"),
+            ("GET http://host:8000", "GET http://host:8000"),
             (["http://host", None], ["http://host", None]),
             ("http://alice',role=admin:s3cret42@127.0.0.1", "http://<redacted>@127.0.0.1"),
         ):

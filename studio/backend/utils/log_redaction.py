@@ -25,12 +25,27 @@ def _mask_login(
 ) -> str:
     prefix, value, tail = match.groups()
     # Inside JSON, a password's escaped quote cannot close its enclosing string.
-    opener = prefix if prefix != "://" else '"'
+    opener = prefix
+    if prefix == "://":
+        opener = '"'
+        if r"\"" in value:
+            quote = match.string.rfind('"', 0, match.start())
+            start = quote
+            while start > 0 and match.string[start - 1] == "\\":
+                start -= 1
+            if quote >= 0:
+                opener = match.string[start : quote + 1]
     field = next((m for m in _FIELD_END.finditer(value) if opener.startswith(m[1])), None)
     if (
         field
         and field[1] == "'"
-        and "'" not in value[field.end() :]
+        and (
+            "'" not in value[field.end() :]
+            or (
+                value.startswith(",'", field.end())
+                and not match.string.endswith(":", 0, match.start())
+            )
+        )
         and _URL_END_QUOTE.match(match.string, match.end())
     ):
         field = None
