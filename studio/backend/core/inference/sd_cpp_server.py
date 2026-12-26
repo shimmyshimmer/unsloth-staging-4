@@ -609,6 +609,7 @@ class SdCppServer:
         payload: dict[str, Any],
         *,
         on_step: Optional[Callable[[str], None]] = None,
+        on_preview: Optional[Callable[[dict[str, Any]], None]] = None,
         cancel_event: Optional[threading.Event] = None,
         poll_interval: float = 0.4,
         submit_timeout: float = 60.0,
@@ -620,6 +621,7 @@ class SdCppServer:
             payload,
             self._decode_images,
             on_step = on_step,
+            on_preview = on_preview,
             cancel_event = cancel_event,
             poll_interval = poll_interval,
             submit_timeout = submit_timeout,
@@ -631,6 +633,7 @@ class SdCppServer:
         payload: dict[str, Any],
         *,
         on_step: Optional[Callable[[str], None]] = None,
+        on_preview: Optional[Callable[[dict[str, Any]], None]] = None,
         cancel_event: Optional[threading.Event] = None,
         poll_interval: float = 0.4,
         submit_timeout: float = 60.0,
@@ -643,6 +646,7 @@ class SdCppServer:
             {**payload, "output_latent": True},
             self._decode_latents,
             on_step = on_step,
+            on_preview = on_preview,
             cancel_event = cancel_event,
             poll_interval = poll_interval,
             submit_timeout = submit_timeout,
@@ -679,6 +683,7 @@ class SdCppServer:
         decode: Callable[[dict[str, Any]], Any],
         *,
         on_step: Optional[Callable[[str], None]] = None,
+        on_preview: Optional[Callable[[dict[str, Any]], None]] = None,
         cancel_event: Optional[threading.Event] = None,
         poll_interval: float = 0.4,
         submit_timeout: float = 60.0,
@@ -693,6 +698,7 @@ class SdCppServer:
         gpu_stop.begin_work(pid)
         self._step_listener = on_step
         self.model_dropped = False
+        preview_key: Optional[tuple] = None
         job_mark = self._lines_seen
         job_id: Optional[str] = None
         pacer = _LogPacedWait(getattr(self, "_log_wake", None), poll_interval)
@@ -776,6 +782,12 @@ class SdCppServer:
                         f"sd-server job status returned an unexpected response type: {type(jd)}"
                     )
                 status = jd.get("status")
+                preview = jd.get("preview") if on_preview is not None else None
+                if isinstance(preview, dict) and preview.get("b64_json"):
+                    key = (preview.get("pass"), preview.get("step"))
+                    if key != preview_key:
+                        preview_key = key
+                        on_preview(preview)
                 if status in (_TERMINAL_OK, _TERMINAL_FAIL, _TERMINAL_CANCELLED):
                     gpu_stop.end_work(pid)
                 if status == _TERMINAL_OK:
