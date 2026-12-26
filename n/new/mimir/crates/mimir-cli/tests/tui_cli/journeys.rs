@@ -139,7 +139,12 @@ fn unfinished_tasks_do_not_stay_in_progress_after_the_turn() {
         |screen| screen.contains("STOPPED_EARLY") && !screen.contains("in progress"),
         "the task list to settle with the turn",
     );
-    assert!(screen.contains("2 of 2 tasks left open"), "{screen}");
+    assert!(
+        screen
+            .lines()
+            .any(|line| line.trim() == "2 of 2 tasks left open"),
+        "{screen}"
+    );
 }
 
 #[test]

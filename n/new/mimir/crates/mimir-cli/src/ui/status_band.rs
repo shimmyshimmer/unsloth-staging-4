@@ -143,7 +143,7 @@ fn left_open_line(state: &StatusState) -> Line<'static> {
     let (open, total) = (state.open_count(), state.total_count());
     let noun = if total == 1 { "task" } else { "tasks" };
     Line::from(Span::styled(
-        format!("{open} of {total} {noun} left open by the last turn"),
+        format!("{open} of {total} {noun} left open"),
         Style::default().fg(subtle_color()).bg(app_bg()),
     ))
 }
