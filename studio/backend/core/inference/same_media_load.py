@@ -73,9 +73,21 @@ def _on_disk(reference: str, filename: Optional[str]) -> Optional[tuple]:
     return None
 
 
-def _text_encoder_files(request: Any) -> list:
-    supplied = getattr(request, "supplied_text_encoder_files", None)  # image loads only
-    return (supplied() if supplied else None) or []
+def _component_files(request: Any) -> dict:
+    """{as asked: (path or repo, file)} of the text encoder and VAE files, which only image loads name."""
+    supplied = getattr(request, "supplied_text_encoder_files", None)
+    specs = [*((supplied() if supplied else None) or ()), getattr(request, "vae_file", None)]
+    if not any(specs):
+        return {}
+    from core.inference.diffusion_comfy_components import parse_component_file
+
+    found = {}
+    for spec in filter(None, specs):
+        ref = parse_component_file(
+            spec, model_path = request.model_path, trusted_repo = lambda _repo: True
+        )
+        found[spec] = (ref.local_path, None) if ref.local_path else (ref.repo_id, ref.filename)
+    return found
 
 
 def _built_from(state: Any) -> tuple:
@@ -118,18 +130,15 @@ def load_key(
     try:
         from core.inference.diffusion_memory import snapshot_upcoming_load_budget
 
-        refs = {request.model_path: request.gguf_filename}
-        for ref in (
-            request.base_repo,
-            *(getattr(request, name, None) for name in ("vae_file", "transformer_prequant_path")),
-            *_text_encoder_files(request),
-        ):
+        refs = _component_files(request)
+        for ref in (request.base_repo, getattr(request, "transformer_prequant_path", None)):
             if ref:
-                refs.setdefault(ref, None)
+                refs[ref] = (ref, None)
+        refs[request.model_path] = (request.model_path, request.gguf_filename)
         return LoadKey(
             request = request.model_dump_json(exclude = _NOT_COMPARED, exclude_none = True),
             env = {k: v for k, v in os.environ.items() if k.startswith("UNSLOTH_")},
-            files = {ref: _on_disk(ref, name) for ref, name in refs.items()},
+            files = {asked: _on_disk(*ref) for asked, ref in refs.items()},
             ordinal = ordinal,
             others_mib = _others_mib(ordinal),
             budget = snapshot_upcoming_load_budget(),

@@ -15,6 +15,7 @@ import core.inference.diffusion as diffusion_module
 import core.inference.diffusion_engine_router as engine_router
 from core.inference import chat_media_swap, diffusion_memory, media_load_ids, same_media_load
 from core.inference.diffusion_families import detect_family
+from models.inference import DiffusionLoadRequest
 from studio.backend.tests.test_diffusion_routes import (  # noqa: F401
     _FakeBackend,
     _post_generate,
@@ -221,6 +222,34 @@ def test_a_file_that_changed_on_disk_loads(tmp_path):
     first = key({"m": None})
     assert same_media_load.same_load(first, key({"m": now}), state)
     assert not same_media_load.same_load(first, key({"m": then}), state)
+
+
+@pytest.mark.parametrize("field", ["vae_file", "text_encoder_file"])
+def test_a_changed_component_beside_the_model_loads(tmp_path, field):
+    model = tmp_path / "models" / "z-image.safetensors"
+    part = tmp_path / "parts" / "part.safetensors"
+    for path in (model, part):
+        path.parent.mkdir()
+        path.write_bytes(b"one")
+    request = DiffusionLoadRequest(
+        model_path = str(model.parent),
+        gguf_filename = model.name,
+        **{field: "../parts/part.safetensors"},
+    )
+    state = types.SimpleNamespace(offload_policy = "none")
+    then = same_media_load.load_key(request, None)
+    assert same_media_load.same_load(then, same_media_load.load_key(request, None), state)
+    part.write_bytes(b"three")
+    assert not same_media_load.same_load(then, same_media_load.load_key(request, None), state)
+
+
+def test_a_component_file_on_the_hub_is_looked_up_in_its_repo(monkeypatch):
+    asked = []
+    monkeypatch.setattr(same_media_load, "_on_disk", lambda *ref: asked.append(ref))
+    spec = "unsloth/Z-Image-Turbo-GGUF/vae/ae.safetensors"
+    assert same_media_load.load_key(DiffusionLoadRequest(**PICK, vae_file = spec), None)
+    assert ("unsloth/Z-Image-Turbo-GGUF", "vae/ae.safetensors") in asked
+    assert (PICK["model_path"], PICK["gguf_filename"]) in asked
 
 
 def test_another_card_loads():
