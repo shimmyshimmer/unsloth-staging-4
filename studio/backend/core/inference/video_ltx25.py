@@ -1166,6 +1166,12 @@ def _server_anon_mib() -> Optional[int]:
     return _rss_anon_mib()
 
 
+def _server_mapped_mib(client: Any) -> int:
+    from .diffusion_memory import _mapped_denoiser_mib
+    ref = client.pipe_ref
+    return _mapped_denoiser_mib(ref() if ref is not None else None)
+
+
 def _encode_room_mib(client: Any) -> Optional[int]:
     from .video_ltx25_te_worker import _encode_room_mib as worker_room
     device = client.config.get("device")
@@ -1246,7 +1252,7 @@ def _parkable_components(pipe: Any, device: Any) -> list:
     return out
 
 
-def _park_host_copy(module: Any, tensors: list) -> Optional[list]:
+def _park_host_copy(module: Any, tensors: list, pipe: Any) -> Optional[list]:
     """Pinned where the host-RAM reserve allows, else pageable; None if it cannot fit."""
     import torch
 
@@ -1259,13 +1265,15 @@ def _park_host_copy(module: Any, tensors: list) -> Optional[list]:
         _PIN_RESERVE_MIN_BYTES,
         _allocatable_host_memory_mib,
         _host_ram_capacity_mib,
+        _mapped_denoiser_mib,
         _windows_commit_headroom_mib,
         registered_pinned_empty,
     )
 
     sizes = [t.numel() * t.element_size() for _tb, _k, t in tensors]
     need = sum(sizes)
-    available, total = _allocatable_host_memory_mib(), _host_ram_capacity_mib()
+    available = _allocatable_host_memory_mib(_mapped_denoiser_mib(pipe))
+    total = _host_ram_capacity_mib()
     if available is None or total is None:
         return None
     commit = _windows_commit_headroom_mib()
@@ -1386,7 +1394,7 @@ def _park_for_encode(pipe: Any, device: Any, need_mib: int) -> Optional[Callable
             if left <= 0:
                 break
             tensors = _module_tensors(module)
-            hosts = _park_host_copy(module, tensors)
+            hosts = _park_host_copy(module, tensors, pipe)
             if hosts is None:
                 continue
             for (_table, _key, tensor), host in zip(tensors, hosts):
@@ -1618,6 +1626,7 @@ class Ltx25TextEncoderClient:
         self.renders = 0
         self._hold = 0
         self._batch_render: Optional[dict] = None
+        self.pipe_ref: Any = None
 
     def start(self) -> None:
         import multiprocessing as mp
@@ -1879,6 +1888,7 @@ class Ltx25TextEncoderClient:
                     **request,
                     "server_reserved_mib": _server_reserved_mib(self.config.get("device")),
                     "server_anon_mib": _server_anon_mib(),
+                    "server_mapped_mib": _server_mapped_mib(self),
                     "own_card": self.wanted_own_card(),
                     # The first render's prompts are encoded beside the denoiser; then the encoder moves.
                     "own_card_now": self.renders > 1,
@@ -2073,6 +2083,7 @@ class Ltx25TextEncoderClient:
 
 def install_remote_encode_prompt(pipe: Any, client: Ltx25TextEncoderClient) -> None:
     """Must keep diffusers' ``encode_prompt`` signature and semantics, so Studio's prompt cache can wrap it."""
+    client.pipe_ref = weakref.ref(pipe)
 
     def encode_prompt(
         prompt: Any = None,

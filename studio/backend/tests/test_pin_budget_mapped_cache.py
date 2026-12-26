@@ -265,9 +265,80 @@ def test_an_edit_stores_its_pictures_in_that_memory(cg, monkeypatch):
     released = []
     monkeypatch.setattr(dm, "release_pinned_host_memory", lambda: released.append(1))
     needed = 10 * 1024 - host_prefix._HOST_RESERVE_MIB  # "would also run with 10.0 GB"
-    assert host_prefix._free_host_mib(needed) >= 10 * 1024 and not released
+    pipe = types.SimpleNamespace()
+    assert host_prefix._free_host_mib(pipe, needed) >= 10 * 1024 and not released
     monkeypatch.setenv(dm.PIN_CREDIT_MAPPED_ENV, "0")
-    assert host_prefix._free_host_mib(needed) == 8_396 and released
+    assert host_prefix._free_host_mib(pipe, needed) == 8_396 and released
+
+
+def _mapped_linear(tmp_path, monkeypatch, name, mib):
+    """A Linear whose weight is a view of a file; ``_file_mapped_ranges`` is stated so that every OS runs this."""
+    import torch
+
+    from core.inference import video_load_host_ram as host_ram
+
+    count = mib * MIB // 4
+    path = tmp_path / name
+    with open(path, "wb") as f:
+        f.truncate(count * 4)
+    module = torch.nn.Linear(1, 1, bias = False)
+    module.weight = torch.nn.Parameter(
+        torch.from_file(str(path), shared = False, size = count).view(1, -1), requires_grad = False
+    )
+    start = module.weight.data_ptr()
+    ranges = [*host_ram._file_mapped_ranges(), (start, start + count * 4)]
+    monkeypatch.setattr(host_ram, "_file_mapped_ranges", lambda: sorted(set(ranges)))
+    return module
+
+
+def test_weights_read_in_every_step_are_not_free(cg, tmp_path, monkeypatch):
+    from core.inference import diffusion, diffusion_vae_oom, video_ltx25_te_worker as worker
+
+    _a_loaded_model(cg)
+    pipe = types.SimpleNamespace(
+        transformer = _mapped_linear(tmp_path, monkeypatch, "denoiser", 64),
+        text_encoder = _mapped_linear(tmp_path, monkeypatch, "encoder", 32),
+    )
+    keep = dm._mapped_denoiser_mib(pipe)
+    assert keep == 64
+    assert dm._allocatable_host_memory_mib(keep) == 8_396 + 16_000 - 64
+    assert diffusion_vae_oom._host_free_mib(keep) == 8_396 + 16_000 - 64
+    assert dm._allocatable_host_memory_mib(20_000) == 8_396  # never under the plain reading
+    monkeypatch.setattr(worker, "_SERVER_MAPPED_MIB", [keep])
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert worker._host_headroom(True)[0] >> 20 == 8_396 + 16_000 - 64
+
+    from core.inference import diffusion_q21_host_prefix as host_prefix
+
+    monkeypatch.setattr(dm, "release_pinned_host_memory", lambda: None)
+    assert host_prefix._free_host_mib(pipe, 1024) == 8_396 + 16_000 - 64
+    monkeypatch.setattr(dm, "_mapped_denoiser_mib", lambda pipe: 16_000)
+    monkeypatch.setattr(diffusion, "_release_failed_load_memory", lambda: None)
+    assert host_prefix._free_host_mib(pipe, 1024) == 8_396
+    assert diffusion._controlnet_ram_short(9_000, pipe) == 8_396
+
+
+def test_whole_module_offload_reads_the_file_before_the_steps(tmp_path, monkeypatch):
+    class CpuOffload:
+        pass
+
+    denoiser = _mapped_linear(tmp_path, monkeypatch, "denoiser", 8)
+    denoiser._hf_hook = CpuOffload()
+    assert dm._mapped_denoiser_mib(types.SimpleNamespace(transformer = denoiser)) == 0
+    assert dm._mapped_denoiser_mib(None) == 0
+
+
+@pytest.mark.parametrize("reserve_mib, room", [(24_300, True), (24_301, False)])
+def test_a_lora_merge_pays_for_the_mapped_weights_it_writes(
+    cg, tmp_path, monkeypatch, reserve_mib, room
+):
+    """The backup is new memory, and a write turns the mapped page into process memory: 48 MiB each."""
+    from core.inference import diffusion_lora_quant_merge as merge
+
+    _a_loaded_model(cg)
+    module = _mapped_linear(tmp_path, monkeypatch, "denoiser", 48)
+    monkeypatch.setattr(merge, "_HOST_RESERVE", reserve_mib * MIB)
+    assert merge._host_room([types.SimpleNamespace(module = module)]) is room
 
 
 @pytest.mark.parametrize("size_mib, short", [(9_000, False), (24_000, True)])

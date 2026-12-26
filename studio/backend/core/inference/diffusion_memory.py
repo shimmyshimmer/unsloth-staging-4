@@ -1996,10 +1996,25 @@ def _available_system_memory_mib() -> Optional[int]:
         return host_memory.usable_mib(_system_memory_mib()[1], _cgroup_available_memory_mib())
 
 
-def _allocatable_host_memory_mib() -> Optional[int]:
-    """Free system memory for new buffers: under a container limit the kernel drops clean mapped model files first."""
+def _allocatable_host_memory_mib(keep_mib: int = 0) -> Optional[int]:
+    """Free system memory for new buffers: under a container limit the kernel drops clean mapped model files first.
+
+    ``keep_mib``: mapped weights still read or written while the buffers are in use, so not free."""
     free = _available_system_memory_mib()
-    return None if free is None else _pin_available_mib(int(free))
+    if free is None:
+        return None
+    return max(int(free), _pin_available_mib(int(free)) - int(keep_mib))
+
+
+def _mapped_denoiser_mib(pipe: Any) -> int:
+    """File-mapped weights read in every step; whole-module offload uploads its denoiser once, before the steps."""
+    from .video_load_host_ram import mapped_host_mib
+
+    names = ("transformer", "transformer_2", "unconditional_transformer", "unet")
+    denoisers = [getattr(pipe, name, None) for name in names]
+    return mapped_host_mib(
+        [m for m in denoisers if type(getattr(m, "_hf_hook", None)).__name__ != "CpuOffload"]
+    )
 
 
 def _cgroup_available_memory_mib() -> Optional[int]:
@@ -9681,7 +9696,9 @@ def _rocm_setup_oom_host_refusal(pipe: Any, modules: Optional[list] = None) -> O
         return None
     if card <= 0:
         return None
-    available, total = _allocatable_host_memory_mib(), _host_ram_capacity_mib()
+    # the retry streams the denoisers from system memory
+    available = _allocatable_host_memory_mib(_mapped_denoiser_mib(pipe))
+    total = _host_ram_capacity_mib()
     if available is None or total is None:
         return None
     reserve = max(_PIN_RESERVE_MIN_BYTES >> 20, int(int(total) * _PIN_RESERVE_FRACTION))

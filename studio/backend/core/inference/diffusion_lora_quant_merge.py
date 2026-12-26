@@ -268,8 +268,10 @@ def _host_room(layers: list) -> bool:
         for t in _tensors(e.module.weight, _weight_kind(e.module.weight)).values()
     )
     from .diffusion_memory import _allocatable_host_memory_mib
+    from .video_load_host_ram import mapped_host_mib
 
-    available = _allocatable_host_memory_mib()
+    # the merge writes into mapped weights, which turns their pages into process memory
+    available = _allocatable_host_memory_mib(mapped_host_mib([e.module for e in layers]))
     if available is None:
         return False
     return (int(available) << 20) - nbytes >= _HOST_RESERVE
