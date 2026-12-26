@@ -36,8 +36,8 @@ def _mask_login(
         and _URL_END_QUOTE.match(match.string, match.end())
     ):
         field = None
-    # A standalone host:port,key=value@text can also be a login. Mask both readings.
-    if field and not field.start() and ":" in field[0] and not value.startswith("["):
+    # A field separator can belong to either half of user:password.
+    if field and not field.start() and ":" in value and not value.startswith("["):
         if not field[1] or (
             field[1] == "'" and not match.string.endswith((":", "=", "("), 0, match.start())
         ):

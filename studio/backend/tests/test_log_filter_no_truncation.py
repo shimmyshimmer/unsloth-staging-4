@@ -131,8 +131,11 @@ class TestNativePathLeaseRedactionStillWorks:
         plain = "Client(url='http://host:8000',api_key=front@remaining123)"
         assert _run({"event": plain})["event"] == plain
         assert "remaining123" not in _redact_record(plain.encode())
-        ambiguous = "http://alice:123,secret=hunter2@host/v1"
-        assert "hunter2" not in _run({"event": ambiguous})["event"]
+        for login in ("alice:123,secret=hunter2", "user,token=service:password123"):
+            ambiguous = f"http://{login}@host/v1"
+            expected = "http://<redacted>/v1"
+            assert _run({"event": ambiguous})["event"] == expected
+            assert json.loads(_redact_record(json.dumps(ambiguous).encode())) == expected
         for password in ("123','role':'private42", "123',token='private42"):
             error = f"Client error for url 'http://user:{password}@host/v1'"
             expected = "Client error for url 'http://<redacted>/v1'"
