@@ -40,6 +40,7 @@ impl App {
         presentation: Option<&ToolPresentation>,
         provider_data: &serde_json::Value,
     ) {
+        self.state.view.unanswered_since = None;
         self.state
             .apply_stream_event(&StreamEvent::ContentBlockStart {
                 index,

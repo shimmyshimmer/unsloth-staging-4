@@ -31,7 +31,7 @@ const SNAKE_FPS: u128 = 8;
 const SNAKE_FRAME_NANOS: u128 = 1_000_000_000 / SNAKE_FPS;
 const GIT_BRANCH_ICON: &str = "";
 const CONTEXT_GAUGE_WIDTH: usize = 8;
-/// A turn without any output for this long says that it waits for the model.
+/// A request without an answer for this long says that it waits for the model.
 const WAITING_AFTER: Duration = Duration::from_secs(3);
 const SEGMENT_SEPARATOR: &str = " • ";
 
@@ -214,7 +214,7 @@ fn working_spans(app: &App) -> Vec<Span<'static>> {
     } else {
         // Name a wait the transcript does not show, such as a quiet tool or background poll.
         // A local model may read a long prompt for minutes before its first word.
-        let idle = if elapsed >= WAITING_AFTER && !app.state.transcript.has_progressing_parts() {
+        let idle = if app.state.view.waits_for_model(WAITING_AFTER) {
             "Waiting for the model"
         } else {
             "Working"

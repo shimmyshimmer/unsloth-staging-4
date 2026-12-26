@@ -82,6 +82,26 @@ fn a_stopped_answer_is_marked() {
 }
 
 #[test]
+fn a_model_that_reads_a_long_prompt_is_waited_for() {
+    let provider = ProviderServer::start();
+    let sandbox = ProcessSandbox::offline(provider.base_url());
+    let mut tui = PtyProcess::spawn(&sandbox, &["--no-approve"], 34, 110);
+    tui.wait_for_screen("offline");
+    tui.type_text("Read it all");
+    tui.send(ENTER);
+    let request = provider.request();
+    tui.wait_for_screen("Waiting for the model");
+    let stream = request.begin_stream();
+    stream
+        .send(format!(
+            "data: {}\n\n",
+            json!({"choices":[{"delta":{"reasoning_content":"Hm."},"finish_reason":null}]})
+        ))
+        .unwrap();
+    tui.wait_for_screen("Working");
+}
+
+#[test]
 fn unfinished_tasks_do_not_stay_in_progress_after_the_turn() {
     let provider = ProviderServer::start();
     let sandbox = ProcessSandbox::offline(provider.base_url());

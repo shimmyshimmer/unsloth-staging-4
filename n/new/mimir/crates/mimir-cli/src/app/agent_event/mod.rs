@@ -101,7 +101,10 @@ impl App {
                 self.state.update_tool_completion_status(id, is_error);
             }
 
-            EventOutcome::ModelRequestStarted(_) => self.state.transcript.begin_model_request(),
+            EventOutcome::ModelRequestStarted(_) => {
+                self.state.view.unanswered_since = Some(std::time::Instant::now());
+                self.state.transcript.begin_model_request();
+            }
             EventOutcome::CacheDecision(_)
             | EventOutcome::TokenWarning
             | EventOutcome::MessageCommitted { .. }

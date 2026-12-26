@@ -209,6 +209,7 @@ async fn handle_chunk(
     }
 
     if let Some(text) = delta["content"].as_str().filter(|text| !text.is_empty()) {
+        end_thinking(tx, state).await;
         let index = if let Some(index) = state.text_index {
             index
         } else {
@@ -234,6 +235,9 @@ async fn handle_chunk(
     }
 
     if let Some(tc_array) = delta["tool_calls"].as_array() {
+        if !tc_array.is_empty() {
+            end_thinking(tx, state).await;
+        }
         state.has_tool_calls = true;
         for tool_call in tc_array {
             merge_tool_call_delta(tx, state, tool_call).await;
@@ -254,6 +258,14 @@ async fn handle_chunk(
     }
 
     finish_reason
+}
+
+/// Thinking is over with the first word of the answer or of a tool call, not
+/// with the end of the stream. Thinking after that is a block of its own.
+async fn end_thinking(tx: &mpsc::Sender<StreamEvent>, state: &mut OpenAiStreamState) {
+    if let Some(index) = state.thinking_index.take() {
+        let _ = tx.send(StreamEvent::ContentBlockStop { index }).await;
+    }
 }
 
 async fn merge_tool_call_delta(
@@ -706,6 +718,32 @@ mod tests {
             &blocks[1],
             ContentBlock::Text { text, .. } if text == "Hello"
         ));
+    }
+
+    #[tokio::test]
+    async fn thinking_ends_with_the_first_word_of_the_answer() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut state = OpenAiStreamState::default();
+        for delta in [
+            serde_json::json!({"reasoning_content": "Hm."}),
+            serde_json::json!({"content": "Hel"}),
+            serde_json::json!({"content": "lo"}),
+        ] {
+            let chunk = serde_json::json!({"choices": [{"delta": delta, "finish_reason": null}]});
+            handle_chunk(&tx, &chunk, &mut state).await;
+        }
+        finish_stream(&tx, &state).await;
+        drop(tx);
+
+        let mut order = Vec::new();
+        while let Some(event) = rx.recv().await {
+            match event {
+                StreamEvent::ContentBlockStop { index } => order.push(format!("stop {index}")),
+                StreamEvent::TextDelta { text, .. } => order.push(text),
+                _ => {}
+            }
+        }
+        assert_eq!(order, ["stop 0", "Hel", "lo", "stop 1"]);
     }
 
     #[tokio::test]
