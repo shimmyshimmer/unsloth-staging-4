@@ -6851,6 +6851,8 @@ def _auto_dense_load_exceeds_host_ram(
     try:
         if scheme != TQ_INT8 or not getattr(fam, "native_offload_from_hosted_int8", False):
             return False
+        if getattr(fam, "native_hosted_int8_offload_only", False):
+            return False
         from . import diffusion_small_host as small_host
         from .video_native_stream import decide
 
@@ -7285,7 +7287,7 @@ def _video_fp16_card_hosted_int8(fam: Any, target: Any) -> bool:
             "no",
         ):
             return False
-        if fam is None:
+        if fam is None or getattr(fam, "native_hosted_int8_offload_only", False):
             return False
         from .diffusion_native_hosted import native_hosted_family, native_hosted_pickle
         from .diffusion_transformer_quant import fp16_card_int8_act, fp16_card_int8_scheme

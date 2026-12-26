@@ -254,6 +254,8 @@ class VideoFamily:
     # True: offloaded int8 loads read the hosted file (ConvRot safetensors, or unrotated W8A8 with pickle flag).
     native_offload_from_hosted_int8: bool = False
     native_offload_hosted_int8_pickle: bool = False
+    # True: only for loads that offload on a bf16 card, not on a T4 and not when auto finds host RAM short.
+    native_hosted_int8_offload_only: bool = False
     modular_workflow: Optional[str] = None
     default_flow_shift: Optional[float] = None
     comfy_flow_shift: Optional[float] = None
@@ -645,6 +647,9 @@ _FAMILIES: tuple[VideoFamily, ...] = (
         ),
         prequant_filenames = (("nvfp4", "Wan2.2-TI2V-5B-NVFP4.safetensors"),),
         prequant_resident_gb_by_scheme = (("nvfp4", 2.9), ("fp8", 5.1), ("int8", 5.0)),
+        native_offload_from_hosted_int8 = True,
+        native_offload_hosted_int8_pickle = True,
+        native_hosted_int8_offload_only = True,
         aliases = (
             "wan2.2-5b",
             "wan-ti2v",

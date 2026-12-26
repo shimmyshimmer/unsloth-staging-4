@@ -336,6 +336,69 @@ def test_explicit_int8_under_streamed_dit_is_torchao_free(fake_runtime, monkeypa
     assert spy.quant[0] == {"mode": "int8", "offload": True, "act_int8": True}
 
 
+def _plan_then_load(
+    monkeypatch,
+    repo,
+    *,
+    tier_gib,
+    quant,
+    memory_mode = None,
+):
+    """The download planner's answer handed to the load, as begin_load does."""
+    import core.inference.video as V
+
+    spy = _spoof(monkeypatch, tier_gib = tier_gib)
+    spy.hosted = []
+    monkeypatch.setattr(V, "_read_native_quant_from_cache", lambda *a, **k: {})
+    monkeypatch.setattr(
+        V,
+        "_read_native_quant_from_hosted",
+        lambda fam, spec, **k: spy.hosted.append(spec["scheme"]) or {"transformer": object()},
+    )
+    backend, hosted = VideoBackend(), []
+    planned = backend._video_planned_auto_denoiser_scheme(
+        V.detect_video_family(repo),
+        base = repo,
+        kind = "pipeline",
+        transformer_quant = quant,
+        speed_mode = None,
+        memory_mode = memory_mode,
+        native_hosted = hosted,
+    )
+    status = backend.load_pipeline(
+        repo,
+        transformer_quant = quant,
+        memory_mode = memory_mode,
+        _video_auto_denoiser_planned = planned,
+        _video_native_hosted_planned = hosted[0] if hosted else None,
+    )
+    assert status["transformer_quant"] == "int8"
+    return spy, hosted
+
+
+@pytest.mark.parametrize("quant", ["int8", "auto"])
+@pytest.mark.parametrize("memory_mode", [None, "balanced", "low_vram"])
+@pytest.mark.parametrize("tier_gib", [6, 8, 12, 16])
+def test_wan_5b_int8_reads_the_hosted_file_where_the_dit_moves(
+    fake_runtime, monkeypatch, tier_gib, memory_mode, quant
+):
+    spy, hosted = _plan_then_load(
+        monkeypatch,
+        FAMILIES["wan2.2-ti2v-5b"],
+        tier_gib = tier_gib,
+        quant = quant,
+        memory_mode = memory_mode,
+    )
+    assert (hosted, spy.hosted, spy.seeded) == (["int8"], ["int8"], [])
+    assert spy.plans[-1].offload_policy != "none"
+
+
+@pytest.mark.parametrize("quant", ["int8", "auto"])
+def test_wan_5b_int8_on_a_24_gb_card_is_seeded_as_before(fake_runtime, monkeypatch, quant):
+    spy, hosted = _plan_then_load(monkeypatch, FAMILIES["wan2.2-ti2v-5b"], tier_gib = 24, quant = quant)
+    assert (hosted, spy.hosted, spy.seeded) == ([], [], ["int8"])
+
+
 def test_speed_off_keeps_bf16_under_offload(fake_runtime, monkeypatch):
     """speed_mode='off' is the bit-exact contract: no auto quant even where the DiT moves."""
     spy = _spoof(monkeypatch, tier_gib = 16)

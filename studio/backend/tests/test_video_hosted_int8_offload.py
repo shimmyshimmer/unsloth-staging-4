@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-"""Offloaded A14B int8 loads read the hosted pickle pair natively."""
+"""Offloaded Wan 2.2 int8 loads read the hosted pickles natively."""
 
 from __future__ import annotations
 
@@ -512,13 +512,78 @@ def nvidia(monkeypatch):
 CUDA_BF16 = types.SimpleNamespace(device = "cuda", dtype = torch.bfloat16)
 
 
-def test_a14b_opts_in_as_a_pickle_family():
+TI2V_BASE = "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+
+
+def _ti2v():
+    return detect_video_family(TI2V_BASE, override = "wan2.2-ti2v-5b")
+
+
+@needs_decoder
+def test_the_5b_file_holds_the_same_weights_offloaded_as_on_the_card(tmp_path, monkeypatch):
+    """One file, two readers: torchao weights on the card, native layers when the model moves."""
+    monkeypatch.setattr(sys.modules[__name__], "FAMILY", "wan2.2-ti2v-5b")
+    dense = dense_expert(0)
+    dense.save_config(str(tmp_path / "base" / "transformer"))
+    path = tmp_path / "Wan2.2-TI2V-5B-INT8.pt"
+    written = write_hosted_v1(dense, path, component = "transformer", base = TI2V_BASE)
+    source = pq.PrequantSource(
+        kind = "repo", location = "unsloth/Wan2.2-TI2V-5B-FP8", filename = path.name
+    )
+    monkeypatch.setattr(pq, "_resolve_checkpoint_path", lambda *a, **k: str(path))
+    config = diffusers.WanTransformer3DModel.load_config(str(tmp_path / "base" / "transformer"))
+    with monkeypatch.context() as m:
+        m.setattr(diffusers.WanTransformer3DModel, "load_config", lambda *a, **k: dict(config))
+        on_card = pq.load_prequantized_transformer(
+            diffusers.WanTransformer3DModel,
+            TI2V_BASE,
+            source,
+            device = "cpu",
+            dtype = torch.bfloat16,
+            scheme = "int8",
+        )
+    assert on_card is not None
+    from core.inference import video_denoiser_prequant as vdp
+
+    monkeypatch.setattr(vdp, "denoiser_prequant_sources", lambda *a, **k: {"transformer": source})
+    out = V._read_native_quant_from_hosted(
+        _ti2v(),
+        native_spec("int8", "wan2.2-ti2v-5b", act_int8 = True),
+        base = TI2V_BASE,
+        source = str(tmp_path / "base"),
+        config_kwargs = {},
+    )
+    assert set(out) == {"transformer"}
+    layers = {n: m for n, m in out["transformer"].named_modules() if is_native_linear(m)}
+    assert set(layers) == set(written)
+    card = on_card.state_dict()
+    for key, value in out["transformer"].state_dict().items():
+        if key.endswith(".weight_q"):
+            assert torch.equal(value, card[key[: -len("_q")]].qdata), key
+        elif key.endswith(".weight_scale"):
+            scale = card[key[: -len("_scale")]].scale.reshape(-1)
+            assert torch.equal(value.view(torch.float32), scale.float()), key
+        else:
+            assert torch.equal(value, card[key]), key
+
+
+def test_short_host_ram_moves_auto_to_int8_for_a14b_only(monkeypatch):
+    from core.inference import diffusion_small_host as small_host
+
+    monkeypatch.setattr(small_host, "host_ram_check_disabled", lambda: False)
+    monkeypatch.setattr(small_host, "host_ram_mib", lambda: (16_000, 8_000))
+    assert V._auto_dense_load_exceeds_host_ram(_family(), "int8") is True
+    assert V._auto_dense_load_exceeds_host_ram(_ti2v(), "int8") is False
+
+
+def test_the_opted_in_pickle_families():
     fam = _family()
     assert NH.native_hosted_family(fam) and NH.native_hosted_pickle(fam)
     ltx = detect_video_family("Lightricks/LTX-2.5-Diffusers", override = "ltx-2.5")
     assert ltx is not None and NH.native_hosted_family(ltx) and not NH.native_hosted_pickle(ltx)
-    ti2v = detect_video_family("Wan-AI/Wan2.2-TI2V-5B-Diffusers", override = "wan2.2-ti2v-5b")
-    assert ti2v is not None and not NH.native_hosted_family(ti2v)
+    ti2v = _ti2v()
+    assert NH.native_hosted_family(ti2v) and NH.native_hosted_pickle(ti2v)
+    assert ti2v.native_hosted_int8_offload_only and not fam.native_hosted_int8_offload_only
 
 
 @pytest.mark.parametrize(

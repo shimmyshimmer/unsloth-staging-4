@@ -335,7 +335,7 @@ def test_only_an_opted_in_family_offload_int8_takes_the_hosted_file(monkeypatch)
     assert V._video_native_hosted_scheme(ltx25, "fp8", _target()) is None
     cpu = types.SimpleNamespace(device = "cpu", dtype = torch.bfloat16, ordinal = None)
     assert V._video_native_hosted_scheme(ltx25, "int8", cpu) is None
-    wan = detect_video_family("Wan-AI/Wan2.2-TI2V-5B-Diffusers")
+    wan = detect_video_family("Wan-AI/Wan2.1-T2V-1.3B-Diffusers")
     assert wan is not None and V._video_native_hosted_scheme(wan, "int8", _target()) is None
     monkeypatch.setattr(V, "native_int8_act", lambda target: False)
     assert V._video_native_hosted_scheme(ltx25, "int8", _target()) is None
