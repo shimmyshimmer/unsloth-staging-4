@@ -17,20 +17,6 @@ _URL_LOGIN = re.compile(
 _URL_END_QUOTE = re.compile(r"""[^\s'",@)]*'""")
 
 
-def _message_quote(text: str, end: int) -> str:
-    # Skip quotes in the message until we reach a JSON value or array element.
-    while (quote := text.rfind('"', 0, end)) >= 0:
-        start = quote
-        while start and text[start - 1] == "\\":
-            start -= 1
-        end = start
-        while end and text[end - 1].isspace():
-            end -= 1
-        if start == quote or not end or text[end - 1] in ":,[":
-            return text[start : quote + 1]
-    return '"'
-
-
 def _mask_login(
     match: re.Match[str],
     replacement: str = REDACTED + "@",
@@ -39,10 +25,10 @@ def _mask_login(
 ) -> str:
     prefix, value, tail = match.groups()
 
-    opener = prefix
-    if prefix == "://":
-        opener = _message_quote(match.string, match.start()) if r"\"" in value else '"'
-    field = next((m for m in _FIELD_END.finditer(value) if opener.startswith(m[1])), None)
+    field = next(
+        (m for m in _FIELD_END.finditer(value) if m["json_end"] or prefix.startswith(m[1])),
+        None,
+    )
     if (
         field
         and field[1] == "'"
@@ -155,7 +141,8 @@ _QUERY_KEYS = (
 # Preserve adjacent keys so the credential rule can still mask the entire value.
 _FIELD_END = re.compile(
     r"""(?:^|(?<=@))(?:\[[^\]@]+\]|[^\\:@'",;|&)]+)(?::\d*)?"""
-    r"""(\\*"(?=[\]}]|,(?:\\*"|[\[{]|[^@",]+[,\]]))"""
+    r"""((?P<json_end>(?:'|\\*")?\)*\\*"(?=[\]}]|,(?:\\*"|[\[{]|"""
+    r"""(?:null|true|false|-?[\d.eE+-]+)(?:\]|,(?:\\*"|[\[{\d-]|null|true|false)))))"""
     r"""|'(?=\)*[,;|]['"][\w.-]+['"][:=]|[\]}])|(?:\\*['"])?(?="""
     rf"""\)*[,;|&][^@]*?(?:{_SECRET_NAME}|\bcookie|\b(?:{_QUERY_KEYS}))\\*['"]?[:=]))""",
     re.IGNORECASE,

@@ -174,6 +174,7 @@ class TestNativePathLeaseRedactionStillWorks:
             ("http://host:8000", "http://host:8000"),
             ("GET http://host:8000", "GET http://host:8000"),
             ('Model "demo" at http://host:8000', 'Model "demo" at http://host:8000'),
+            ("Failed for 'http://u:p@host'", "Failed for 'http://<redacted>@host'"),
             (["http://host", None], ["http://host", None]),
             ("http://alice',role=admin:s3cret42@127.0.0.1", "http://<redacted>@127.0.0.1"),
         ):
@@ -188,6 +189,7 @@ class TestNativePathLeaseRedactionStillWorks:
             }
 
     def test_url_credential_scan_stays_linear_on_long_unbroken_text(self):
+        import json
         import time
 
         start = time.perf_counter()
@@ -195,3 +197,7 @@ class TestNativePathLeaseRedactionStillWorks:
         out = _run({"event": text + " s3://key:secret@bucket/k"})
         assert time.perf_counter() - start < 1.0
         assert out["event"].endswith(" s3://<redacted>@bucket/k")
+        message = json.dumps({"event": 'http://u:p"q@host/x ' * 4000})
+        start = time.perf_counter()
+        assert _run({"event": message})["event"].count("<redacted>") == 4000
+        assert time.perf_counter() - start < 1.0
