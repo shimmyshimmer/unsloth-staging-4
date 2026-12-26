@@ -6032,7 +6032,7 @@ def _rocm_whole_upload_pageable(dit_mib: int, te_mib: int) -> Optional[dict]:
         return None
     if _pin_mode() == "on":
         return None
-    available, total = _available_system_memory_mib(), _host_ram_capacity_mib()
+    available, total = _allocatable_host_memory_mib(), _host_ram_capacity_mib()
     if available is None or total is None:
         return None
     reserve = max(_PIN_RESERVE_MIN_BYTES >> 20, int(int(total) * _PIN_RESERVE_FRACTION))
@@ -9681,7 +9681,7 @@ def _rocm_setup_oom_host_refusal(pipe: Any, modules: Optional[list] = None) -> O
         return None
     if card <= 0:
         return None
-    available, total = _available_system_memory_mib(), _host_ram_capacity_mib()
+    available, total = _allocatable_host_memory_mib(), _host_ram_capacity_mib()
     if available is None or total is None:
         return None
     reserve = max(_PIN_RESERVE_MIN_BYTES >> 20, int(int(total) * _PIN_RESERVE_FRACTION))
