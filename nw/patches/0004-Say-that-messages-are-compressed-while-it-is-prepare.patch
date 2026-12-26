@@ -1,0 +1,375 @@
+From f62505a619676f3a71b23bb8b745fa2d791767e9 Mon Sep 17 00:00:00 2001
+From: Daniel Han <23090290+danielhanchen@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:06:53 -0800
+Subject: [PATCH 4/4] Say that messages are compressed while it is prepared
+ [skip ci]
+
+---
+ .../src/history_compression/processor.rs      | 177 ++++++++++++++----
+ .../mimir-cli/tests/tui_cli/journeys.rs       |  76 +++++++-
+ 2 files changed, 219 insertions(+), 34 deletions(-)
+
+diff --git a/mimir/crates/mimir-agent/src/history_compression/processor.rs b/mimir/crates/mimir-agent/src/history_compression/processor.rs
+index 951f16a934..cb57c13030 100644
+--- a/mimir/crates/mimir-agent/src/history_compression/processor.rs
++++ b/mimir/crates/mimir-agent/src/history_compression/processor.rs
+@@ -53,6 +53,8 @@ const TOOL_SUMMARY_MAX_TOKENS: u32 = 512;
+ 
+ const TOOL_SUMMARY_CONCURRENCY: usize = 4;
+ const TOOL_SUMMARY_TIMEOUT: Duration = Duration::from_secs(30);
++/// A preparation that ends sooner is not shown, so that nothing flickers.
++const PREPARATION_NOTICE_DELAY: Duration = Duration::from_millis(300);
+ const TOOL_SUMMARY_MAX_CHARS: usize = 2_000;
+ const TASK_SECTION_CHARS: usize = 40_000;
+ 
+@@ -250,9 +252,12 @@ impl CompressionCancellation {
+         self.hard.is_cancelled()
+             || self.graceful.is_cancelled()
+             || self.shutdown.is_cancelled()
+-            || self
+-                .deadline
+-                .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
++            || self.deadline_passed()
++    }
++
++    fn deadline_passed(&self) -> bool {
++        self.deadline
++            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+     }
+ 
+     async fn cancelled(&self) {
+@@ -1022,10 +1027,10 @@ impl HistoryProcessor {
+         };
+         cancellation.deadline = deadline;
+         let processing = async {
+-            match self
+-                .prepared_checkpoint(agent, SessionCompactionTrigger::Automatic, &cancellation)
+-                .await?
+-            {
++            let preparation =
++                self.prepared_checkpoint(agent, SessionCompactionTrigger::Automatic, &cancellation);
++            let ready = |prepared: &_| matches!(prepared, PreparedCandidate::Ready(_));
++            match announced(event_tx, None, None, &cancellation, ready, preparation).await? {
+                 PreparedCandidate::Ready(prepared) => {
+                     match self
+                         .apply(
+@@ -1035,7 +1040,6 @@ impl HistoryProcessor {
+                             SessionCompactionTrigger::Automatic,
+                             &cancellation,
+                             None,
+-                            None,
+                         )
+                         .await
+                     {
+@@ -1191,7 +1195,15 @@ impl HistoryProcessor {
+                 })
+             })
+         };
+-        let prepared = preparation.await?;
++        let prepared = announced(
++            context.event_tx,
++            Some(context.cause.to_string()),
++            Some(diagnostics),
++            &cancellation,
++            Option::is_some,
++            preparation,
++        )
++        .await?;
+         let Some(prepared) = prepared else {
+             emit_checkpoint(
+                 context.event_tx,
+@@ -1212,7 +1224,6 @@ impl HistoryProcessor {
+             prepared,
+             SessionCompactionTrigger::Automatic,
+             &cancellation,
+-            Some(context.cause.to_string()),
+             Some(diagnostics),
+         )
+         .await
+@@ -1327,6 +1338,14 @@ impl HistoryProcessor {
+             return Ok(crate::HistoryCompressionOutcome::NoCompletedHistory);
+         };
+         let event_tx = agent.event_emitter().new_activity();
++        emit_checkpoint(
++            &event_tx,
++            SessionCompactionTrigger::Manual,
++            HistoryCheckpointPhase::Running,
++            None,
++            None,
++            false,
++        );
+         let outcome = self
+             .apply(
+                 agent,
+@@ -1335,7 +1354,6 @@ impl HistoryProcessor {
+                 SessionCompactionTrigger::Manual,
+                 &cancellation,
+                 None,
+-                None,
+             )
+             .await?;
+         let crate::HistoryCompressionOutcome::Applied {
+@@ -1554,10 +1572,6 @@ impl HistoryProcessor {
+         ))
+     }
+ 
+-    #[expect(
+-        clippy::too_many_arguments,
+-        reason = "checkpoint commit orchestration keeps lifecycle diagnostics adjacent"
+-    )]
+     async fn apply(
+         &self,
+         agent: &Agent,
+@@ -1565,17 +1579,8 @@ impl HistoryProcessor {
+         prepared: PreparedCheckpoint,
+         trigger: SessionCompactionTrigger,
+         cancellation: &CompressionCancellation,
+-        cause: Option<String>,
+         diagnostics: Option<&ActiveCheckpointDiagnostics<'_>>,
+     ) -> Result<crate::HistoryCompressionOutcome> {
+-        emit_checkpoint(
+-            event_tx,
+-            trigger,
+-            HistoryCheckpointPhase::Running,
+-            cause,
+-            diagnostics,
+-            false,
+-        );
+         let PreparedCheckpoint {
+             source_revision,
+             source_boundary,
+@@ -3526,6 +3531,54 @@ struct ActiveCheckpointDiagnostics<'a> {
+     execution: &'a ExecutionController,
+ }
+ 
++/// Awaits an automatic preparation and reports it as running: from the moment
++/// it turns out to be slow, at the latest when its checkpoint is ready. What
++/// was reported and then stops or fails is taken back; the caller reports a
++/// preparation that has nothing to apply.
++async fn announced<T>(
++    event_tx: &crate::SessionEventEmitter,
++    cause: Option<String>,
++    diagnostics: Option<&ActiveCheckpointDiagnostics<'_>>,
++    cancellation: &CompressionCancellation,
++    ready: impl FnOnce(&T) -> bool,
++    preparation: impl Future<Output = Result<T>>,
++) -> Result<T> {
++    let report = |phase, reason, finished| {
++        let trigger = SessionCompactionTrigger::Automatic;
++        emit_checkpoint(event_tx, trigger, phase, reason, diagnostics, finished);
++    };
++    tokio::pin!(preparation);
++    let quick = tokio::time::timeout(PREPARATION_NOTICE_DELAY, &mut preparation).await;
++    let Ok(result) = quick else {
++        report(HistoryCheckpointPhase::Running, cause, false);
++        let result = preparation.await;
++        match &result {
++            // The caller names the deadline.
++            Err(MimirError::Cancelled) if cancellation.deadline_passed() => {}
++            Err(MimirError::Cancelled) => {
++                report(
++                    HistoryCheckpointPhase::Skipped,
++                    Some("stopped".into()),
++                    true,
++                );
++            }
++            Err(error) => {
++                report(
++                    HistoryCheckpointPhase::Failed,
++                    Some(error.to_string()),
++                    true,
++                );
++            }
++            Ok(_) => {}
++        }
++        return result;
++    };
++    if result.as_ref().is_ok_and(ready) {
++        report(HistoryCheckpointPhase::Running, cause, false);
++    }
++    result
++}
++
+ fn emit_checkpoint(
+     event_tx: &crate::SessionEventEmitter,
+     trigger: SessionCompactionTrigger,
+@@ -4876,15 +4929,73 @@ mod tests {
+         agent.observation_broker().drain().await;
+ 
+         assert_eq!(execution.snapshot().elapsed_ms, 10_000);
+-        assert!(matches!(
+-            observed.lock().unwrap().iter().find(|event| matches!(
+-                event,
+-                SessionEvent::Context(ContextEvent::Checkpoint(_))
+-            )),
+-            Some(SessionEvent::Context(ContextEvent::Checkpoint(event)))
+-                if event.phase == HistoryCheckpointPhase::Skipped
+-                    && event.reason.as_deref().is_some_and(|reason| reason.contains("before the run"))
+-        ));
++        assert_eq!(
++            reports(&observed.lock().unwrap()),
++            [
++                (HistoryCheckpointPhase::Running, None),
++                (
++                    HistoryCheckpointPhase::Skipped,
++                    Some("checkpoint reached the hard deadline before the run".into())
++                ),
++            ]
++        );
++    }
++
++    fn reports(events: &[SessionEvent]) -> Vec<(HistoryCheckpointPhase, Option<String>)> {
++        events
++            .iter()
++            .filter_map(|event| match event {
++                SessionEvent::Context(ContextEvent::Checkpoint(event)) => {
++                    Some((event.phase, event.reason.clone()))
++                }
++                _ => None,
++            })
++            .collect()
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn only_a_slow_preparation_is_announced_and_what_comes_to_nothing_is_taken_back() {
++        use HistoryCheckpointPhase::{Failed, Running, Skipped};
++        let (quick, slow) = (Duration::from_millis(100), Duration::from_secs(20));
++        let failed = || Err(MimirError::Config("no summary".into()));
++        let cases = [
++            (quick, Ok(false), vec![]),
++            (quick, Ok(true), vec![Running]),
++            (quick, Err(MimirError::Cancelled), vec![]),
++            (quick, failed(), vec![]),
++            // The caller reports why nothing is applied.
++            (slow, Ok(false), vec![Running]),
++            (slow, Ok(true), vec![Running]),
++            (slow, Err(MimirError::Cancelled), vec![Running, Skipped]),
++            (slow, failed(), vec![Running, Failed]),
++        ];
++        for (time, outcome, expected) in cases {
++            let name = format!("{outcome:?} after {time:?}");
++            let broker = crate::SessionObservationBroker::default();
++            let observed = Arc::new(Mutex::new(Vec::new()));
++            let sink = Arc::clone(&observed);
++            let owner = crate::ObservationOwner::native("announced");
++            let _registration = broker.observe(owner, move |observation| {
++                sink.lock().unwrap().push(observation.event);
++                std::future::ready(Ok(()))
++            });
++            let event_tx = crate::SessionEventEmitter::activity(
++                broker.clone(),
++                "announced".into(),
++                "test".into(),
++            );
++            let preparation = async {
++                tokio::time::sleep(time).await;
++                outcome
++            };
++            let cancellation = test_cancellation();
++            let ready = |ready: &bool| *ready;
++            let _ = announced(&event_tx, None, None, &cancellation, ready, preparation).await;
++            broker.drain().await;
++            let seen = reports(&observed.lock().unwrap());
++            let phases = seen.into_iter().map(|(phase, _)| phase);
++            assert_eq!(phases.collect::<Vec<_>>(), expected, "{name}");
++        }
+     }
+ 
+     #[tokio::test]
+diff --git a/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs b/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs
+index aea8fd9814..51a521ded1 100644
+--- a/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs
++++ b/mimir/crates/mimir-cli/tests/tui_cli/journeys.rs
+@@ -16,7 +16,7 @@ use serde_json::json;
+ 
+ use super::{
+     process::{CTRL_C, ENTER, ProcessSandbox, PtyProcess},
+-    provider::{ProviderServer, text_completion},
++    provider::{ProviderRequest, ProviderServer, text_completion},
+ };
+ 
+ const ESC: &[u8] = b"\x1b";
+@@ -171,6 +171,80 @@ fn help_and_new_say_what_they_did() {
+     tui.finish();
+ }
+ 
++const COMPRESSING: &str = "Compressing older messages to make room";
++
++/// A session whose second answer nearly fills the window, so that its first
++/// answer is folded before the third question. Returns with the request for
++/// the summary still open.
++fn full_window(
++    first_answer: usize,
++) -> (ProviderServer, ProcessSandbox, PtyProcess, ProviderRequest) {
++    let provider = ProviderServer::start();
++    let sandbox = ProcessSandbox::offline(provider.base_url());
++    let models = sandbox.agent_dir().join("models.json");
++    let text = std::fs::read_to_string(&models).unwrap();
++    assert!(text.contains("128000"), "{text}");
++    std::fs::write(&models, text.replace("128000", "65536")).unwrap();
++    let mut tui = PtyProcess::spawn(&sandbox, &["--no-approve"], 34, 110);
++    tui.wait_for_screen("offline");
++    for (size, end) in [(first_answer, "END_OF_FIRST"), (190_000, "END_OF_SECOND")] {
++        tui.type_text("Tell more");
++        tui.send(ENTER);
++        let words = "lorem ipsum ".repeat(size / 12);
++        provider.request().text(&format!("{words}\n\n{end}"));
++        tui.wait_until(
++            |screen| screen.contains(end) && !screen.contains("Esc: interrupt"),
++            "the end of the turn",
++        );
++    }
++    let summary = provider.request();
++    assert!(summary.body.get("tools").is_none(), "{}", summary.body);
++    tui.type_text("Go on");
++    tui.send(ENTER);
++    // Long before the program gives up on the summary.
++    tui.wait_until_for(
++        Duration::from_secs(10),
++        |screen| screen.contains(COMPRESSING),
++        "the compression in the status line",
++    );
++    (provider, sandbox, tui, summary)
++}
++
++#[test]
++fn a_slow_compression_is_shown_while_it_is_prepared() {
++    let (provider, _sandbox, tui, summary) = full_window(60_000);
++    summary.text("Summary: stories were told.");
++    let next = provider.request();
++    let screen = tui.wait_until(|screen| !screen.contains(COMPRESSING), "the model's turn");
++    assert!(screen.contains("context has been compressed"), "{screen}");
++    next.text("WENT_ON");
++    tui.wait_for_screen("WENT_ON");
++}
++
++#[test]
++fn a_slow_compression_can_be_stopped() {
++    let (_provider, _sandbox, mut tui, _summary) = full_window(60_000);
++    tui.send(ESC);
++    let screen = tui.wait_until_for(
++        Duration::from_secs(5),
++        |screen| !screen.contains(COMPRESSING) && !screen.contains("Esc: interrupt"),
++        "the end of the turn",
++    );
++    assert!(!screen.contains("compression running"), "{screen}");
++}
++
++#[test]
++fn a_compression_that_saves_too_little_leaves_no_trace_in_the_status() {
++    // Just above what a compression has to save, before its own text counts.
++    let (provider, _sandbox, tui, summary) = full_window(30_100);
++    summary.text(&format!("Summary: {}", "a story was told. ".repeat(40)));
++    let next = provider.request();
++    let screen = tui.wait_until(|screen| !screen.contains(COMPRESSING), "the model's turn");
++    assert!(screen.contains("compression skipped"), "{screen}");
++    next.text("WENT_ON");
++    tui.wait_for_screen("WENT_ON");
++}
++
+ /// Refuses like a server that loads its model until it was asked `refusals`
+ /// times, then lists the model with its window and answers.
+ struct LoadingServer {
+-- 
+2.98.0
+

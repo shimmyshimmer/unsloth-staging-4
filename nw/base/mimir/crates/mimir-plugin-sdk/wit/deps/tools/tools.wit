@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+// Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+package mimir:tools@15.0.0;
+
+/// Invoke the tools of an owned conversation through its normal execution path.
+interface tool-invocation {
+    use mimir:plugin-core/plugin-runtime@3.0.0.{call-context};
+    use mimir:sessions/session-control@17.0.0.{session};
+    use mimir:json/types@1.0.0.{json-value};
+    use mimir:agent/agent-types@8.0.0.{tool-result, tool-definition};
+    use mimir:presentation/types@4.0.0.{tool-row-style, subagent-run-presentation};
+    /// Transient presentation update for the current admitted tool call.
+    variant update {
+        progress(string),
+        stdout(list<u8>),
+        stderr(list<u8>),
+        /// The latest state of the worker this call runs, such as an external
+        /// coding agent. With a tool whose presentation has the agent display
+        /// kind, the call renders as a subagent row and the latest progress is
+        /// its activity. Settles from the call's result unless the result sets
+        /// its own run. Text fields are single lines.
+        run(subagent-run-presentation),
+    }
+
+    resource snapshot {
+        %list: func() -> list<tool-definition>;
+        invoke: async func(name: string, input: json-value) -> result<tool-result, string>;
+    }
+    resource predecessor {
+        invoke: async func(input: json-value) -> result<tool-result, string>;
+    }
+    /// Reports one update using the host-assigned identity of `context`.
+    report: func(context: borrow<call-context>, update: update) -> result<_, string>;
+    /// Styles the row of the call identified by `context`; the latest style
+    /// persists with the call and the result's presentation still sets the
+    /// final title. Each text is one non-blank line of at most 120 characters
+    /// for the title, 64 for the key, 60 for the label and 80 for the item.
+    style-row: func(context: borrow<call-context>, style: tool-row-style) -> result<_, string>;
+
+    acquire: async func(context: borrow<call-context>, target: option<borrow<session>>) -> result<snapshot, string>;
+    pinned-predecessor: func(context: borrow<call-context>) -> result<option<predecessor>, string>;
+}
