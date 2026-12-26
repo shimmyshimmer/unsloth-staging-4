@@ -1166,12 +1166,6 @@ def _server_anon_mib() -> Optional[int]:
     return _rss_anon_mib()
 
 
-def _server_mapped_mib(client: Any) -> int:
-    from .diffusion_memory import _mapped_denoiser_mib
-    ref = client.pipe_ref
-    return _mapped_denoiser_mib(ref() if ref is not None else None)
-
-
 def _encode_room_mib(client: Any) -> Optional[int]:
     from .video_ltx25_te_worker import _encode_room_mib as worker_room
     device = client.config.get("device")
@@ -1430,6 +1424,9 @@ def _park_for_encode(pipe: Any, device: Any, need_mib: int) -> Optional[Callable
 
 def lend_resident_dit_for_encode(pipe: Any, client: Any) -> Optional[Callable[..., None]]:
     """On the second card, ``client.make_room`` lends only if that card is full."""
+    from .diffusion_memory import _mapped_denoiser_mib
+
+    client.denoiser_mapped_mib = _mapped_denoiser_mib(pipe)
     if getattr(client, "own_card", None) is None or not client.on_own_card():
         return _lend_for_encode(pipe, client)
     restores: list = []
@@ -1626,7 +1623,7 @@ class Ltx25TextEncoderClient:
         self.renders = 0
         self._hold = 0
         self._batch_render: Optional[dict] = None
-        self.pipe_ref: Any = None
+        self.denoiser_mapped_mib = 0
 
     def start(self) -> None:
         import multiprocessing as mp
@@ -1888,7 +1885,7 @@ class Ltx25TextEncoderClient:
                     **request,
                     "server_reserved_mib": _server_reserved_mib(self.config.get("device")),
                     "server_anon_mib": _server_anon_mib(),
-                    "server_mapped_mib": _server_mapped_mib(self),
+                    "server_mapped_mib": self.denoiser_mapped_mib,
                     "own_card": self.wanted_own_card(),
                     # The first render's prompts are encoded beside the denoiser; then the encoder moves.
                     "own_card_now": self.renders > 1,
@@ -2083,7 +2080,6 @@ class Ltx25TextEncoderClient:
 
 def install_remote_encode_prompt(pipe: Any, client: Ltx25TextEncoderClient) -> None:
     """Must keep diffusers' ``encode_prompt`` signature and semantics, so Studio's prompt cache can wrap it."""
-    client.pipe_ref = weakref.ref(pipe)
 
     def encode_prompt(
         prompt: Any = None,
