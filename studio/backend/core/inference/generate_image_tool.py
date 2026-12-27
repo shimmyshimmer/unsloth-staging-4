@@ -9,7 +9,9 @@ import concurrent.futures
 import json
 import logging
 import os
+import re
 import shutil
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -32,6 +34,20 @@ ERR_TIMEOUT = "Error: image generation took too long and was stopped."
 ERR_OTHER_ACCOUNT = (
     "Error: another account is generating on the image model. Try again when it finishes."
 )
+# As many as one request on the Images page. A model may repeat this tool without end, and each call is paid for.
+_MAX_CONNECTED_PER_REPLY = 10
+_CONNECTED_ORDER_LOCK = threading.Lock()
+# Not an "Error: ..." text: the loop would tell the model to try another way.
+ENOUGH_ORDERED = (
+    "Paused: this reply already ordered {ordered} pictures from {model}, and each one is billed to the user's own "
+    "account. {made} arrived; they are in this chat and in the Images gallery. Do not call generate_image again in "
+    "this reply. Tell the user in plain words how many pictures were made, that you stopped so the bill does not "
+    "grow unnoticed, and that you can make up to {ordered} more if they ask for more in their next message."
+)
+STILL_DRAWING = (
+    "The provider is still drawing this picture and charges for it either way. It is saved to the Images "
+    "gallery when it arrives. Do not order it again; tell the user where to find it."
+)
 ERR_NO_LOOP = "Error: Unsloth Studio could not reach its server loop to run this tool. Try again."
 
 _DESCRIPTION = (
@@ -46,6 +62,24 @@ _CREATE_IMAGE_NOTE = (
     " The user turned on Create image: call this whenever their message asks for, describes"
     " or changes an image, and answer anything else in text."
 )
+
+
+def _edit_image_property() -> dict:
+    from core.inference.chat_media_swap import attached_pictures
+
+    count = len(attached_pictures.get())
+    named = "its file name as reported when it was made"
+    if count:
+        span = "attached-1" if count == 1 else f"attached-1 to attached-{count}, in the order sent"
+        named += f", or for one the user attached {span}"
+    return {
+        "type": "string",
+        "description": f"To change a picture already in this chat, {named}; the prompt then says what to change. "
+        "Omit it for a new picture.",
+    }
+
+
+_CONNECTED_MAX_SIDE = 2048
 
 # Even a no-limit chat gets a ceiling, so a stuck render cannot hold the turn forever.
 _MAX_WAIT_S = 900.0
@@ -327,6 +361,8 @@ def generate_image_schema(status: dict) -> dict:
     offers = chat_loras(status)
     if offers:
         properties["loras"] = _loras_property(offers)
+    if "edit" in (status.get("workflows") or ()):
+        properties["edit_image"] = _edit_image_property()
     from core.inference.chat_media_swap import request_image_model, swap_enabled
 
     description = _DESCRIPTION.format(width = default_w, height = default_h)
@@ -345,6 +381,101 @@ def generate_image_schema(status: dict) -> dict:
             "parameters": {"type": "object", "properties": properties, "required": ["prompt"]},
         },
     }
+
+
+def connected_image_schema(model: str) -> dict:
+    side = {"type": "integer", "minimum": _MIN_SIDE, "maximum": _CONNECTED_MAX_SIDE}
+    return {
+        "type": "function",
+        "function": {
+            "name": GENERATE_IMAGE_TOOL_NAME,
+            "description": (
+                f"Generate one image with {model}, which the user connected. Write the full prompt yourself from "
+                "the user's request: subject, setting, style, lighting and composition."
+                + _CREATE_IMAGE_NOTE
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string", "description": "The full image prompt."},
+                    "width": {**side, "description": "Width in pixels. Default 1024."},
+                    "height": {**side, "description": "Height in pixels. Default 1024."},
+                    "edit_image": _edit_image_property(),
+                },
+                "required": ["prompt"],
+            },
+        },
+    }
+
+
+_EDIT_SOURCE_MAX_SIDE = 4096
+_EDIT_SOURCE_MAX_PIXELS = 120_000_000
+
+
+def _within_max_side(source: str) -> str:
+    """A phone photo can be larger than any engine takes; nobody in a chat can resize it first."""
+    import base64
+    import io
+
+    from PIL import Image
+
+    from .image_orientation import exif_upright
+
+    try:
+        with Image.open(io.BytesIO(base64.b64decode(source.rpartition(",")[2]))) as image:
+            width, height = image.size
+            if max(width, height) <= _EDIT_SOURCE_MAX_SIDE:
+                return source
+            if width * height > _EDIT_SOURCE_MAX_PIXELS:
+                raise ValueError(f"a picture of {width}x{height} pixels is too large to edit.")
+            side = (_EDIT_SOURCE_MAX_SIDE, _EDIT_SOURCE_MAX_SIDE)
+            image.draft("RGB", side)
+            kind, profile = image.format, image.info.get("icc_profile")
+            image = exif_upright(image)
+            image.thumbnail(side, Image.LANCZOS)
+            out = io.BytesIO()
+            if kind == "JPEG":
+                image.save(out, format = "JPEG", quality = 95, icc_profile = profile)
+            else:
+                image.save(out, format = "PNG", compress_level = 1)
+    except OSError:
+        # The run itself says that it cannot read the picture.
+        return source
+    return base64.b64encode(out.getvalue()).decode("ascii")
+
+
+def _edit_fields(arguments: dict, workdir: str) -> dict[str, Any]:
+    name = arguments.get("edit_image")
+    if not isinstance(name, str) or not name.strip():
+        return {}
+    import base64
+
+    from core.inference.chat_media_swap import attached_pictures
+    from core.library import gallery_id_of_chat_copy
+
+    pictures = attached_pictures.get()
+    if match := re.fullmatch(r"attached-(\d{1,3})", name.strip().lower()):
+        at = int(match[1]) - 1
+        if not 0 <= at < len(pictures):
+            raise ValueError(f"there is no picture named '{name.strip()}' in this chat.")
+        if len(pictures[at]) > _MAX_EDIT_SOURCE_BYTES * 4 // 3:
+            raise ValueError(f"'{name.strip()}' is too large to edit.")
+        return {"workflow": "edit", "init_image": _within_max_side(pictures[at])}
+    leaf = os.path.basename(name.strip().replace("\\", "/"))
+    source = os.path.join(workdir, leaf)
+    if not leaf or leaf.startswith(".") or os.path.islink(source) or not os.path.isfile(source):
+        raise ValueError(f"there is no picture named '{leaf}' in this chat.")
+    if os.path.getsize(source) > _MAX_EDIT_SOURCE_BYTES:
+        raise ValueError(f"'{leaf}' is too large to edit.")
+    with open(source, "rb") as handle:
+        data = handle.read()
+    fields = {"workflow": "edit", "init_image": base64.b64encode(data).decode("ascii")}
+    if image_id := gallery_id_of_chat_copy(source):
+        fields["source_image_id"] = image_id
+    return fields
+
+
+_MAX_EDIT_SOURCE_BYTES = 20 * 1024 * 1024
 
 
 def offers_txt2img(status: dict) -> bool:
@@ -371,7 +502,12 @@ def _snap_size(arguments: dict, status: dict) -> tuple[int, int]:
     return w, h
 
 
-def _build_request(arguments: dict, prompt: str, status: dict):
+def _build_request(
+    arguments: dict,
+    prompt: str,
+    status: dict,
+    workdir: str = "",
+):
     from models.inference import DiffusionGenerateRequest
 
     # Omitted steps and guidance stay unset so the core uses the loaded model's own defaults.
@@ -386,6 +522,12 @@ def _build_request(arguments: dict, prompt: str, status: dict):
     loras = _lora_selection(arguments.get("loras"), status)
     if loras is not None:
         fields["loras"] = loras
+    edit = _edit_fields(arguments, workdir)
+    if edit and "edit" not in (status.get("workflows") or ()):
+        raise ValueError(
+            "the loaded image model cannot change an existing picture. Omit edit_image."
+        )
+    fields.update(edit)
     return DiffusionGenerateRequest(**fields)
 
 
@@ -493,10 +635,8 @@ def _names_resident(selected: str, status: dict) -> bool:
 def _run(arguments: dict, workdir: str, cancel_event, timeout: Optional[float]) -> str:
     import asyncio
 
-    from fastapi import HTTPException
-
     from core.inference.generation_ticket import GenerationTicket
-    from core.inference.gpu_arbiter import DIFFUSION, GpuBusyForAnotherAccountError
+    from core.inference.gpu_arbiter import DIFFUSION
     from core.inference.media_chat_tools import media_chat_status, server_loop
     from core.inference.media_keepwarm import engine_if_imported
     from utils.account_context import arun_as, current_account
@@ -508,14 +648,19 @@ def _run(arguments: dict, workdir: str, cancel_event, timeout: Optional[float]) 
     loop = server_loop()
     if loop is None:
         return ERR_NO_LOOP
+    from core.inference.chat_media_swap import request_image_model
+    from core.inference.hosted_images import parse_generator
+
+    if connected := parse_generator(request_image_model.get()):
+        return _run_connected(
+            connected, arguments, prompt, workdir, cancel_event, timeout, account, loop
+        )
     status = media_chat_status("text-to-image")
     if status is None:
         from core.inference import chat_media_swap
         if not chat_media_swap.swap_enabled():
             return ERR_NOT_LOADED
         return _run_with_swap(arguments, prompt, workdir, cancel_event, timeout, account, loop)
-    from core.inference.chat_media_swap import request_image_model
-
     pinned_resident = None
     if selected := request_image_model.get():
         from core.inference.media_auto_switch import _resolve_pick, _retired_copy_as_base
@@ -538,7 +683,7 @@ def _run(arguments: dict, workdir: str, cancel_event, timeout: Optional[float]) 
     if progress is not None and progress().get("active"):
         return ERR_BUSY
     try:
-        request = _build_request(arguments, prompt, status)
+        request = _build_request(arguments, prompt, status, workdir)
     except (TypeError, ValueError) as exc:
         errors = getattr(exc, "errors", None)
         message = errors()[0].get("msg") if callable(errors) and errors() else str(exc)
@@ -548,6 +693,99 @@ def _run(arguments: dict, workdir: str, cancel_event, timeout: Optional[float]) 
     future = asyncio.run_coroutine_threadsafe(
         arun_as(account, _generate(request, ticket, pinned_resident = pinned_resident)), loop
     )
+    return _await_render(
+        future, lambda: _stop(future, ticket), prompt, workdir, cancel_event, timeout, account
+    )
+
+
+def _own_computer(provider_id: str) -> bool:
+    from core.inference.remote_unsloth import REMOTE_UNSLOTH_PROVIDER_TYPE
+    from storage import providers_db
+
+    row = providers_db.get_provider(provider_id)
+    return row is not None and row["provider_type"] == REMOTE_UNSLOTH_PROVIDER_TYPE
+
+
+def _run_connected(
+    connected: tuple[str, str],
+    arguments: dict,
+    prompt: str,
+    workdir: str,
+    cancel_event,
+    timeout: Optional[float],
+    account,
+    loop,
+) -> str:
+    import asyncio
+
+    from models.inference import DiffusionGenerateRequest
+    from routes.inference import _external_image_generation
+    from utils.account_context import arun_as
+
+    from core.inference.chat_media_swap import connected_orders
+
+    provider_id, model = connected
+    # The user's own computer charges nothing, and Stop reaches it.
+    paid = not _own_computer(provider_id)
+    ordered = connected_orders.get() if paid else None
+
+    def side(name: str) -> int:
+        value = arguments.get(name)
+        value = int(value or 1024)
+        return min(_CONNECTED_MAX_SIDE, max(_MIN_SIDE, round(value / 16) * 16))
+
+    sized = arguments.get("width") or arguments.get("height")
+    try:
+        request = DiffusionGenerateRequest(
+            prompt = prompt,
+            **({"width": side("width"), "height": side("height")} if sized else {}),
+            provider_id = provider_id,
+            model = model,
+            **_edit_fields(arguments, workdir),
+        )
+    except (TypeError, ValueError) as exc:
+        return f"Error: invalid generate_image arguments: {exc}"
+    if ordered is not None:
+        # Tool calls of one reply can run at the same time.
+        with _CONNECTED_ORDER_LOCK:
+            turn = len(ordered)
+            if turn >= _MAX_CONNECTED_PER_REPLY:
+                return ENOUGH_ORDERED.format(ordered = turn, made = sum(ordered), model = model)
+            ordered.append(False)
+    future = asyncio.run_coroutine_threadsafe(
+        arun_as(account, _external_image_generation(request, None)), loop
+    )
+    text = _await_render(
+        future,
+        future.cancel,
+        prompt,
+        workdir,
+        cancel_event,
+        timeout,
+        account,
+        late = STILL_DRAWING if paid else None,
+    )
+    if ordered is not None:
+        ordered[turn] = text.startswith("Generated")
+    return text
+
+
+def _await_render(
+    future,
+    stop,
+    prompt: str,
+    workdir: str,
+    cancel_event,
+    timeout: Optional[float],
+    account,
+    *,
+    late: Optional[str] = None,
+) -> str:
+    """``late``: the answer for a picture that goes on without this tool once the time is up."""
+    from fastapi import HTTPException
+
+    from core.inference.gpu_arbiter import GpuBusyForAnotherAccountError
+
     limit = _MAX_WAIT_S if timeout is None or timeout >= 9999 else max(1.0, float(timeout))
     deadline = time.monotonic() + limit
     stopped = None
@@ -555,9 +793,11 @@ def _run(arguments: dict, workdir: str, cancel_event, timeout: Optional[float]) 
         if cancel_event is not None and cancel_event.is_set():
             stopped = ERR_STOPPED
         elif time.monotonic() >= deadline:
+            if late:
+                return late
             stopped = ERR_TIMEOUT
         if stopped:
-            _stop(future, ticket)
+            stop()
             break
         concurrent.futures.wait([future], timeout = _POLL_S)
     # A render that finished inside the stop window is still a saved image: hand it over.
@@ -580,8 +820,11 @@ def _result_text(response, prompt: str, workdir: str, account) -> str:
     image = response.images[0]
     saved = _save_to_workdir(image, workdir, account)
     shown = " ".join(prompt.split())[:_PROMPT_ECHO_CHARS]
+    # A cloud model reports no seed; another computer running Unsloth does.
+    unknown = image.model_kind == "connection" and image.provider_type != "unsloth_studio"
+    seed = "" if unknown else f" (seed {image.seed})"
     text = (
-        f"Generated a {image.width}x{image.height} image (seed {image.seed}) and saved it as "
+        f"Generated a {image.width}x{image.height} image{seed} and saved it as "
         f"{saved['name']}. Prompt used: {shown}"
     )
     return (
@@ -608,7 +851,7 @@ def _run_with_swap(arguments, prompt, workdir, cancel_event, timeout, account, l
         if not offers_txt2img(status):
             return ERR_EDIT_ONLY
         try:
-            request = _build_request(arguments, prompt, status)
+            request = _build_request(arguments, prompt, status, workdir)
         except (TypeError, ValueError) as exc:
             return f"Error: invalid generate_image arguments: {exc}"
         if should_abort():

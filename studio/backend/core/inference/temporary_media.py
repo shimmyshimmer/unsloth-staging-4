@@ -4,9 +4,10 @@
 from __future__ import annotations
 
 import time
+from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 from core.inference import gallery_flags
 from loggers import get_logger
@@ -16,6 +17,19 @@ logger = get_logger(__name__)
 temporary_chat: ContextVar[Optional[str]] = ContextVar("temporary_chat", default = None)
 
 _KEEP_S = 24 * 3600
+
+
+@contextmanager
+def made_in(chat_id: Optional[str]) -> Iterator[None]:
+    """``chat_id`` names an unsaved chat ("" before its first message); None changes nothing."""
+    if chat_id is None:
+        yield
+        return
+    token = temporary_chat.set(chat_id)
+    try:
+        yield
+    finally:
+        temporary_chat.reset(token)
 
 
 def _galleries() -> tuple:
@@ -41,9 +55,15 @@ def unsaved_chats() -> set[str]:
     return {chat_id for chat_id in chats if not _saved(chat_id)}
 
 
-def hold(directory: Path, item_id: str) -> None:
-    """Call before the item's file is in place, or a listing may show it."""
+def hold(
+    directory: Path,
+    item_id: str,
+    source_id: Optional[str] = None,
+) -> None:
+    """Call before the item's file is in place, or a listing may show it. An edit of a held picture is held with it."""
     chat_id = temporary_chat.get()
+    if chat_id is None and source_id:
+        chat_id = gallery_flags.held(directory).get(source_id, {}).get("chat")
     if chat_id is None:
         return
     with gallery_flags.exclusive(directory):

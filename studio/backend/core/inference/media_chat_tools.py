@@ -42,20 +42,41 @@ def media_chat_status(task: str) -> Optional[dict]:
     return status
 
 
-def offered_media_chat_tools(enabled_tools) -> list[dict]:
-    from core.inference.generate_image_tool import generate_image_schema, offers_txt2img
-    from core.inference.generate_video_tool import generate_video_schema
+def _workflows_after_swap() -> list[str]:
+    """Of the model the swap would load, by its name; an unknown one refuses an edit itself, once loaded."""
+    from core.inference.chat_media_swap import named_image_model
+    from core.inference.diffusion import _family_workflows
+    from core.inference.diffusion_families import detect_family
 
+    name = named_image_model()
+    family = detect_family(name) if name else None
+    return _family_workflows(family) if family else ["txt2img", "edit"]
+
+
+def offered_media_chat_tools(enabled_tools) -> list[dict]:
+    from core.inference.chat_media_swap import request_image_model
+    from core.inference.generate_image_tool import (
+        connected_image_schema,
+        generate_image_schema,
+        offers_txt2img,
+    )
+    from core.inference.generate_video_tool import generate_video_schema
+    from core.inference.hosted_images import parse_generator
+
+    connected = parse_generator(request_image_model.get())
     tools: list[dict] = []
     for name, task in _TOOL_TASKS:
         if name not in enabled_tools:
+            continue
+        if name == "generate_image" and connected is not None:
+            tools.append(connected_image_schema(connected[1]))
             continue
         status = media_chat_status(task)
         if status is None:
             if name == "generate_image":
                 from core.inference.chat_media_swap import chat_can_swap
                 if chat_can_swap():
-                    tools.append(generate_image_schema({}))
+                    tools.append(generate_image_schema({"workflows": _workflows_after_swap()}))
             continue
         if name == "generate_image":
             if offers_txt2img(status):
