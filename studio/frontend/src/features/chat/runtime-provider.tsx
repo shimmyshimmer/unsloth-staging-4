@@ -2743,6 +2743,7 @@ function useStudioRuntimeAdapters(
         return item.remoteId === threadId || item.id === threadId;
       },
       recoverCurrentThread,
+      () => ownsVisibleThread() && aui.thread().getState().isLoading,
     );
     const unwatchRemote = watchRemoteHistory({
       threadId: () => aui.threadListItem().getState().remoteId ?? null,
