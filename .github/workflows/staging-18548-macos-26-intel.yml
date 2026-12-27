@@ -1,0 +1,167 @@
+name: "staging-18548 macos-26-intel"
+on:
+  push:
+    branches: ["pr-18548-macsession-ci"]
+    paths-ignore:
+      - '**/*.md'
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  test:
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+    env:
+      UNSLOTH_COMPILE_DISABLE: '1'
+      UNSLOTH_IS_PRESENT: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r studio/backend/requirements/studio.txt pytest pytest-asyncio pytest-timeout python-multipart psutil
+      - name: Firewall web
+        if: ${{ !cancelled() }}
+        timeout-minutes: 4
+        shell: python
+        env:
+          UNSLOTH_STUDIO_HOME: ${{ runner.temp }}/fw0
+          PYTHONPATH: studio/backend
+        run: |
+          import sys, subprocess, pathlib
+          log=pathlib.Path('fw0.txt')
+          cmd=[sys.executable,'-u','-c','import faulthandler,sys; faulthandler.dump_traceback_later(90,repeat=True); import pytest;sys.exit(pytest.main())','-vv','--tb=short','studio/backend/tests/test_network_firewall.py','-k','(github or search or approval or transcript)']
+          with log.open("w") as fp:
+              try:
+                  rc=subprocess.run(cmd,stdout=fp,stderr=subprocess.STDOUT,timeout=165,start_new_session=True).returncode
+              except subprocess.TimeoutExpired:
+                  rc=124
+          print(log.read_text()[-15000:])
+          sys.exit(rc)
+      - name: Firewall proxy
+        if: ${{ !cancelled() }}
+        timeout-minutes: 4
+        shell: python
+        env:
+          UNSLOTH_STUDIO_HOME: ${{ runner.temp }}/fw1
+          PYTHONPATH: studio/backend
+        run: |
+          import sys, subprocess, pathlib
+          log=pathlib.Path('fw1.txt')
+          cmd=[sys.executable,'-u','-c','import faulthandler,sys; faulthandler.dump_traceback_later(90,repeat=True); import pytest;sys.exit(pytest.main())','-vv','--tb=short','studio/backend/tests/test_network_firewall.py','-k','not (github or search or approval or transcript) and (proxy)']
+          with log.open("w") as fp:
+              try:
+                  rc=subprocess.run(cmd,stdout=fp,stderr=subprocess.STDOUT,timeout=165,start_new_session=True).returncode
+              except subprocess.TimeoutExpired:
+                  rc=124
+          print(log.read_text()[-15000:])
+          sys.exit(rc)
+      - name: Firewall hook
+        if: ${{ !cancelled() }}
+        timeout-minutes: 4
+        shell: python
+        env:
+          UNSLOTH_STUDIO_HOME: ${{ runner.temp }}/fw2
+          PYTHONPATH: studio/backend
+        run: |
+          import sys, subprocess, pathlib
+          log=pathlib.Path('fw2.txt')
+          cmd=[sys.executable,'-u','-c','import faulthandler,sys; faulthandler.dump_traceback_later(90,repeat=True); import pytest;sys.exit(pytest.main())','-vv','--tb=short','studio/backend/tests/test_network_firewall.py','-k','not (github or search or approval or transcript) and not (proxy) and (checkpoint_hook)']
+          with log.open("w") as fp:
+              try:
+                  rc=subprocess.run(cmd,stdout=fp,stderr=subprocess.STDOUT,timeout=165,start_new_session=True).returncode
+              except subprocess.TimeoutExpired:
+                  rc=124
+          print(log.read_text()[-15000:])
+          sys.exit(rc)
+      - name: Firewall tools
+        if: ${{ !cancelled() }}
+        timeout-minutes: 4
+        shell: python
+        env:
+          UNSLOTH_STUDIO_HOME: ${{ runner.temp }}/fw3
+          PYTHONPATH: studio/backend
+        run: |
+          import sys, subprocess, pathlib
+          log=pathlib.Path('fw3.txt')
+          cmd=[sys.executable,'-u','-c','import faulthandler,sys; faulthandler.dump_traceback_later(90,repeat=True); import pytest;sys.exit(pytest.main())','-vv','--tb=short','studio/backend/tests/test_network_firewall.py','-k','not (github or search or approval or transcript) and not (proxy) and not (checkpoint_hook) and (outside_the_os_sandbox or saved_chat)']
+          with log.open("w") as fp:
+              try:
+                  rc=subprocess.run(cmd,stdout=fp,stderr=subprocess.STDOUT,timeout=165,start_new_session=True).returncode
+              except subprocess.TimeoutExpired:
+                  rc=124
+          print(log.read_text()[-15000:])
+          sys.exit(rc)
+      - name: Firewall Windows stand-in
+        if: ${{ !cancelled() }}
+        timeout-minutes: 4
+        shell: python
+        env:
+          UNSLOTH_STUDIO_HOME: ${{ runner.temp }}/fw4
+          PYTHONPATH: studio/backend
+        run: |
+          import sys, subprocess, pathlib
+          log=pathlib.Path('fw4.txt')
+          cmd=[sys.executable,'-u','-c','import faulthandler,sys; faulthandler.dump_traceback_later(90,repeat=True); import pytest;sys.exit(pytest.main())','-vv','--tb=short','studio/backend/tests/test_network_firewall.py','-k','not (github or search or approval or transcript) and not (proxy) and not (checkpoint_hook) and not (outside_the_os_sandbox or saved_chat) and (windows_mxc)']
+          with log.open("w") as fp:
+              try:
+                  rc=subprocess.run(cmd,stdout=fp,stderr=subprocess.STDOUT,timeout=165,start_new_session=True).returncode
+              except subprocess.TimeoutExpired:
+                  rc=124
+          print(log.read_text()[-15000:])
+          sys.exit(rc)
+      - name: Firewall checkpoint
+        if: ${{ !cancelled() }}
+        timeout-minutes: 4
+        shell: python
+        env:
+          UNSLOTH_STUDIO_HOME: ${{ runner.temp }}/fw5
+          PYTHONPATH: studio/backend
+        run: |
+          import sys, subprocess, pathlib
+          log=pathlib.Path('fw5.txt')
+          cmd=[sys.executable,'-u','-c','import faulthandler,sys; faulthandler.dump_traceback_later(90,repeat=True); import pytest;sys.exit(pytest.main())','-vv','--tb=short','studio/backend/tests/test_network_firewall.py','-k','not (github or search or approval or transcript) and not (proxy) and not (checkpoint_hook) and not (outside_the_os_sandbox or saved_chat) and not (windows_mxc) and (checkpoint)']
+          with log.open("w") as fp:
+              try:
+                  rc=subprocess.run(cmd,stdout=fp,stderr=subprocess.STDOUT,timeout=165,start_new_session=True).returncode
+              except subprocess.TimeoutExpired:
+                  rc=124
+          print(log.read_text()[-15000:])
+          sys.exit(rc)
+      - name: Firewall remaining
+        if: ${{ !cancelled() }}
+        timeout-minutes: 4
+        shell: python
+        env:
+          UNSLOTH_STUDIO_HOME: ${{ runner.temp }}/fw6
+          PYTHONPATH: studio/backend
+        run: |
+          import sys, subprocess, pathlib
+          log=pathlib.Path('fw6.txt')
+          cmd=[sys.executable,'-u','-c','import faulthandler,sys; faulthandler.dump_traceback_later(90,repeat=True); import pytest;sys.exit(pytest.main())','-vv','--tb=short','studio/backend/tests/test_network_firewall.py','-k','not (github or search or approval or transcript) and not (proxy) and not (checkpoint_hook) and not (outside_the_os_sandbox or saved_chat) and not (windows_mxc) and not (checkpoint)']
+          with log.open("w") as fp:
+              try:
+                  rc=subprocess.run(cmd,stdout=fp,stderr=subprocess.STDOUT,timeout=165,start_new_session=True).returncode
+              except subprocess.TimeoutExpired:
+                  rc=124
+          print(log.read_text()[-15000:])
+          sys.exit(rc)
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020  # v7.0.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: studio/frontend/package-lock.json
+      - name: Install frontend deps
+        working-directory: studio/frontend
+        run: npm ci --no-fund --no-audit
+      - name: Node tests
+        working-directory: studio/frontend
+        run: node --experimental-strip-types --test tests/browser-agent-executor.test.ts tests/generation-tool-recovery.test.ts tests/network-firewall-api.test.ts tests/thinking-fold.test.ts
