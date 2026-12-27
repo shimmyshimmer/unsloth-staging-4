@@ -931,3 +931,26 @@ def test_audio_is_still_not_forwarded_to_a_connection(upstream):
     assert response.status_code == 400
     assert "Audio is not forwarded" in response.json()["detail"]["message"]
     assert upstream.calls == []
+
+
+def test_connection_decisions_share_the_allowance(upstream, monkeypatch):
+    from core.inference import api_monitor, token_limit
+    from storage import studio_db
+    from storage.api_usage_db import record_api_usage
+
+    client = _client()
+    saved = client.put("/api/settings/systemone", json = {"model": _connection()})
+    assert saved.status_code == 200, saved.text
+    monitor = api_monitor.ApiMonitor(terminal_callback = record_api_usage)
+    monkeypatch.setattr(api_monitor, "api_monitor", monitor)
+    assert studio_db.compare_and_set_app_setting(
+        "token_limit", None, {"enabled": True, "limit": 50}
+    )
+    assert _post(client, "default").json() == UPSTREAM
+    assert token_limit.status()["used"] == 50
+    response = _post(client, "default")
+    assert response.status_code == 429, response.text
+    assert int(response.headers["retry-after"]) > 0
+    assert response.json()["detail"]["error_type"] == "api_usage_error"
+    assert "token limit" in response.json()["detail"]["message"]
+    assert len(upstream.calls) == 1

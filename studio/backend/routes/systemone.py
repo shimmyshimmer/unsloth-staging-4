@@ -420,6 +420,14 @@ async def _connection_decide(
         )
     if not config["is_enabled"]:
         raise _error(503, "api_usage_error", f"Provider '{config['display_name']}' is turned off.")
+    from core.inference import token_limit
+
+    try:
+        metered = await token_limit.admit(None)
+    except HTTPException as exc:
+        # Both the HTTP and MCP decision clients read this error shape.
+        exc.detail = {"error_type": "api_usage_error", "message": str(exc.detail)}
+        raise
     try:
         base_url = await asyncio.to_thread(validate_provider_base_url, config["base_url"])
     except ValueError as exc:
@@ -444,6 +452,26 @@ async def _connection_decide(
         raise _error(
             502, "api_error", f"'{config['display_name']}' did not answer in the System One format."
         )
+    if metered and isinstance(usage := result.get("usage"), dict):
+        from core.inference.api_monitor import api_monitor
+        from utils.account_context import current_account
+
+        account = current_account()
+        entry = api_monitor.start(
+            endpoint = "/v1/systemone",
+            method = "POST",
+            model = connection.model,
+            prompt = "",
+            subject = account.username,
+            via_api_key = account.via_api_key,
+        )
+        api_monitor.set_usage(
+            entry,
+            prompt_tokens = usage.get("input_tokens"),
+            completion_tokens = usage.get("output_tokens"),
+            total_tokens = usage.get("total_tokens"),
+        )
+        api_monitor.finish(entry)
     return result
 
 

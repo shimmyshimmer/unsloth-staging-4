@@ -17,6 +17,7 @@ from typing import Any, AsyncIterator, Iterator
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
 
+from core.inference.api_monitor import override_claim, override_claim_scope
 from core.inference.llama_keepwarm import InferenceActivityReservation
 from core.inference.sse import SSEDecoder
 from core.training.account_jobs import sweepable_job_accounts
@@ -671,7 +672,7 @@ class ChatGenerationSupervisor:
         cancel_event: threading.Event | None = None,
         activity: InferenceActivityReservation | None = None,
     ) -> None:
-        with track_first_token_wait() as first_token_wait:
+        with track_first_token_wait() as first_token_wait, override_claim_scope({}):
             await self._produce_run(run_id, cancel_event, activity, first_token_wait)
 
     async def _produce_run(
@@ -781,6 +782,8 @@ class ChatGenerationSupervisor:
                 request_payload.pop("research_handoff", None)
                 timezone_headers = request_payload.pop(db.TIMEZONE_HEADERS_FIELD, None)
                 via_api_key = request_payload.pop(db.API_MONITOR_ORIGIN_FIELD, None)
+                if spent := request_payload.pop(db.TOKEN_LIMIT_OVERRIDE_FIELD, None):
+                    override_claim()["spent"] = spent
                 use_chat_model = request_payload.pop(db.CHAT_MODEL_FIELD, False)
                 _attach_embedded_media(request_payload, self._detached_media.pop(run_id, {}))
                 payload = ChatCompletionRequest.model_validate(request_payload)

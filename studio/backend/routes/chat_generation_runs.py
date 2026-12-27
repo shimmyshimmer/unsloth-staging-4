@@ -21,6 +21,7 @@ from auth.authentication import get_current_subject
 from auth import policy
 from state import active_generations, run_subscribers, unattended_runs
 from utils.account_context import current_account, current_account_id, run_as
+from core.inference import token_limit
 from core.inference.chat_generation_runs import detach_embedded_media
 from core.inference.llama_keepwarm import inference_lifecycle_gate
 from models.inference import ChatCompletionRequest
@@ -465,6 +466,22 @@ def _event_cursor(after: int | None, last_event_id: str | None) -> int:
     return max(after or 0, header_after)
 
 
+def _create_metered_run(**kwargs):
+    # Keep admission and handoff in one worker, even if the HTTP caller disconnects.
+    if db.get_run_state(kwargs["run_id"]) is not None:
+        return db.create_run(**kwargs)
+    spent = token_limit.enforce()
+    if spent:
+        kwargs["request_payload"][db.TOKEN_LIMIT_OVERRIDE_FIELD] = spent
+    created = False
+    try:
+        run, created = db.create_run(**kwargs)
+        return run, created
+    finally:
+        if spent and not created:
+            token_limit.restore_override(spent)
+
+
 @router.post("", status_code = 202)
 async def create_chat_generation_run(
     payload: CreateChatGenerationRun,
@@ -491,7 +508,7 @@ async def create_chat_generation_run(
         _require_available_supervisor_run_id(payload.runId)
         try:
             run, created = await asyncio.to_thread(
-                db.create_run,
+                _create_metered_run if await token_limit.active() else db.create_run,
                 run_id = payload.runId,
                 owner_subject = current_subject,
                 thread_id = payload.threadId,

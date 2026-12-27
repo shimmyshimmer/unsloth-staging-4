@@ -13,6 +13,8 @@ import threading
 import time
 import uuid
 from collections import deque
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -28,6 +30,22 @@ from storage.api_usage_db import (
 
 logger = logging.getLogger(__name__)
 TerminalCallback = Callable[[ApiUsageReceipt], None]
+
+
+_override_claim: ContextVar[Optional[dict]] = ContextVar("token_override_claim", default = None)
+
+
+@contextmanager
+def override_claim_scope(claim: dict):
+    token = _override_claim.set(claim)
+    try:
+        yield claim
+    finally:
+        _override_claim.reset(token)
+
+
+def override_claim() -> Optional[dict]:
+    return _override_claim.get()
 
 
 _MAX_ENTRIES = 50
@@ -185,6 +203,9 @@ class ApiMonitorEntry:
     account_id: str = field(default_factory = current_account_id)
     # True for sk-unsloth callers only: the panel auto-opens on these.
     via_api_key: bool = False
+    override_claim: Optional[dict] = None
+    prompt_chars: Optional[int] = None
+    reply_chars: int = 0
     started_monotonic: float = 0.0
     finished_monotonic: Optional[float] = None
     reply: str = ""
@@ -406,6 +427,11 @@ class ApiMonitor:
     ) -> str:
         if not self._enabled:
             return ""
+        from core.inference.token_limit import enabled
+
+        metered = enabled() and not (
+            "/audio/" in endpoint or "/images/" in endpoint or "/videos/" in endpoint
+        )
         now = time.time()
         entry = ApiMonitorEntry(
             id = f"apireq_{uuid.uuid4().hex}",
@@ -414,6 +440,8 @@ class ApiMonitor:
             # str(): a raw JSON body can carry any type, and a non-string breaks the UI.
             model = str(model) if model else "default",
             prompt = prompt or "",
+            prompt_chars = len(prompt or "") if metered else None,
+            override_claim = _override_claim.get() if metered else None,
             status = "running",
             started_at = now,
             updated_at = now,
@@ -575,6 +603,10 @@ class ApiMonitor:
                 if entry.reply and not entry.reply.endswith("\n"):
                     text = "\n" + text
                 entry.openai_stream_last_segment_was_tool = False
+            if entry.prompt_chars is not None:
+                entry.reply_chars += len(text)
+                if entry.override_claim is not None:
+                    entry.override_claim["generated"] = True
             # Only a streaming delta stamps TTFT; a full-response append is end-to-end latency.
             if stamp_first_token:
                 entry.running_phase = "token_generation"
@@ -766,6 +798,7 @@ class ApiMonitor:
             if entry is None:
                 return
             entry.reply = _trim(text, _MAX_REPLY_CHARS)
+            entry.reply_chars = len(text)
             _advance_updated_at(entry)
 
     def set_perf(
@@ -964,16 +997,34 @@ class ApiMonitor:
     def _terminal_notification_locked(
         self, entry: ApiMonitorEntry
     ) -> Optional[tuple[Optional[str], TerminalCallback, ApiUsageReceipt]]:
+        if entry.override_claim is not None:
+            if entry.completion_tokens or entry.reply or entry.first_decode_monotonic is not None:
+                entry.override_claim["generated"] = True
+            if entry.status != "completed":
+                entry.override_claim["failed"] = True
+        metered = entry.prompt_chars is not None
         callback_owner, callback = self._terminal_callback_locked()
         subject = canonical_api_subject(entry.subject)
         if (
             callback is None
             or entry.kind != "request"
-            or entry.via_api_key is not True
+            or (entry.via_api_key is not True and not metered)
             or not subject
             or entry.finished_at is None
         ):
             return None
+        prompt = entry.prompt_tokens or 0
+        completion = entry.completion_tokens or 0
+        total = entry.total_tokens or 0
+        if metered and (
+            not total or (entry.completion_tokens is None and not entry.total_tokens_authoritative)
+        ):
+            # A zero-filled placeholder with actual output isn't a usage report.
+            chars = max(entry.reply_chars, len(entry.reply))
+            if chars or entry.stream_deltas:
+                prompt = prompt or (entry.prompt_chars + 3) // 4
+                completion = (chars + 3) // 4 if chars else entry.stream_deltas
+                total = prompt + completion
         self._terminal_callbacks_inflight[callback_owner] = (
             self._terminal_callbacks_inflight.get(callback_owner, 0) + 1
         )
@@ -986,9 +1037,10 @@ class ApiMonitor:
                 endpoint = str(entry.endpoint)[:MAX_ENDPOINT_CHARS],
                 model = canonical_api_model(entry.model),
                 status = str(entry.status)[:MAX_STATUS_CHARS],
-                prompt_tokens = entry.prompt_tokens or 0,
-                completion_tokens = entry.completion_tokens or 0,
-                total_tokens = entry.total_tokens or 0,
+                prompt_tokens = prompt,
+                completion_tokens = completion,
+                total_tokens = total,
+                metered = metered,
                 created_at = int(entry.finished_at * 1000),
                 kind = entry.kind,
                 via_api_key = entry.via_api_key,
