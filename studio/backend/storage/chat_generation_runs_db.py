@@ -324,6 +324,7 @@ TIMEZONE_HEADERS_FIELD = "timezone_headers"
 # Server-derived attribution; not a credential or part of retry identity.
 API_MONITOR_ORIGIN_FIELD = "api_monitor_via_api_key"
 CHAT_MODEL_FIELD = "use_chat_model"
+TOKEN_LIMIT_OVERRIDE_FIELD = "token_limit_override"
 
 
 def canonical_request(
@@ -347,7 +348,13 @@ def canonical_request(
         "requestPayload": {
             key: value
             for key, value in request_payload.items()
-            if key not in (TIMEZONE_HEADERS_FIELD, API_MONITOR_ORIGIN_FIELD, CHAT_MODEL_FIELD)
+            if key
+            not in (
+                TIMEZONE_HEADERS_FIELD,
+                API_MONITOR_ORIGIN_FIELD,
+                CHAT_MODEL_FIELD,
+                TOKEN_LIMIT_OVERRIDE_FIELD,
+            )
         },
     }
     # Omitted when unset, so requests without it hash as before.
@@ -748,6 +755,16 @@ def get_run(run_id: str, owner_subject: str | None = None) -> dict[str, Any] | N
         conn.close()
 
 
+def _refund_unused_override(run: dict[str, Any]) -> None:
+    # Only the transaction that moved this run to a terminal state can refund it.
+    spent = run["requestPayload"].get(TOKEN_LIMIT_OVERRIDE_FIELD)
+    if spent:
+        from core.inference.api_monitor import override_claim
+        from core.inference.token_limit import restore_override
+        if not (override_claim() or {}).get("generated"):
+            restore_override(spent)
+
+
 def get_run_state(run_id: str) -> dict[str, Any] | None:
     conn = _connect()
     try:
@@ -973,7 +990,10 @@ def request_cancel(run_id: str, owner_subject: str | None = None) -> dict[str, A
             (run_id,),
         ).fetchone()
         _commit(conn, notify = True, run_id = run_id)
-        return _run_from_row(updated_row)
+        run = _run_from_row(updated_row)
+        if status == "queued":
+            _refund_unused_override(run)
+        return run
     except Exception:
         conn.rollback()
         raise
@@ -1032,7 +1052,10 @@ def finish_run(
             (run_id,),
         ).fetchone()
         _commit(conn, notify = True, run_id = run_id)
-        return _run_from_row(updated)
+        run = _run_from_row(updated)
+        if status != "completed":
+            _refund_unused_override(run)
+        return run
     except Exception:
         conn.rollback()
         raise

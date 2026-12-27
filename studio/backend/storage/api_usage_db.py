@@ -48,6 +48,7 @@ class ApiUsageReceipt:
     created_at: int
     kind: str = "request"
     via_api_key: bool = True
+    metered: bool = False
 
 
 def _valid_token_count(value: object) -> bool:
@@ -107,6 +108,9 @@ def _insert_api_usage(receipt: ApiUsageReceipt) -> bool:
 
     conn = get_connection(busy_timeout_seconds = _WRITE_BUSY_TIMEOUT_SECONDS)
     try:
+        if not receipt.via_api_key:
+            from storage.token_usage_ledger import insert_session
+            return insert_session(conn, receipt)
         cursor = conn.execute(
             """
             INSERT OR IGNORE INTO api_usage_events
@@ -126,6 +130,9 @@ def _insert_api_usage(receipt: ApiUsageReceipt) -> bool:
                 receipt.created_at,
             ),
         )
+        if receipt.metered:
+            from storage.token_usage_ledger import commit_usage
+            return commit_usage(conn, receipt, cursor)
         conn.commit()
         return cursor.rowcount == 1
     finally:
@@ -133,7 +140,7 @@ def _insert_api_usage(receipt: ApiUsageReceipt) -> bool:
 
 
 def record_api_usage(receipt: ApiUsageReceipt) -> bool:
-    if receipt.kind != "request" or receipt.via_api_key is not True:
+    if receipt.kind != "request" or not (receipt.via_api_key or receipt.metered):
         return False
     counts = (receipt.prompt_tokens, receipt.completion_tokens, receipt.total_tokens)
     if not all(_valid_token_count(value) for value in counts) or not any(counts):
@@ -155,7 +162,7 @@ def record_api_usage(receipt: ApiUsageReceipt) -> bool:
                 raise
             _sleep_after_busy(min(0.01 * (2**attempt), _WORKER_BUSY_RETRY_SECONDS))
 
-    if inserted:
+    if inserted and receipt.via_api_key:
         # Lazy import keeps profile aggregation out of schema startup.
         from storage.profile_stats_db import invalidate_profile_stats_cache
         invalidate_profile_stats_cache()
@@ -188,6 +195,9 @@ class ApiUsageWriter:
         with self._state_lock:
             if self._stopped:
                 return False
+            if receipt.metered and receipt.total_tokens:
+                from storage.token_usage_ledger import queue_usage
+                queue_usage(receipt)
             self._queue.put_nowait(_QueuedReceipt(current_account(), receipt))
             return True
 

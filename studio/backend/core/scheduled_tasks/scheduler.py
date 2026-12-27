@@ -1434,6 +1434,7 @@ async def generate_answer(
 
     from core.inference.gpu_arbiter import GpuBusyForAnotherAccountError
     from core.inference.llama_keepwarm import (
+        _RESPONSE_FAILED_SCOPE_KEY,
         InferenceActivityReservation,
         end_in_process_request,
         unattended_activity,
@@ -1441,6 +1442,8 @@ async def generate_answer(
     from fastapi.responses import StreamingResponse
 
     from models.inference import ChatCompletionRequest
+    from core.inference.api_monitor import override_claim_scope
+    from core.inference import token_limit
     from routes.inference import (
         _loaded_slot_ident,
         _relay_split_thinking,
@@ -1630,10 +1633,12 @@ async def generate_answer(
             async def produce() -> Any:
                 # Settled in this task: slot routing lives in its context, which the caller never sees.
                 reply = None
+                failed = True
                 if payload._scheduled_skill_names is not None:
                     from core.inference.skills import set_skill_scope
                     set_skill_scope(payload._scheduled_skill_names)
                 try:
+                    await token_limit.admit(request)
                     reply = await produce_openai_chat_completions(
                         payload,
                         request,
@@ -1668,6 +1673,9 @@ async def generate_answer(
                     # Checked before the request ends, while nobody else can have loaded a model yet.
                     if allow_switch and int(getattr(reply, "status_code", 200)) < 400:
                         serving["loaded"] = _model_is_loaded(payload.model)
+                    failed = int(getattr(reply, "status_code", 200)) >= 400 or bool(
+                        request.scope.get(_RESPONSE_FAILED_SCOPE_KEY)
+                    )
                     return reply
                 finally:
                     end_in_process_request(
@@ -1675,9 +1683,11 @@ async def generate_answer(
                         answered = reply is not None
                         and int(getattr(reply, "status_code", 200)) < 400,
                     )
+                    if claim.get("spent"):
+                        await token_limit.refund_if_unused(claim, failed = failed)
 
             # The producer's task copies this context, so its computer calls see the guard.
-            with _computer_guard(computer_since):
+            with _computer_guard(computer_since), override_claim_scope({}) as claim:
                 producer = asyncio.ensure_future(produce())
             while not (await asyncio.wait({producer}, timeout = time_left()))[0]:
                 if not time_left():
@@ -1687,6 +1697,8 @@ async def generate_answer(
             except HTTPException as exc:
                 if refused:
                     raise RunFailed("model_busy") from None
+                if (exc.headers or {}).get("X-Unsloth-Token-Limit"):
+                    raise RunFailed(None, _error_text(exc.detail)) from None
                 if allow_switch and not _model_is_loaded(payload.model):
                     raise RunFailed("model_load_failed", _error_text(exc.detail)) from None
                 # Named kept model's refusal is not nothing-loaded, unless unloaded first.

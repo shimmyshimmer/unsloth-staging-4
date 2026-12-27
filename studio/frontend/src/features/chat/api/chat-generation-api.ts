@@ -129,14 +129,16 @@ export class ChatGenerationStalledError extends Error {
 
 export class ChatGenerationApiError extends Error {
   readonly status: number;
+  readonly tokenLimit: boolean;
 
   readonly unsupportedResearchSettings: boolean;
 
-  constructor(message: string, status: number, unsupportedResearchSettings = false) {
+  constructor(message: string, status: number, unsupportedResearchSettings = false, tokenLimit = false) {
     super(message);
     this.unsupportedResearchSettings = unsupportedResearchSettings;
     this.name = "ChatGenerationApiError";
     this.status = status;
+    this.tokenLimit = tokenLimit;
   }
 }
 
@@ -193,6 +195,7 @@ async function json<T>(response: Response): Promise<T> {
         issue.loc?.length === 2 &&
         issue.loc[0] === "body" &&
         issue.loc[1] === "researchSettings",
+      response.status === 429 && response.headers.has("X-Unsloth-Token-Limit"),
     );
   }
   return body as T;
@@ -203,8 +206,7 @@ function isPermanent(error: unknown): boolean {
     error instanceof ChatGenerationApiError &&
     error.status >= 400 &&
     error.status < 500 &&
-    error.status !== 408 &&
-    error.status !== 429
+    (error.tokenLimit || (error.status !== 408 && error.status !== 429))
   );
 }
 

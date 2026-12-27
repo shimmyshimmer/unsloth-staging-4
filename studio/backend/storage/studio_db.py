@@ -1474,6 +1474,9 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         """
     )
     _ensure_character_schema(conn)
+    from storage.token_usage_ledger import ensure_token_usage_table
+
+    ensure_token_usage_table(conn)
     inventory_state = conn.execute(
         """
         SELECT inventory_version, dirty
