@@ -20,6 +20,7 @@ import {
   DEFAULT_TOOL_VISIBILITY,
   type DisplayVisibility,
   migrateVisibility,
+  normaliseDisplayVisibility,
 } from "../utils/display-visibility.ts";
 import {
   DEFAULT_GENERATION_STATS_UPDATES,
@@ -57,6 +58,7 @@ export interface ChatPreferencesState {
   showInlineEditResponse: boolean;
   setShowInlineEditResponse: (value: boolean) => void;
   thinkingVisibility: DisplayVisibility;
+  thinkingDefault: number;
   setThinkingVisibility: (value: DisplayVisibility) => void;
   toolVisibility: DisplayVisibility;
   setToolVisibility: (value: DisplayVisibility) => void;
@@ -142,6 +144,7 @@ export const useChatPreferencesStore = create<ChatPreferencesState>()(
       setShowInlineEditResponse: (showInlineEditResponse) =>
         set({ showInlineEditResponse }),
       thinkingVisibility: DEFAULT_THINKING_VISIBILITY,
+      thinkingDefault: 1,
       setThinkingVisibility: (thinkingVisibility) =>
         set({ thinkingVisibility }),
       toolVisibility: DEFAULT_TOOL_VISIBILITY,
@@ -176,7 +179,7 @@ export const useChatPreferencesStore = create<ChatPreferencesState>()(
     }),
     {
       name: "unsloth_chat_preferences",
-      // v0 stored the old off default for everyone, so it cannot tell a choice from the default.
+      // Changing this version makes old and new tabs rewrite each other's records.
       version: 1,
       migrate: (persisted, version) =>
         version < 1 && persisted && typeof persisted === "object"
@@ -184,12 +187,7 @@ export const useChatPreferencesStore = create<ChatPreferencesState>()(
           : persisted,
       merge: (persisted, current) => {
         const saved = persisted as Partial<ChatPreferencesState> | undefined;
-        const legacy = persisted as
-          | {
-              collapseThinkingByDefault?: unknown;
-              collapseToolActivityByDefault?: unknown;
-            }
-          | undefined;
+        const legacy = persisted as { collapseToolActivityByDefault?: unknown } | undefined;
         return {
           ...current,
           ...normalizeComposerPreferences(saved),
@@ -205,11 +203,10 @@ export const useChatPreferencesStore = create<ChatPreferencesState>()(
             saved?.generationStatsUpdates,
           ),
           showInlineEditResponse: saved?.showInlineEditResponse ?? true,
-          thinkingVisibility: migrateVisibility(
-            saved?.thinkingVisibility,
-            legacy?.collapseThinkingByDefault,
-            DEFAULT_THINKING_VISIBILITY,
-          ),
+          thinkingVisibility:
+            saved?.thinkingVisibility === "auto" && saved.thinkingDefault == null
+              ? current.thinkingVisibility
+              : normaliseDisplayVisibility(saved?.thinkingVisibility, DEFAULT_THINKING_VISIBILITY),
           toolVisibility: migrateVisibility(
             saved?.toolVisibility,
             legacy?.collapseToolActivityByDefault,
