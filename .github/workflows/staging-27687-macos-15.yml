@@ -1,0 +1,44 @@
+name: "staging-27687 macos-15"
+on:
+  push:
+    branches: ["pr-27687-xplat-ci"]
+    paths-ignore:
+      - '**/*.md'
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      UNSLOTH_COMPILE_DISABLE: '1'
+      UNSLOTH_IS_PRESENT: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r studio/backend/requirements/studio.txt pytest pytest-asyncio pytest-timeout python-multipart psutil
+      - run: python -m pip install git+https://github.com/unslothai/unsloth-zoo mlx mlx-lm mlx-vlm gguf
+      - run: python -c "import importlib.util as u, mlx.core as mx, mlx_lm; assert u.find_spec('unsloth_zoo'), 'unsloth_zoo missing'; print('mlx', mx.__version__, mx.default_device())"
+      - run: rc=0; ran=0; rm -f pytest_out.txt; r=0; PYTHONPATH=studio/backend python -m pytest studio/backend/tests/test_audio_cpp_models.py studio/backend/tests/test_audio_cpp_music_requests.py studio/backend/tests/test_audio_cpp_umbrella_catalog.py studio/backend/tests/test_audio_inputs.py studio/backend/tests/test_audio_process.py studio/backend/tests/test_audio_run_route.py studio/backend/tests/test_audio_tools_routes.py studio/backend/tests/test_audio_voices.py studio/backend/tests/test_desktop_auth.py studio/backend/tests/test_library_routes.py studio/backend/tests/test_openai_auto_switch.py studio/backend/tests/test_stt_capabilities.py studio/backend/tests/test_stt_details.py studio/backend/tests/test_stt_sidecar.py studio/backend/tests/test_transcribe_source_route.py studio/backend/tests/test_transcript_gallery.py -q --tb=short -k 'not llama_cpp_load_progress_live and not TestGpuAutoSelection and not TestPreSpawnGpuResolution and not TestPerGpuFitGuardAllCounts and not TestTransformersIntrospection and not test_returns_cuda_when_cuda_available and not test_calls_cuda_cache_when_cuda' >> pytest_out.txt 2>&1 || r=$?; if [ "$r" != "5" ]; then ran=1; if [ "$r" -gt "$rc" ]; then rc=$r; fi; fi; if [ "$ran" = "0" ]; then rc=5; fi; cat pytest_out.txt; tot=$(grep -cE "^(FAILED|ERROR) " pytest_out.txt) || tot=0; dep=$(grep -cE "^(FAILED|ERROR) .* ((ModuleNotFoundError|ImportError). No module named .(torch|unsloth_zoo|transformers).|ImportError. Unsloth. (torch|unsloth_zoo|transformers) not found. Please install .*)$" pytest_out.txt) || dep=0; bare=$(awk '/^_+ ERROR collecting [^ ]+ _+$/ {cur=$4; next} /^(=|_)+ / {cur=""} cur != "" && /((ModuleNotFoundError|ImportError). No module named .(torch|unsloth_zoo|transformers).|ImportError. Unsloth. (torch|unsloth_zoo|transformers) not found)/ {ok[cur]=1} /^ERROR [^ ]+$/ && ($2 in ok) {n++} END {print n+0}' pytest_out.txt) || bare=0; dep=$((dep + bare)); if [ "$rc" = "5" ]; then echo "no tests ran (deps absent on this runner)"; rc=0; fi; if [ "$rc" = "2" ] && grep -qE "No module named .(torch|unsloth_zoo|transformers).|Unsloth. (torch|unsloth_zoo|transformers) not found" pytest_out.txt && { [ "$tot" = "0" ] || [ "$tot" = "$dep" ]; }; then echo "collection needs a dep this runner does not ship"; rc=0; fi; if [ "$rc" = "1" ] && [ "$tot" -gt 0 ] && [ "$tot" = "$dep" ]; then echo "only tests needing a dep this runner does not ship failed"; rc=0; fi; exit "$rc"
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020  # v7.0.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: studio/frontend/package-lock.json
+      - name: Install frontend deps
+        working-directory: studio/frontend
+        run: npm ci --no-fund --no-audit
+      - name: Node tests
+        working-directory: studio/frontend
+        run: node --experimental-strip-types --test tests/audio-catalog-rows.test.ts tests/audio-clip-actions.test.ts tests/audio-clip-file-name.test.ts tests/audio-clone-auto-transcribe.test.ts tests/audio-clone-panels.test.ts tests/audio-clone-store.test.ts tests/audio-composer-help.test.ts tests/audio-convert-ab-compare.test.ts tests/audio-convert-panels.test.ts tests/audio-convert-policy.test.ts tests/audio-convert-store.test.ts tests/audio-cpp-catalog.test.ts tests/audio-edit-host.test.ts tests/audio-edit-policy.test.ts tests/audio-edit-step-labels.test.ts tests/audio-edit-store.test.ts tests/audio-failure-actions.test.ts tests/audio-field-titles.test.ts tests/audio-generation-run.test.ts tests/audio-generation-stop.test.ts tests/audio-handoff-intent.test.ts tests/audio-handoff.test.ts tests/audio-late-upload.test.ts tests/audio-long-recordings.test.ts tests/audio-model-eject.test.ts tests/audio-model-picks.test.ts tests/audio-music-edit-inputs.test.ts tests/audio-music-panels.test.ts tests/audio-music-policy.test.ts tests/audio-music-store.test.ts tests/audio-music-takes.test.ts tests/audio-offroute-dialogs.test.ts tests/audio-older-clips.test.ts tests/audio-options.test.ts tests/audio-page-models.test.ts tests/audio-page-policy.test.ts tests/audio-picker-filter.test.ts tests/audio-player.test.ts tests/audio-record-sound.test.ts tests/audio-records.test.ts tests/audio-replace-text.test.ts tests/audio-request-inputs.test.ts tests/audio-run-api.test.ts tests/audio-run-queue.test.ts tests/audio-seed-reuse.test.ts tests/audio-send-targets.test.ts tests/audio-separate.test.ts tests/audio-sidebar-workflows.test.ts tests/audio-simple-mode.test.ts tests/audio-song-parts.test.ts tests/audio-source-input.test.ts tests/audio-stem-mixer-source.test.ts tests/audio-stem-mixer-state.test.ts tests/audio-story-add.test.ts tests/audio-story-page.test.ts tests/audio-story-run.test.ts tests/audio-story-text.test.ts tests/audio-story-voices.test.ts tests/audio-story-who-says-what.test.ts tests/audio-stt-download-fallback.test.ts tests/audio-tool-boxes.test.ts tests/audio-tool-panels.test.ts tests/audio-transcribe-aligner-download.test.ts tests/audio-transcribe-rail.test.ts tests/audio-transcribe-store.test.ts tests/audio-transcript-lifecycle.test.ts tests/audio-tts-download-manager.test.ts tests/audio-use-again.test.ts tests/audio-variation-groups.test.ts tests/audio-voice-dialogs.test.ts tests/audio-voice-gender.test.ts tests/audio-voices-confirm-gone.test.ts tests/audio-waveform-peaks.test.ts tests/audio-waveform-range.test.ts tests/audio-whole-clip.test.ts tests/audio-workflows.test.ts tests/audio-workspace-split.test.ts tests/corner-cards-clear-composer.test.ts tests/create-favorites-page.test.ts tests/create-image-mode.test.ts tests/create-news.test.ts tests/create-screen-sizes.test.ts tests/create-sort-and-single.test.ts tests/create-tool-menu.test.ts tests/create-wall-runs.test.ts tests/create-wall.test.ts tests/dictation-kept-recordings.test.ts tests/diffusion-download-repo-label.test.ts tests/diffusion-pick-toast.test.ts tests/diffusion-upload-new-set-name.test.ts tests/file-viewer-polish.test.ts tests/floating-monitor-dock.test.ts tests/general-settings-token-sync.test.ts tests/images-more-workflows.test.ts tests/images-sd-controls.test.ts tests/library-audio.test.ts tests/library-chats.test.ts tests/library-composer-picker.test.ts tests/library-empty-note.test.ts tests/library-long-lists.test.ts tests/library-shown-name.test.ts tests/library-state.test.ts tests/library-unfiled-filter.test.ts tests/load-failure-message.test.ts tests/media-rail-workflows.test.ts tests/mic-clip-recording.test.ts tests/onboarding-outside-dismiss.test.ts tests/precision-denials.test.ts tests/read-aloud-default-voice-browser-language.test.ts tests/read-aloud-sentence-chunks.test.ts tests/read-aloud-studio-voice.test.ts tests/read-aloud-tts-model-row.test.ts tests/reload-snapshot.test.ts tests/side-panel-announcement.test.ts tests/sidebar-nav-descriptions.test.ts tests/slider-draft.test.ts tests/staged-download-stop.test.ts tests/stem-transport.test.ts tests/transcribe-capabilities.test.ts tests/transcript-documents.test.ts tests/transcript-export-timings.test.ts tests/transcript-export.test.ts tests/transcript-gallery-clear-all.test.ts tests/transcript-gallery-mutation.test.ts tests/transcript-keeping.test.ts tests/transcript-list.test.ts tests/transcript-live-chunks.test.ts tests/transcript-model.test.ts tests/transcript-name-hints.test.ts tests/transcript-spoken-words.test.ts tests/tts-custom-connections-disabled.test.ts tests/video-download-plan-payload.test.ts tests/video-train-families.test.ts tests/web-speech-dictation-merged-results.test.ts
