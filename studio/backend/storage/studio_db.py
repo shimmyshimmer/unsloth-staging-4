@@ -675,6 +675,33 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     )
     conn.execute(
         """
+        CREATE TABLE IF NOT EXISTS chat_usage_history (
+            usage_id TEXT UNIQUE,
+            thread_id TEXT NOT NULL,
+            pair_id TEXT,
+            role TEXT,
+            created_at INTEGER NOT NULL,
+            usage_json TEXT,
+            attachments INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_chat_usage_history_thread ON chat_usage_history(thread_id, created_at)"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS chat_usage_origins (
+            thread_id TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            role TEXT NOT NULL,
+            owner_id TEXT NOT NULL,
+            PRIMARY KEY (thread_id, created_at, role)
+        ) WITHOUT ROWID
+        """
+    )
+    conn.execute(
+        """
         CREATE TABLE IF NOT EXISTS chat_message_tombstones (
             thread_id TEXT NOT NULL REFERENCES chat_threads(id) ON DELETE CASCADE,
             message_id TEXT NOT NULL,
@@ -3686,17 +3713,39 @@ def build_chat_history_export(
         message_rows = conn.execute(
             f"SELECT * FROM chat_messages {in_archived} ORDER BY created_at ASC, id ASC"
         ).fetchall()
+        clones = {}
+        if any(row["forked_from_thread_id"] for row in thread_rows):
+            from storage.profile_stats_db import _fork_clones
+            clones = _fork_clones(conn)
         conn.commit()
+        messages = [_chat_message_from_row(row) for row in message_rows]
+        if clones:
+            for message in messages:
+                source = message["id"]
+                if source not in clones:
+                    continue
+                seen = set()
+                while source in clones and source not in seen:
+                    seen.add(source)
+                    source = clones[source][0]
+                metadata = message.get("metadata") or {}
+                metadata.setdefault("usageSourceId", source)
+                message["metadata"] = metadata
         return (
             [_chat_project_from_row(row) for row in project_rows],
             [_chat_thread_from_row(row) for row in thread_rows],
-            [_chat_message_from_row(row) for row in message_rows],
+            messages,
         )
     except Exception:
         conn.rollback()
         raise
     finally:
         conn.close()
+
+
+def _archive_chat_usage(conn: sqlite3.Connection, thread_ids: set[str]) -> None:
+    from storage.profile_stats_db import archive_chat_usage
+    archive_chat_usage(conn, thread_ids)
 
 
 def _reparent_surviving_forks(conn: sqlite3.Connection, deleted_ids: set[str]) -> None:
@@ -3836,6 +3885,7 @@ def delete_chat_threads_in(conn: sqlite3.Connection, ids: list[str]) -> tuple[li
     thread_ids = set(ids)
     active_research_run_ids = _active_research_run_ids(conn, thread_ids)
     active_chat_run_ids = _active_chat_generation_run_ids(conn, thread_ids)
+    _archive_chat_usage(conn, thread_ids)
     _reparent_surviving_forks(conn, thread_ids)
     # Tombstone even without a row, so a late POST with the same id cannot recreate the thread.
     _tombstone_chat_threads(conn, thread_ids)
@@ -4001,6 +4051,7 @@ def clear_chat_history_with_replay_status(
         active_chat_runs = _active_chat_generation_run_ids(conn)
         # Fence pending frontend writes and legacy-only ids in the same transaction as the clear.
         _tombstone_chat_threads(conn, sorted(set(additional_thread_ids) | set(removed)))
+        _archive_chat_usage(conn, set(removed))
         conn.execute("DELETE FROM chat_attachment_tombstones")
         conn.execute("DELETE FROM chat_threads")
         _load_chat_pins_in_conn(conn, repair = True, remember_removed = True)
@@ -4519,6 +4570,7 @@ def delete_chat_project(id: str, delete_files: bool = False) -> Optional[dict]:
             else []
         )
         active_chat_runs = _active_chat_generation_run_ids(conn, thread_ids)
+        _archive_chat_usage(conn, thread_ids)
         _reparent_surviving_forks(conn, thread_ids)
         # Tombstone this membership so a late writer cannot recreate a member.
         _tombstone_chat_threads(conn, thread_ids)
@@ -6237,6 +6289,16 @@ def fork_chat_thread(
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             fork_messages,
+        )
+        conn.execute(
+            """INSERT OR IGNORE INTO chat_usage_origins (thread_id, created_at, role, owner_id)
+               SELECT m.thread_id, m.created_at, m.role, COALESCE(c.owner_id, h.thread_id)
+               FROM chat_messages m LEFT JOIN chat_usage_origins c
+                 ON c.thread_id = ? AND c.created_at = m.created_at AND c.role = m.role
+               LEFT JOIN chat_usage_history h
+                 ON h.thread_id = ? AND h.created_at = m.created_at AND h.role = m.role
+               WHERE m.thread_id = ? AND (c.owner_id IS NOT NULL OR h.thread_id IS NOT NULL)""",
+            (source_thread_id, src["forked_from_thread_id"], new_thread_id),
         )
         # Without cast and scene, hidden turns reach the model as plain text with no cards.
         conn.execute(

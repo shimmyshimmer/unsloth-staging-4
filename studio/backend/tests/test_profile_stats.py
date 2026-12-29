@@ -3,6 +3,7 @@
 
 """Profile statistics aggregation over local chat/training history."""
 
+from contextlib import closing
 import json
 import sqlite3
 import threading
@@ -1890,3 +1891,235 @@ def test_usage_csv_export_matches_profile_totals_and_scopes_api_rows(stats_db):
 def test_usage_csv_export_is_header_only_without_history(stats_db):
     from storage.profile_stats_db import USAGE_CSV_COLUMNS, export_usage_csv
     assert export_usage_csv(subject = "external-client") == ",".join(USAGE_CSV_COLUMNS) + "\n"
+
+
+def _usage_view():
+    stats = compute_profile_stats(days = 7)
+    return {k: stats[k] for k in ("totals", "daily", "models", "streak", "speed", "peakDay")}
+
+
+@pytest.mark.parametrize("operation", ["delete", "project", "clear", "compare", "restore"])
+def test_chat_usage_survives_deletion(stats_db, operation):
+    now = datetime.now().replace(hour = 12, minute = 0, second = 0, microsecond = 0)
+    dropped = _metadata(200, 40, tools = 2)
+    dropped["custom"] = {"note": "private note"}
+    dropped["timing"]["other"] = "private timing"
+    dropped["responseDetails"] = {"responseModelId": "other-model"}
+    with closing(studio_db.get_connection()) as conn:
+        _seed_thread(conn, "keep", "m", [(now - timedelta(hours = 3), _metadata(100, 50))])
+        _seed_thread(
+            conn,
+            "drop",
+            "m",
+            [(now - timedelta(days = 1), dropped), (now - timedelta(hours = 2), _metadata(60, 20))],
+        )
+        conn.execute(
+            "UPDATE chat_messages SET attachments_json = ? WHERE id = 'drop-u0'",
+            (json.dumps([{"id": "doc", "name": "private file", "type": "document"}]),),
+        )
+        if operation == "project":
+            conn.execute(
+                "INSERT INTO chat_projects (id, name, created_at, updated_at) VALUES ('p', 'p', 0, 0)"
+            )
+            conn.execute("UPDATE chat_threads SET project_id = 'p' WHERE id = 'drop'")
+        elif operation == "compare":
+            conn.execute("UPDATE chat_threads SET pair_id = 'pair'")
+        conn.commit()
+
+    before = _usage_view()
+    assert before["totals"]["totalTokens"] == 470
+    assert before["totals"]["attachments"] == 1
+    assert before["totals"]["threads"] == (1 if operation == "compare" else 2)
+    csv_before = profile_stats_db.export_usage_csv()
+    if operation == "clear":
+        studio_db.clear_chat_history()
+    elif operation == "project":
+        assert studio_db.delete_chat_project("p") is not None
+    else:
+        thread = studio_db.get_chat_thread("drop")
+        messages = studio_db.list_chat_messages("drop")
+        studio_db.delete_chat_threads(["drop"])
+        studio_db.delete_chat_threads(["drop"])
+        if operation == "restore":
+            studio_db.lift_chat_thread_tombstones(["drop"])
+            studio_db.upsert_chat_thread(thread)
+            studio_db.sync_chat_messages("drop", messages)
+            invalidate_profile_stats_cache()
+            assert _usage_view() == before
+            studio_db.delete_chat_threads(["drop"])
+
+    assert studio_db.get_chat_thread("drop") is None
+    assert _usage_view() == before
+    assert profile_stats_db.export_usage_csv() == csv_before
+    longest = compute_profile_stats(days = 7)["longestChat"]
+    if operation == "clear":
+        assert longest is None
+    else:
+        assert longest["threadId"] == "keep"
+    with closing(studio_db.get_connection()) as conn:
+        rows = conn.execute("SELECT * FROM chat_usage_history")
+        saved = str([tuple(row) for row in rows])
+        assert "private" not in saved and "hello" not in saved and "Thread drop" not in saved
+
+
+@pytest.mark.parametrize("action", ["source", "prune", "sibling", "both", "untouched", "clear"])
+def test_fork_usage_survives_deletion(stats_db, action):
+    start = datetime.now().replace(hour = 9, minute = 0, second = 0, microsecond = 0)
+    with closing(studio_db.get_connection()) as conn:
+        _seed_thread(
+            conn,
+            "root",
+            "m",
+            [(start, _metadata(100, 50)), (start + timedelta(minutes = 20), _metadata(60, 20))],
+        )
+        conn.commit()
+    for tid in ("a", "b"):
+        studio_db.fork_chat_thread(
+            "root",
+            "root-a0",
+            tid,
+            _ms(start + timedelta(minutes = 15)),
+            iter((tid + "-u", tid + "-a")).__next__,
+        )
+        if action in ("prune", "sibling", "both", "clear"):
+            studio_db.upsert_chat_message(
+                {
+                    "id": tid + "-own",
+                    "threadId": tid,
+                    "parentId": tid + "-a",
+                    "role": "assistant",
+                    "metadata": _metadata(30, 10),
+                    "createdAt": _ms(start + timedelta(minutes = 25)),
+                }
+            )
+    before = _usage_view()
+    assert before["totals"]["chatSeconds"] == 1200 + REPLY_DELAY.seconds
+    assert before["totals"]["threads"] == 3
+    assert before["totals"]["totalTokens"] == (230 if action in ("source", "untouched") else 310)
+    if action == "untouched":
+        studio_db.delete_chat_threads(["a"])
+        before["totals"]["threads"] -= 1
+    elif action == "sibling":
+        studio_db.delete_chat_threads(["a"])
+    elif action == "both":
+        studio_db.delete_chat_threads(["root", "a"])
+    elif action == "clear":
+        studio_db.clear_chat_history()
+    else:
+        studio_db.delete_chat_threads(["root"])
+        assert _usage_view() == before
+        if action == "prune":
+            for tid in ("a", "b"):
+                own = studio_db.list_chat_messages(tid)[-1]
+                studio_db.sync_chat_messages(
+                    tid, [own], prune_missing = True, deleted_message_ids = [tid + "-u", tid + "-a"]
+                )
+                assert len(studio_db.list_chat_messages(tid)) == 1
+        else:
+            studio_db.delete_chat_threads(["a", "b"])
+    assert _usage_view() == before
+
+
+@pytest.mark.parametrize("fork_first", [True, False])
+def test_archived_usage_is_not_recounted_after_pruning_a_middle_fork(stats_db, fork_first):
+    start = datetime.now() - timedelta(hours = 1)
+    with closing(studio_db.get_connection()) as conn:
+        _seed_thread(conn, "root", "m", [(start, _metadata(100, 50))])
+        conn.commit()
+    studio_db.fork_chat_thread("root", None, "mid", _ms(start) + 20000, iter("ab").__next__)
+    if not fork_first:
+        studio_db.delete_chat_threads(["root"])
+    studio_db.fork_chat_thread("mid", None, "leaf", _ms(start) + 30000, iter("cd").__next__)
+    if fork_first:
+        studio_db.delete_chat_threads(["root"])
+    studio_db.sync_chat_messages("mid", [], prune_missing = True, deleted_message_ids = ["a", "b"])
+    assert len(studio_db.list_chat_messages("leaf")) == 2
+    assert _usage_view()["totals"]["totalTokens"] == 150
+
+
+@pytest.mark.parametrize("restored", ["root", "mid", "leaf"])
+def test_reimported_fork_counts_one_copy(stats_db, restored):
+    start = datetime.now() - timedelta(hours = 1)
+    with closing(studio_db.get_connection()) as conn:
+        _seed_thread(conn, "root", "m", [(start, _metadata(100, 50))])
+        conn.commit()
+    studio_db.fork_chat_thread("root", None, "mid", _ms(start) + 20000, iter("ab").__next__)
+    studio_db.fork_chat_thread("mid", None, "leaf", _ms(start) + 30000, iter("cd").__next__)
+    thread = studio_db.get_chat_thread(restored)
+    messages = studio_db.list_chat_messages(restored)
+    csv_before = profile_stats_db.export_usage_csv()
+    if restored == "root":
+        studio_db.delete_chat_threads(["root", "mid"])
+    else:
+        studio_db.clear_chat_history()
+    studio_db.lift_chat_thread_tombstones([restored])
+    studio_db.upsert_chat_thread(thread)
+    studio_db.sync_chat_messages(restored, messages)
+    if restored == "root":
+        studio_db.sync_chat_messages(
+            "root", [], prune_missing = True, deleted_message_ids = [m["id"] for m in messages]
+        )
+    assert _usage_view()["totals"]["totalTokens"] == 150
+    assert profile_stats_db.export_usage_csv() == csv_before
+
+
+@pytest.mark.parametrize("mode", ["clear", "original_live", "surviving_fork"])
+def test_restoring_backup_with_new_ids_keeps_usage_once(stats_db, mode):
+    with closing(studio_db.get_connection()) as conn:
+        start = datetime.now() - timedelta(hours = 1)
+        _seed_thread(conn, "original", "m", [(start, _metadata(100, 50))])
+        conn.commit()
+    before = _usage_view()
+    csv_before = profile_stats_db.export_usage_csv()
+    if mode == "surviving_fork":
+        studio_db.fork_chat_thread(
+            "original", None, "fork", _ms(start) + 20000, iter("ab").__next__
+        )
+        studio_db.delete_chat_threads(["original"])
+    _, threads, messages = studio_db.build_chat_history_export()
+    if mode != "original_live":
+        studio_db.clear_chat_history()
+    for tid in ("first", "second"):
+        studio_db.upsert_chat_thread({**threads[0], "id": tid})
+        copies = [
+            {
+                **m,
+                "id": tid + m["id"],
+                "threadId": tid,
+                "parentId": tid + m["parentId"] if m.get("parentId") else None,
+                "metadata": {"usageSourceId": m["id"], **(m.get("metadata") or {})},
+            }
+            for m in messages
+        ]
+        studio_db.sync_chat_messages(tid, copies)
+        current = _usage_view()
+        assert current["totals"]["totalTokens"] == 150
+        assert current["totals"]["messages"] == 2
+        assert profile_stats_db.export_usage_csv() == csv_before
+        studio_db.delete_chat_threads([tid])
+        assert profile_stats_db.export_usage_csv() == csv_before
+        if mode != "surviving_fork":
+            assert _usage_view() == before
+
+
+def test_reparented_fork_passes_on_archived_ownership(stats_db):
+    start = datetime.now() - timedelta(hours = 1)
+    with closing(studio_db.get_connection()) as conn:
+        _seed_thread(conn, "root", "m", [(start, _metadata(100, 50))])
+        conn.commit()
+    studio_db.fork_chat_thread("root", None, "mid", _ms(start) + 20000, iter("ab").__next__)
+    studio_db.fork_chat_thread("mid", None, "leaf", _ms(start) + 30000, iter("cd").__next__)
+    studio_db.sync_chat_messages("mid", [], prune_missing = True, deleted_message_ids = ["a", "b"])
+    studio_db.delete_chat_threads(["root", "mid"])
+    studio_db.fork_chat_thread("leaf", None, "next", _ms(start) + 40000, iter("ef").__next__)
+    studio_db.sync_chat_messages("leaf", [], prune_missing = True, deleted_message_ids = ["c", "d"])
+    assert _usage_view()["totals"]["totalTokens"] == 150
+
+
+def test_delete_keeps_usage_outside_sqlite_integer_range(stats_db):
+    with closing(studio_db.get_connection()) as conn:
+        _seed_thread(conn, "large", "m", [(datetime.now(), _metadata(2**64, 0))])
+        conn.commit()
+    before = _usage_view()
+    studio_db.clear_chat_history()
+    assert _usage_view() == before
