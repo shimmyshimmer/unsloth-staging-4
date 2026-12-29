@@ -34,11 +34,24 @@ kept_to_save: ContextVar[Optional[list]] = ContextVar("kept_to_save", default = 
 class MediaNeed(dict):
     """{physical GPU id: weights + generation headroom MiB}, plus the split the planner rule needs."""
 
-    def __init__(self, per_gpu: dict, *, weights_mib: int, headroom_mib: int, kind: str):
+    def __init__(
+        self,
+        per_gpu: dict,
+        *,
+        weights_mib: int,
+        headroom_mib: int,
+        kind: str,
+        companion_mib: Optional[int] = None,
+        text_encoder_mib: Optional[int] = None,
+        planner: Optional[dict] = None,
+    ):
         super().__init__({int(gpu): int(mib) for gpu, mib in per_gpu.items()})
         self.weights_mib = int(weights_mib)
         self.headroom_mib = int(headroom_mib)
         self.kind = kind
+        self.companion_mib = companion_mib
+        self.text_encoder_mib = text_encoder_mib
+        self.planner = planner
 
 
 class ChatNeed(dict):
@@ -132,11 +145,27 @@ def _weights_on_card_mib(owner: str, need: dict, gpu: int) -> int:
     weights = max(0, int(need[gpu]) - int(getattr(need, "headroom_mib", 0)))
     state = getattr(_media_engine(owner), "_state", None)
     if "te=cpu" not in tuple(getattr(state, "offload_flags", None) or ()):
-        return weights
+        return max(0, weights - _streamed_encoder_mib(state, need))
     from core.inference.diffusion_memory import file_size_mib
 
     held = (state.files.diffusion_model, state.files.vae)
     return min(weights, sum(file_size_mib(path) or 0 for path in held if path))
+
+
+def _streamed_encoder_mib(state: Any, need: dict) -> int:
+    """MiB of the priced text encoders that the diffusers loader keeps in RAM."""
+    priced = getattr(need, "text_encoder_mib", None)
+    if not priced:
+        return 0
+    from core.inference.diffusion_memory import _module_host_mib_on_cpu
+
+    components = getattr(getattr(state, "pipe", None), "components", None) or {}
+    in_ram = sum(
+        _module_host_mib_on_cpu(module)
+        for name, module in components.items()
+        if str(name).startswith("text_encoder")
+    )
+    return min(int(priced), in_ram)
 
 
 def media_owner_held_mib(owner: str) -> Optional[int]:
@@ -430,6 +459,7 @@ def media_load_need_mib(kind: str, request: Any, gpu_ordinal: Optional[int]) -> 
             weights_mib = weights,
             headroom_mib = headroom,
             kind = _MEDIA_KIND[kind],
+            **(priced[2] if len(priced) > 2 else {}),
         )
     except Exception as exc:  # noqa: BLE001 - an unpriced load is treated as not fitting
         logger.warning("gpu_residency: could not price the %s load: %s", kind, exc)
@@ -777,11 +807,12 @@ def _planned_seed_scheme(fam: Any, request: Any, gpu_ordinal: Optional[int]) -> 
     return scheme if scheme in ("int8", "fp8") else None
 
 
-def _image_need(request: Any, gpu_ordinal: Optional[int]) -> Optional[tuple[int, int]]:
-    """(weights MiB, headroom MiB), priced the way DiffusionBackend._plan_memory does."""
+def _image_need(request: Any, gpu_ordinal: Optional[int]) -> Optional[tuple]:
+    """(weights MiB, headroom MiB[, planner inputs]), priced the way DiffusionBackend._plan_memory does."""
     from core.inference.diffusion import (
         DiffusionBackend as DB,
         _image_variant_hint,
+        _references_unpriced,
         _single_file_fp8_upcast,
         resolve_model_kind,
     )
@@ -858,6 +889,7 @@ def _image_need(request: Any, gpu_ordinal: Optional[int]) -> Optional[tuple[int,
     if engine != ENGINE_DIFFUSERS:
         return None
     mib = 1024 * 1024
+    extra: dict[str, Any] = {}
     if kind == "pipeline":
         base = repo
         files: dict[str, int] = {}
@@ -983,8 +1015,49 @@ def _image_need(request: Any, gpu_ordinal: Optional[int]) -> Optional[tuple[int,
             if not companions:
                 return None
             weights = (weights or 0) + companions // mib
+            encoders = max(
+                DB._text_encoder_cache_bytes(prefer_ungated_mirror(base)),
+                DB._text_encoder_cache_bytes(base),
+            )
+            if encoders:
+                extra = {
+                    "companion_mib": companions // mib,
+                    "text_encoder_mib": min(encoders, companions) // mib,
+                }
     hint = _image_variant_hint(fam.name, name, repo, base)
-    return weights, estimate_image_runtime_mib(width = None, height = None, family = hint)
+    flat = estimate_image_runtime_mib(width = None, height = None, family = hint)
+    activation = _measured_image_activation(fam, gpu_ordinal)
+    extra["planner"] = {
+        "runtime_headroom_mib": flat,
+        "unpriced_reference_activation"
+        if _references_unpriced(fam)
+        else "calibrated_activation": activation,
+    }
+    if activation is None or has_active_loras(getattr(request, "loras", None)):
+        return weights, flat, extra
+    # 1 GiB more: a browser or a game takes graphics memory after the load.
+    measured = max(activation.headroom(tiled = False), activation.max_canvas_mib) + 1024
+    return weights, min(flat, measured), extra
+
+
+def _measured_image_activation(fam: Any, gpu_ordinal: Optional[int]) -> Any:
+    from core.inference.diffusion import _calibrated_activation
+    from core.inference.diffusion_device import (
+        diffusion_device_scope,
+        resolve_diffusion_device_target,
+    )
+    try:
+        with diffusion_device_scope(gpu_ordinal):
+            target = (
+                resolve_diffusion_device_target(ordinal = gpu_ordinal)
+                if gpu_ordinal is not None
+                else resolve_diffusion_device_target()
+            )
+            return _calibrated_activation(
+                fam, target, unpriced_references_ok = True, fp32_scaled = True
+            )
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _native_files_mib(files: Iterable[tuple[str, str]]) -> Optional[int]:
@@ -1281,11 +1354,14 @@ def _keeps_transformer_resident(need: MediaNeed, gpu: int, free_mib: int, total_
     )
 
     ordinal = _ordinal_for_physical(gpu)
+    companion, encoder = need.companion_mib or 0, need.text_encoder_mib or 0
     plan = plan_diffusion_memory(
         target = SimpleNamespace(supports_model_cpu_offload = True),
         device_memory = DeviceMemory("cuda", f"cuda:{ordinal}", "discrete_vram", free_mib, total_mib),
         model_dense_mib = need.weights_mib,
-        runtime_headroom_mib = need.headroom_mib,
+        companion_dense_mib = companion,
+        text_encoder_dense_mib = encoder,
+        **(need.planner or {"runtime_headroom_mib": need.headroom_mib}),
         # Planned as auto: Balanced and Low VRAM hold less than a resident auto plan.
         requested_mode = None,
     )
