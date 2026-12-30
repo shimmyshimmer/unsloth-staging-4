@@ -22,7 +22,7 @@ int main(int argc, char ** argv) {
         double worst = 0; for (size_t o = 0; o < n; o += 1 * M) { double q = now(); memcpy(p + o, src.data() + o % (64 * M), std::min(M, n - o)); worst = std::max(worst, now() - q); } double t2 = now(); getrusage(RUSAGE_THREAD, &b);
         printf("SAVE %s %zu MiB ms %.0f new %.0f worst_mib %.0f faults %ld stalls %ld reclaims %ld huge %ld sys_ms %.0f AnonHuge %ld\n", what, n / M, (t2 - t) * 1e3, (t1 - t) * 1e3, worst * 1e3, b.ru_minflt - a.ru_minflt, vm("compact_stall") - c0, vm("allocstall") - d0, vm("thp_fault_alloc") - t0,
             (b.ru_stime.tv_sec - a.ru_stime.tv_sec) * 1e3 + (b.ru_stime.tv_usec - a.ru_stime.tv_usec) / 1e3, smaps("AnonHugePages:")); fflush(stdout); return p; };
-    for (int i = 0; i < 6; i++) save(73 * M + 4096 * i * 600, "ckpt"); // stay in use, as checkpoints do
+    for (int i = 0; i < (getenv("ST_BIGFIRST") ? 0 : 6); i++) save(73 * M + 4096 * i * 600, "ckpt"); // stay in use, as checkpoints do
     char * big = save(3432 * M, "chat"); save(805 * M, "chat"); for (int i = 0; i < 3; i++) save(80 * M + 4096 * i * 600, "ckpt");
     size_t bad = 0; for (size_t o = 0; o < 3432 * M; o += 4096) bad += big[o] != 1; printf("BYTES bad %zu\n", bad); fflush(stdout); _exit(0);
 }

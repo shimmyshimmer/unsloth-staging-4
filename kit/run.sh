@@ -9,8 +9,9 @@ fill() { rm -f /tmp/hole; [ -n "$F" ] && { kill $F; wait $F 2>/dev/null; F=; }; 
   case $1 in cache|*+cache) truncate -s 40G /tmp/hole; cat /tmp/hole > /dev/null;; esac; }
 IFS=, read -ra THPS <<< "${THPLIST:-madvise madvise,always madvise,always always,always defer+madvise}"
 for thp in "${THPS[@]}"; do set -- $thp; echo $1 > $T/enabled; echo $2 > $T/defrag; [[ "$(cat $T/enabled)" == *"[$1]"* && "$(cat $T/defrag)" == *"[$2]"* ]] || { echo "SETTING NOT TAKEN $thp"; continue; }
-  for mem in "free" "cache" "holes 10 10" "holes+cache 10 10" "pinned+cache 9 10 lock"; do for a in $ARMS; do
+  IFS=, read -ra MEMS <<< "${MEMLIST:-free,cache,holes 10 10,holes+cache 10 10,pinned+cache 9 10 lock}"
+  for mem in "${MEMS[@]}"; do for a in $ARMS; do
     fill $mem; b=$(awk '/Normal/{print $13+0, $14+0, $15+0}' /proc/buddyinfo | tr '\n' ' '); echo "== THP $thp | MEM $mem | ARM $a | free 2M+ blocks (order 8 9 10) $b | $(free -m | awk '/Mem/{print "free",$4,"cache",$6,"avail",$7}')"
-    case $a in P) e=;; S4) e="LLAMA_STATE_POPULATE=4";; I) e="ST_PREP=1";; IS4) e="ST_PREP=1 LLAMA_STATE_POPULATE=4";; N) e="ST_NOTHP=1 LLAMA_STATE_POPULATE=1";; O) e="LLAMA_STATE_HUGE_STALL=0";; esac
-    timeout 240 env LLAMA_STATE_BUDDYINFO=/nonexistent/x $e ./st $LIB || echo "ST FAILED rc $?"
+    case $a in P) e=;; S4) e="LLAMA_STATE_POPULATE=4";; I) e="ST_PREP=1";; BI) e="ST_BIGFIRST=1 ST_PREP=1";; BP) e="ST_BIGFIRST=1";; BIS4) e="ST_BIGFIRST=1 ST_PREP=1 LLAMA_STATE_POPULATE=4";; BN) e="ST_BIGFIRST=1 ST_NOTHP=1 LLAMA_STATE_POPULATE=1";; IS4) e="ST_PREP=1 LLAMA_STATE_POPULATE=4";; N) e="ST_NOTHP=1 LLAMA_STATE_POPULATE=1";; O) e="LLAMA_STATE_HUGE_STALL=0";; esac
+    timeout ${LIM:-240} env LLAMA_STATE_BUDDYINFO=/nonexistent/x $e ./st $LIB || echo "ST FAILED rc $?"
   done; done; done; echo RUN DONE
