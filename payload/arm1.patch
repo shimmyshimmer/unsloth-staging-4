@@ -1,0 +1,256 @@
+diff --git a/tests/test_ddp_exports_rank0_gloo.py b/tests/test_ddp_exports_rank0_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..495bbc807c01e2d3e7340a136ed8f1e19d01ffb8
+--- /dev/null
++++ b/tests/test_ddp_exports_rank0_gloo.py
+@@ -0,0 +1,137 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""Every DDP process calls the export with the same folder: one of them writes it, and none stops."""
++
++import multiprocessing
++import os
++
++if multiprocessing.parent_process() is not None or getattr(
++    multiprocessing.current_process(), "_inheriting", False
++):
++    os.environ["CUDA_VISIBLE_DEVICES"] = ""
++
++import sys  # noqa: E402
++import tempfile  # noqa: E402
++
++import pytest  # noqa: E402
++import torch  # noqa: E402
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from test_tp_native_gloo import _free_port, _import_checkout_unsloth  # noqa: E402
++
++# The slower process still has to move its file when the faster one is done, as with llama.cpp's converter.
++_CONVERTER = """import os, sys, time
++out = sys.argv[sys.argv.index("--outfile") + 1]
++time.sleep(0.5)
++with open(out, "wb") as f:
++    f.write(b"GGUF")
++with open(os.environ["CONVERTER_CALLS"], "a") as f:
++    f.write("one\\n")
++time.sleep(1.5)
++"""
++
++
++def _model(tmp):
++    from peft import LoraConfig, get_peft_model
++    from transformers import AutoModelForCausalLM, LlamaConfig, PreTrainedTokenizerFast
++
++    base = os.path.join(tmp, "base")
++    model = AutoModelForCausalLM.from_pretrained(base)
++    torch.manual_seed(0)
++    config = LoraConfig(r = 4, target_modules = ["q_proj", "v_proj"], init_lora_weights = False)
++    assert isinstance(model.config, LlamaConfig)
++    return get_peft_model(model, config), PreTrainedTokenizerFast.from_pretrained(base)
++
++
++def _checkpoint(tmp):
++    from tokenizers import Tokenizer, models, pre_tokenizers
++    from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
++
++    config = LlamaConfig(
++        vocab_size = 64,
++        hidden_size = 32,
++        intermediate_size = 64,
++        num_hidden_layers = 2,
++        num_attention_heads = 4,
++        num_key_value_heads = 2,
++    )
++    base = os.path.join(tmp, "base")
++    LlamaForCausalLM(config).save_pretrained(base)
++    words = Tokenizer(models.WordLevel({"<unk>": 0, "</s>": 1, "a": 2}, unk_token = "<unk>"))
++    words.pre_tokenizer = pre_tokenizers.Whitespace()
++    PreTrainedTokenizerFast(
++        tokenizer_object = words, unk_token = "<unk>", eos_token = "</s>", pad_token = "</s>"
++    ).save_pretrained(base)
++
++
++def _case(rank, world, tmp):
++    error = _import_checkout_unsloth()
++    if error is not None:
++        return {"skip": error}
++    import torch.distributed as dist
++    from unsloth import save
++
++    llama = os.path.join(tmp, f"llama{rank}")
++    os.makedirs(llama)
++    with open(os.path.join(llama, "convert_lora_to_gguf.py"), "w") as f:
++        f.write(_CONVERTER)
++    os.environ["CONVERTER_CALLS"] = os.path.join(tmp, "calls")
++    save.LLAMA_CPP_DEFAULT_DIR = llama
++    save.install_llama_cpp = lambda *a, **k: None
++    save._newer_lora_gguf_converter = lambda converter, *a, **k: converter
++    model, tokenizer = _model(tmp)
++    out = os.path.join(tmp, "out")
++    dist.barrier()
++    save.unsloth_save_pretrained_gguf(model, out, tokenizer, save_method = "lora")
++    dist.barrier()
++    return {"files": sorted(os.listdir(out))}
++
++
++def _worker(rank, world, port, tmp):
++    os.environ.update(
++        MASTER_ADDR = "127.0.0.1",
++        MASTER_PORT = str(port),
++        RANK = str(rank),
++        WORLD_SIZE = str(world),
++        LOCAL_RANK = str(rank),
++        LOCAL_WORLD_SIZE = str(world),
++    )
++    import datetime
++
++    import torch.distributed as dist
++
++    torch.set_num_threads(2)
++    dist.init_process_group(
++        "gloo", rank = rank, world_size = world, timeout = datetime.timedelta(seconds = 60)
++    )
++    try:
++        torch.save(_case(rank, world, tmp), os.path.join(tmp, f"result_{rank}.pt"))
++    finally:
++        dist.destroy_process_group()
++
++
++def _run(tmp):
++    ctx = multiprocessing.get_context("spawn")
++    port = _free_port()
++    procs = [ctx.Process(target = _worker, args = (r, 2, port, tmp)) for r in range(2)]
++    for p in procs:
++        p.start()
++    for p in procs:
++        p.join(300)
++    assert [p.exitcode for p in procs] == [0, 0]
++    results = [torch.load(os.path.join(tmp, f"result_{r}.pt")) for r in range(2)]
++    if "skip" in results[0]:
++        pytest.skip(f"import unsloth failed on this host: {results[0]['skip']}")
++    return results
++
++
++def test_lora_gguf_export_called_by_every_ddp_process():
++    with tempfile.TemporaryDirectory() as tmp:
++        _checkpoint(tmp)
++        for result in _run(tmp):
++            assert "adapter_model.safetensors" in result["files"]
++            assert [f for f in result["files"] if f.endswith(".gguf")] == ["base-lora-f16.gguf"]
++            assert not [f for f in result["files"] if f.endswith(".tmp")]
++        with open(os.path.join(tmp, "calls")) as f:
++            assert f.read().split() == ["one"]
+diff --git a/unsloth/save.py b/unsloth/save.py
+index c4cd811be8b1dd6c628550b3ea61392412171474..522791859082a2b5834f21e429317d5cee4c90b6 100644
+--- a/unsloth/save.py
++++ b/unsloth/save.py
+@@ -5932,6 +5932,31 @@ def _assert_merge_has_adapter_layers(model):
+         )
+ 
+ 
++def _ddp_export_on_rank0(method):
++    """Plain DDP: rank 0 alone merges, converts and uploads; the others return None without waiting."""
++
++    def decorate(fn):
++        @functools.wraps(fn)
++        def wrapper(self, *args, **kwargs):
++            # merged_4bit merges into the live model, so every replica must run it.
++            if (
++                _plain_data_parallel_push(self, method, fn, args, kwargs)
++                and _is_in_place_merge(fn, (self, *args), kwargs) is None
++            ):
++                from .models.tp_replica import _ACTIVE, tp_world_push
++                if method == "save_pretrained_gguf" and _fsdp2_rank() != 0 and not _ACTIVE:
++                    print(
++                        "Unsloth: process 0 writes the GGUF files for every process. To read them here, wait for it "
++                        "first (torch.distributed.barrier() after the call on every process)."
++                    )
++                return tp_world_push(method, lambda: fn(self, *args, **kwargs))
++            return fn(self, *args, **kwargs)
++
++        return wrapper
++
++    return decorate
++
++
+ def _fsdp2_export_on_rank0(
+     method,
+     adapter_only = None,
+@@ -6023,6 +6048,7 @@ _GGUF_PACKED_STATE_DICT_REFUSAL = (
+ 
+ 
+ @_model_parallel_refuses_save("save_pretrained_gguf")
++@_ddp_export_on_rank0("save_pretrained_gguf")
+ @_fsdp2_export_on_rank0("save_pretrained_gguf", adapter_only = _gguf_lora_only)
+ @_normalize_tied_weights_keys_for_save
+ @_adapter_returns_if_no_weights_were_saved
+@@ -7128,28 +7154,8 @@ def _defer_to_main_process(is_main_process, model = None):
+     return not fsdp2_gather_active()
+ 
+ 
+-def _ddp_push_on_rank0(method):
+-    """Plain DDP Hub upload: rank 0 alone merges and uploads; the others return None without waiting."""
+-
+-    def decorate(fn):
+-        @functools.wraps(fn)
+-        def wrapper(self, *args, **kwargs):
+-            # merged_4bit merges into the live model, so every replica must run it.
+-            if (
+-                _plain_data_parallel_push(self, method, fn, args, kwargs)
+-                and _is_in_place_merge(fn, (self, *args), kwargs) is None
+-            ):
+-                from .models.tp_replica import tp_world_push
+-                return tp_world_push(method, lambda: fn(self, *args, **kwargs))
+-            return fn(self, *args, **kwargs)
+-
+-        return wrapper
+-
+-    return decorate
+-
+-
+ @_model_parallel_refuses_save("push_to_hub_gguf")
+-@_ddp_push_on_rank0("push_to_hub")
++@_ddp_export_on_rank0("push_to_hub")
+ @_fsdp2_export_on_rank0("push_to_hub_gguf", adapter_only = _gguf_lora_only)
+ def unsloth_push_to_hub_gguf(
+     self,
+@@ -10323,7 +10329,10 @@ def _fsdp2_world():
+ 
+ 
+ def _plain_data_parallel_push(model, method, fn, args, kwargs):
+-    """Plain DDP Hub upload: weights are identical on every rank, so rank 0 alone uploads."""
++    """Plain DDP: weights are identical on every rank, so rank 0 alone uploads and converts to GGUF.
++
++    Two processes converting into one folder take each other's temporary files away.
++    """
+     import torch.distributed as dist
+ 
+     if not (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1):
+@@ -10336,7 +10345,7 @@ def _plain_data_parallel_push(model, method, fn, args, kwargs):
+         return False
+     if _is_fsdp1(model):
+         return False
+-    return method == "push_to_hub" or bool(
++    return method in ("push_to_hub", "save_pretrained_gguf") or bool(
+         _fsdp2_save_arguments(fn, model, args, kwargs).get("push_to_hub")
+     )
+ 
+@@ -10385,7 +10394,7 @@ def _fsdp2_merged_gather_options(model, args, kwargs):
+ 
+ 
+ @_model_parallel_refuses_save("save_pretrained_merged")
+-@_ddp_push_on_rank0("save_pretrained")
++@_ddp_export_on_rank0("save_pretrained")
+ @_fsdp2_collective_save(
+     lambda self, args, kwargs: isinstance(self, PeftModel)
+     and _is_adapter_save_method(_merged_save_method(args, kwargs)),
+@@ -10564,7 +10573,7 @@ def unsloth_generic_save_pretrained_merged(
+ 
+ # Every rank must call it; rank 0 gathers, merges and uploads.
+ @_model_parallel_refuses_save("push_to_hub_merged")
+-@_ddp_push_on_rank0("push_to_hub")
++@_ddp_export_on_rank0("push_to_hub")
+ @_fsdp2_collective_save(
+     lambda self, args, kwargs: isinstance(self, PeftModel)
+     and _is_adapter_save_method(_merged_save_method(args, kwargs)),
