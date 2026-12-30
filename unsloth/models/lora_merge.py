@@ -60,7 +60,8 @@ def _merge_dtype(lora_layer, base):
     for t in [bias] + list(lora_layer.lora_A.parameters()):
         if t is not None and t.dtype in _HALF:
             return t.dtype
-    return torch.bfloat16
+    dtype = torch.bfloat16
+    return dtype
 
 
 def _fp8_dense_weight(module, scale_name, dtype):
