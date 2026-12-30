@@ -3699,6 +3699,7 @@ function VideoGenerator({
 
   const loraCapable = videoLoraCapable(status);
   const loraFamily = loraCapable ? (status?.family ?? null) : null;
+  const loraTask = loraCapable ? (status?.h3_task ?? null) : null;
   const bakedLoraSpecs = useMemo(() => heldVideoLoraSpecs(status), [status]);
   const bakedLoraKey = `${status?.loaded ? (status.repo_id ?? "") : ""}|${JSON.stringify(bakedLoraSpecs)}`;
   const [seededLoraKey, setSeededLoraKey] = useState(bakedLoraKey);
@@ -3710,7 +3711,7 @@ function VideoGenerator({
   useEffect(() => {
     if (!loraCapable) return;
     let cancelled = false;
-    listDiffusionLoras(loraFamily ?? undefined)
+    listDiffusionLoras(loraFamily ?? undefined, loraTask)
       .then((list) => {
         if (!cancelled) setLoraCatalog(list);
       })
@@ -3720,7 +3721,7 @@ function VideoGenerator({
     return () => {
       cancelled = true;
     };
-  }, [loraCapable, loraFamily, trainingCompletions]);
+  }, [loraCapable, loraFamily, loraTask, trainingCompletions]);
   const loraReloadNeeded = loraCapable && videoLoraReloadNeeded(loraSelection, status);
 
   const handleDeployVideoAdapter = useCallback(
