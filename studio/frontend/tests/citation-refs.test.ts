@@ -245,3 +245,63 @@ test("a copied reply keeps numbers that are no source marks", () => {
   );
   assert.equal(withoutSourceMarks("$$5 \\[ w[1] \\]\n", LEASE), "$$5 \\[ w[1] \\]\n");
 });
+
+test("a single price needs support from the sentence shown on hover", () => {
+  const claim = "The Basic subscription plan costs $45 per month.";
+  const spring = "The Basic subscription plan costs $25 per month. Family costs $45.";
+  const summer = claim + " Family costs $65.";
+  for (const [a, b] of [[spring, summer], [summer, spring]]) {
+    const passages = [{ number: 1, text: a }, { number: 2, text: b }];
+    assert.equal(addMissingCitations(claim, passages), claim + (a === summer ? " [1]" : " [2]"));
+  }
+  assert.equal(addMissingCitations(claim, [{ number: 1, text: spring }]), claim);
+  const both = "Basic costs $25 per month and Family costs $45.";
+  assert.equal(addMissingCitations(both, [{ number: 1, text: spring }]), both + " [1]");
+});
+
+test("a matching price cannot outweigh a better match for the plan", () => {
+  const basic = "Basic costs $45 per month.";
+  const family = "Family costs $45 per month.";
+  const old = basic.replace("$45", "$25");
+  for (const text of [old + " " + family, family + " " + old]) {
+    const wrong = { number: 1, text };
+    assert.equal(addMissingCitations(basic, [wrong]), basic);
+    assert.equal(addMissingCitations(basic, [wrong, { number: 2, text: basic }]), basic + " [2]");
+    assert.equal(addMissingCitations(family, [wrong]), family + " [1]");
+  }
+});
+
+test("direct evidence beats a numberless or negated sentence", () => {
+  const claim = "The Basic subscription plan costs $45 per month.";
+  const direct = "Basic subscription plan. It costs $45 per month.";
+  for (const extra of [
+    "The Basic subscription plan includes 100 API calls per month.",
+    "This subscription never costs $25 per month.",
+  ]) assert.equal(addMissingCitations(claim, [{ number: 1, text: direct + " " + extra }]), claim + " [1]");
+  for (const wrong of [
+    "Basic subscription plan costs are calculated per month. The Family plan costs $45.",
+    "The Basic subscription plan never costs $45 per month.",
+  ]) {
+    for (const pair of [[direct, wrong], [wrong, direct]]) {
+      const passages = pair.map((text, i) => ({ number: i + 1, text }));
+      assert.equal(addMissingCitations(claim, passages), claim + ` [${pair.indexOf(direct) + 1}]`);
+    }
+  }
+});
+
+test("a number naming the subject need not be repeated in the supporting sentence", () => {
+  const qwen = "Qwen3 supports tool calling and long context windows.";
+  const description = "Qwen3 is a model family. It supports tool calling and long context windows.";
+  assert.equal(addMissingCitations(qwen, [
+    { number: 1, text: description },
+    { number: 2, text: "Qwen3 supports tool calling but has a short context. Qwen2 supports long context windows." },
+  ]), qwen + " [1]");
+  for (const [claim, text] of [
+    [qwen, description],
+    [qwen, description.replace("windows.", "windows with up to 128K tokens.")],
+    ["Section 7 lets the tenant end the lease early after giving written notice.", "Section 7. Termination\nThe tenant may end the lease early after giving 30 days of written notice."],
+    ["Revenue grew strongly in fiscal year 2023 thanks to cloud subscriptions.", "Fiscal year 2023 results. Revenue grew strongly by 15% thanks to cloud subscriptions."],
+    ["Revenue grew strongly in fiscal year 2023 thanks to cloud subscriptions.", "Fiscal year 2023 results. Revenue grew strongly thanks to cloud subscriptions."],
+    ["Section 7 lets the tenant end the lease early after giving written notice.", "Section 7. Termination\nThe tenant may end the lease early after giving written notice."],
+  ]) assert.equal(addMissingCitations(claim, [{ number: 1, text }]), claim + " [1]");
+});
