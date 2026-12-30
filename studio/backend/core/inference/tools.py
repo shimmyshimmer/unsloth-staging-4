@@ -13995,15 +13995,100 @@ def _edit_file_downloadable_name(target: str, workdir: str) -> "str | None":
     return "/".join(parts)
 
 
-def _edit_file_created_sentinel(target: str, workdir: str) -> str:
+_PAGE_SUFFIXES = (".html", ".htm")
+_SANDBOX_PAGE_MAX_BYTES = 8 * 1024 * 1024
+_PAGE_IMAGES_MAX_BYTES = 48 << 20
+
+
+def _is_page(name: str) -> bool:
+    return name.lower().endswith(_PAGE_SUFFIXES)
+
+
+class _PageImages(HTMLParser):
+    def __init__(self, folder, paths):
+        super().__init__()
+        self.folder = folder
+        self.paths = paths
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "img" or len(self.paths) >= 256:
+            return
+        src = (dict(attrs).get("src") or "").strip().split("?", 1)[0].split("#", 1)[0]
+        if os.path.splitext(src)[1].lower() not in _IMAGE_EXTS:
+            return
+        parts = [urllib.parse.unquote(p) for p in src.split("/")]
+        if all(p == "." or (_servable_segment(p) and ":" not in p and "%" not in p) for p in parts):
+            self.paths[self.folder + "/".join(p for p in parts if p != ".")] = None
+
+
+def _page_pictures(workdir, paths, entry):
+    pictures = {}
+    remaining = _PAGE_IMAGES_MAX_BYTES
+    for name in paths:
+        if remaining <= 0:
+            break
+        try:
+            data = _read_changed_file(workdir, name, remaining)
+        except OSError:
+            continue
+        if len(data) <= remaining:
+            pictures[name] = hashlib.sha256(data).hexdigest()
+        remaining -= len(data)
+    if pictures:
+        entry["pictures"] = pictures
+
+
+def _page_version(workdir: "str | None", name: str, size: "int | None", paths: dict) -> str:
+    # Omitting a version tells older replies to load the current file by name.
+    if not workdir or size is None:
+        return "unavailable"
+    if size > _SANDBOX_PAGE_MAX_BYTES:
+        return "too-large"
+    try:
+        page = _read_changed_file(workdir, name, size)
+    except OSError:
+        return "unavailable"
+    if len(page) != size:
+        return "unavailable"
+    encoding = "utf-16" if page.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8"
+    if encoding == "utf-16" or re.search(b"<img", page, re.I):
+        with contextlib.suppress(AssertionError, ValueError):
+            _PageImages(name[: name.rfind("/") + 1], paths).feed(page.decode(encoding, "replace"))
+    return hashlib.sha256(page).hexdigest()
+
+
+def _file_entry(
+    name: str,
+    size: "int | None",
+    version: "str | None",
+    edited: bool = False,
+) -> dict:
+    entry = {"name": name, "size": size}
+    if version is not None:
+        entry["version"] = version
+    if edited:
+        entry["edited"] = True
+    return entry
+
+
+def _edit_file_sentinel(
+    target: str,
+    workdir: str,
+    edited: bool = False,
+) -> str:
+    """Only a page is listed after an edit, so a reply shows the version the edit left."""
     name = _edit_file_downloadable_name(target, workdir)
-    if name is None:
+    if name is None or (edited and not _is_page(name)):
         return ""
     try:
         size = os.stat(target).st_size
     except OSError:
         return ""
-    return "\n__FILES__:" + json.dumps([{"name": name, "size": size}])
+    paths = {}
+    version = _page_version(workdir, name, size, paths) if _is_page(name) else None
+    entry = _file_entry(name, size, version, edited)
+    _page_pictures(workdir, paths, entry)
+    return "\n__FILES__:" + json.dumps([entry])
 
 
 def _edit_file_parent(
@@ -14270,17 +14355,26 @@ def _edit_file(
 ) -> str:
     """Receipt can echo a model-chosen name, so it is defused before a created file is listed."""
     created: "list[str]" = []
+    edited: "list[str]" = []
     history: dict = {}
     try:
         text = _defuse_sentinels(
             _edit_file_apply(
-                arguments, session_id, disable_sandbox, created, history, edit_version = edit_version
+                arguments,
+                session_id,
+                disable_sandbox,
+                created,
+                history,
+                edit_version = edit_version,
+                edited = edited,
             )
         )
     finally:
         _history_end_file(history)
     if session_id and created:
-        text += _edit_file_created_sentinel(created[0], _get_workdir(session_id))
+        text += _edit_file_sentinel(created[0], _get_workdir(session_id))
+    elif session_id and edited:
+        text += _edit_file_sentinel(edited[0], _get_workdir(session_id), edited = True)
     return text
 
 
@@ -14292,6 +14386,7 @@ def _edit_file_apply(
     history: "dict | None" = None,
     *,
     edit_version = None,
+    edited: "list[str] | None" = None,
 ) -> str:
     # The receipt echoes file text, so an edit is also a read.
     if _references_studio_credential(str(arguments.get("path") or "")):
@@ -14385,6 +14480,8 @@ def _edit_file_apply(
     )
     if error:
         return error
+    if edited is not None:
+        edited.append(target)
     if session_id:
         relative = _edit_file_downloadable_name(target, _get_workdir(session_id))
         if relative is not None:
@@ -27172,6 +27269,7 @@ def _drain_process_output(
 
 
 _MAX_REPORTED_FILES = 25
+_MAX_PAGES_FIRST = 5
 # In path segments, matching the download route, so cards never advertise refused files.
 _MAX_SANDBOX_PATH_SEGMENTS = 16
 # Files deeper than this get a walk of their own, so they never take the place of nearer ones.
@@ -27633,17 +27731,32 @@ def _snapshot_differs(before: tuple, after: tuple) -> bool:
     return before[2] is not None and after[2] is not None and before[2] != after[2]
 
 
-def _read_changed_file(workdir: str, name: str) -> bytes:
+def _read_changed_file(
+    workdir: str,
+    name: str,
+    limit = _SYNTAX_CHECK_MAX_BYTES,
+) -> bytes:
     """No link is followed, and a pipe cannot block."""
     dir_fd, leaf = _edit_file_parent(os.path.join(os.path.realpath(workdir), name), workdir, False)
     try:
-        if dir_fd is None and _is_outside_workdir(leaf, workdir):
-            return b""
+        named = None
+        if dir_fd is None:
+            if _is_outside_workdir(leaf, workdir):
+                raise FileNotFoundError(name)
+            named = os.lstat(leaf)
+            if not S_ISREG(named.st_mode) or os.path.normcase(
+                os.path.realpath(leaf)
+            ) != os.path.normcase(os.path.normpath(leaf)):
+                raise FileNotFoundError(name)
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         fd = os.open(leaf, flags | getattr(os, "O_BINARY", 0), dir_fd = dir_fd)
         with os.fdopen(fd, "rb") as fh:
-            regular = S_ISREG(os.fstat(fd).st_mode)
-            return fh.read(_SYNTAX_CHECK_MAX_BYTES + 1) if regular else b""
+            opened = os.fstat(fd)
+            if not S_ISREG(opened.st_mode) or (
+                named is not None and not os.path.samestat(named, opened)
+            ):
+                raise FileNotFoundError(name)
+            return fh.read(limit + 1)
     finally:
         if dir_fd is not None:
             os.close(dir_fd)
@@ -27659,13 +27772,17 @@ def _with_changed_files(result: str, sentinels: str, workdir: "str | None") -> s
     return result + sentinels
 
 
-def _card_rows(names: "list[str]", after: "dict[str, tuple]") -> "list[str]":
-    if len(names) > _MAX_REPORTED_FILES:
+def _card_rows(
+    names: "list[str]",
+    after: "dict[str, tuple]",
+    room: int = _MAX_REPORTED_FILES,
+) -> "list[str]":
+    if len(names) > room:
         # Deeper ones as they were written: what a build makes comes after what it is made from.
         names = sorted(
             names, key = lambda name: (True, after[name][0]) if _is_deeper(name) else (False,)
         )
-    return names[:_MAX_REPORTED_FILES]
+    return names[:room]
 
 
 def _created_file_sentinels(
@@ -27710,18 +27827,43 @@ def _created_file_sentinels(
             digest = _file_digest(os.path.join(os.path.realpath(workdir), *name.split("/")))
             if token is not None and not token.get("shared"):
                 _note_attachment_edit(workdir, name, digest)
+    html = [name for name in changed if _is_page(name)]
+    pages = _card_rows(html, after, _MAX_PAGES_FIRST)
+    rest = [name for name in changed if not _is_page(name)]
+    rest.extend(name for name in html if name not in pages)
+    listed = pages + _card_rows(rest, after, _MAX_REPORTED_FILES - len(pages))
 
     import json as _json
 
     images = [n for n in changed if os.path.splitext(n)[1].lower() in _IMAGE_EXTS]
     images = _card_rows(images, after)
     entries = []
-    for name in _card_rows(changed, after):
+    versions = {}
+    paths = {}
+    budget = file_history.CALL_BUDGET_BYTES
+    for name in dict.fromkeys([*pages, *html]):
+        size = after[name][1]
+        if size > _SANDBOX_PAGE_MAX_BYTES:
+            versions[name] = "too-large"
+        elif size <= budget:
+            versions[name] = _page_version(workdir, name, size, paths)
+            budget -= size
+        else:
+            versions[name] = "unavailable"
+    for name in listed:
         try:
             size = os.stat(os.path.join(workdir, name)).st_size
         except OSError:
             size = None
-        entries.append({"name": name, "size": size})
+        entries.append(_file_entry(name, size, versions.get(name)))
+    if paths:
+        _page_pictures(workdir, paths, entries[0])
+    # File cards are capped; a live block can still name a page beyond the cap.
+    if len(listed) < len(changed) and html:
+        shown = set(listed)
+        other = {name: versions[name] for name in html if name not in shown}
+        if other:
+            entries[0]["otherPages"] = other
 
     # __IMAGES__ stays last: older clients slice from it to the end.
     out = f"{folder}\n__FILES__:{_json.dumps(entries)}"
