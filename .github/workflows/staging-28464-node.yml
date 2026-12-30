@@ -1,0 +1,88 @@
+name: "node pin A/B 28464"
+on:
+  pull_request:
+concurrency:
+  group: node-ab-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+env:
+  UNSLOTH_SKIP_AUTOSTART: '1'
+  PYTHONUTF8: '1'
+  PYTHONUNBUFFERED: '1'
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  studio:
+    name: "studio install and update / ${{ matrix.os }}"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { persist-credentials: false }
+      # npm 10 is below Studio's floor, so Studio installs its own Node.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with: { node-version: '22' }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with: { python-version: '3.12' }
+      - name: "Install Studio with the OLD pin"
+        run: |
+          set -o pipefail; mkdir -p logs; cp studio/node_prebuilt_pins.json head_pins.json
+          cp .nodeab/base_pins.json studio/node_prebuilt_pins.json
+          if [ "$RUNNER_OS" = Windows ]; then
+            pwsh -NoProfile -ExecutionPolicy Bypass -Command '$ErrorActionPreference="Stop"; $ProgressPreference="SilentlyContinue"; & ./install.ps1 --local --no-torch; exit $LASTEXITCODE' 2>&1 | tee logs/old.log
+          else bash install.sh --local --no-torch 2>&1 | tee logs/old.log; fi
+          python .nodeab/node_ab.py check --pins .nodeab/base_pins.json --log logs/old.log --frontend built
+      - name: "Studio update moves to the NEW pin and builds the frontend with it"
+        run: |
+          set -o pipefail; cp head_pins.json studio/node_prebuilt_pins.json; rm -rf studio/frontend/dist
+          PY="$HOME/.unsloth/studio/unsloth_studio/bin/python"; [ "$RUNNER_OS" = Windows ] && PY="$HOME/.unsloth/studio/unsloth_studio/Scripts/python.exe"
+          export STUDIO_LOCAL_REPO="$(python -c 'import os;print(os.getcwd())')"
+          "$PY" -m unsloth_cli studio update --local 2>&1 | tee logs/up1.log
+          python .nodeab/node_ab.py check --pins head_pins.json --log logs/up1.log --frontend built
+      - name: "Second update does nothing"
+        run: |
+          set -o pipefail
+          PY="$HOME/.unsloth/studio/unsloth_studio/bin/python"; [ "$RUNNER_OS" = Windows ] && PY="$HOME/.unsloth/studio/unsloth_studio/Scripts/python.exe"
+          export STUDIO_LOCAL_REPO="$(python -c 'import os;print(os.getcwd())')"
+          "$PY" -m unsloth_cli studio update --local 2>&1 | tee logs/up2.log
+          python .nodeab/node_ab.py check --pins head_pins.json --log logs/up2.log --frontend current --same-as-before
+      - name: "Studio starts and serves the page"
+        run: |
+          PY="$HOME/.unsloth/studio/unsloth_studio/bin/python"; [ "$RUNNER_OS" = Windows ] && PY="$HOME/.unsloth/studio/unsloth_studio/Scripts/python.exe"
+          "$PY" -m unsloth_cli studio -H 127.0.0.1 -p 18891 > logs/studio.log 2>&1 &
+          for i in $(seq 1 120); do curl -fs http://127.0.0.1:18891/api/health && break; sleep 2; done
+          curl -fs http://127.0.0.1:18891/api/health | grep -q healthy || { tail -80 logs/studio.log; exit 1; }
+          curl -fs http://127.0.0.1:18891/ | grep -qi '<script' && echo "PASS page served"
+      - name: "Clean install with the NEW pin"
+        run: |
+          set -o pipefail
+          if [ "$RUNNER_OS" = Windows ]; then taskkill //F //IM python.exe //T >/dev/null 2>&1 || true; else pkill -f 'unsloth_cli studio' || true; fi
+          sleep 3; rm -rf "$HOME/.unsloth/node" studio/frontend/dist studio/frontend/node_modules
+          if [ "$RUNNER_OS" = Windows ]; then
+            pwsh -NoProfile -ExecutionPolicy Bypass -Command '$ErrorActionPreference="Stop"; $ProgressPreference="SilentlyContinue"; & ./install.ps1 --local --no-torch; exit $LASTEXITCODE' 2>&1 | tee logs/new.log
+          else bash install.sh --local --no-torch 2>&1 | tee logs/new.log; fi
+          python .nodeab/node_ab.py check --pins head_pins.json --log logs/new.log --frontend built
+  bench:
+    name: "timing / ${{ matrix.os }}"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, args: '' }
+          - { os: macos-15, args: '' }
+          - { os: windows-11-arm, args: '--installs 1 --cis 1 --builds 1 --starts 5' }
+          - { os: macos-15-intel, args: '--installs 1 --cis 1 --builds 1 --starts 5' }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with: { python-version: '3.12' }
+      - run: python .nodeab/node_ab.py bench --base .nodeab/base_pins.json --pins studio/node_prebuilt_pins.json ${{ matrix.args }}
