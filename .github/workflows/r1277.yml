@@ -1,5 +1,5 @@
 name: "r1277: saved chats in RAM, published package"
-on: { push: { branches: [ci-r1277-h] } }
+on: { push: { branches: [ci-r1277-i] } }
 permissions: { contents: read }
 jobs:
   save:
