@@ -505,10 +505,16 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             prompt_tokens INTEGER NOT NULL,
             completion_tokens INTEGER NOT NULL,
             total_tokens INTEGER NOT NULL,
-            created_at INTEGER NOT NULL
+            created_at INTEGER NOT NULL,
+            cached_tokens INTEGER,
+            api_key_id INTEGER
         ) WITHOUT ROWID
         """
     )
+    usage_cols = {row[1] for row in conn.execute("PRAGMA table_info(api_usage_events)").fetchall()}
+    for column in ("cached_tokens", "api_key_id"):
+        if column not in usage_cols:
+            conn.execute(f"ALTER TABLE api_usage_events ADD COLUMN {column} INTEGER")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_api_usage_events_created_at "
         "ON api_usage_events(created_at)"

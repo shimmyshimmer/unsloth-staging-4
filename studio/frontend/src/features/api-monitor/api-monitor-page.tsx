@@ -91,6 +91,8 @@ import {
   type KeyboardEvent,
   type ReactElement,
   type ReactNode,
+  Suspense,
+  lazy,
   memo,
   useCallback,
   useDeferredValue,
@@ -111,6 +113,7 @@ import { SavedModelSettingsPanel } from "./components/saved-model-settings";
 import { isLifecycleEntry, lifecycleLabel } from "./lifecycle";
 import { useApiMonitorOverlayStore } from "./overlay-store";
 import { useSingleLine } from "./use-single-line";
+import { SegmentedControl } from "@/components/segmented-control";
 import { PAYLOAD_SHOW_ALL_MAX_CHARS, payloadPreview } from "./payload-preview";
 import { replyView } from "./reply-view";
 import { ToolbarTooltip } from "./components/toolbar-tooltip";
@@ -352,6 +355,16 @@ function servedModels(
   }
   return rows.sort((a, b) => Number(b.active) - Number(a.active));
 }
+
+const UsageView = lazy(() =>
+  import("./usage/usage-view").then((module) => ({ default: module.UsageView })),
+);
+
+const API_VIEWS = [
+  { value: "live", label: "Live" },
+  { value: "usage", label: "Token usage" },
+] as const;
+type ApiView = (typeof API_VIEWS)[number]["value"];
 
 function openApiSettings(): void {
   useSettingsDialogStore.getState().openDialog("api-keys");
@@ -1111,6 +1124,13 @@ export function ApiMonitorPage(): ReactElement {
   const [unloading, setUnloading] = useState(false);
   const [ejectingKept, setEjectingKept] = useState(false);
   const [exampleModel, setExampleModel] = useState<ServedModel | null>(null);
+  const [view, setView] = useState<ApiView>("live");
+  const touring = tour.open;
+  useEffect(() => {
+    if (touring) {
+      setView("live");
+    }
+  }, [touring]);
   // block raw unloads while a picker load could finish afterward without a lifecycle guard.
   const modelLoading = useChatRuntimeStore((s) => s.modelLoading);
   const residencyKey = useMemo(
@@ -1891,7 +1911,22 @@ export function ApiMonitorPage(): ReactElement {
           <Banner onDismiss={() => setUnloadError(null)}>{unloadError}</Banner>
         ) : null}
 
+        <SegmentedControl
+          ariaLabel="API activity"
+          value={view}
+          options={API_VIEWS}
+          onValueChange={setView}
+          className="w-60"
+        />
+
+        {view === "usage" ? (
+          <Suspense fallback={<Skeleton className="h-80 w-full rounded-2xl" />}>
+            <UsageView />
+          </Suspense>
+        ) : null}
+
         <section
+          hidden={view !== "live"}
           aria-label="Traffic summary"
           className="elevated-card grid grid-cols-2 gap-px overflow-hidden bg-border/60 @xl/page:grid-cols-3 @5xl/page:grid-cols-6 dark:bg-background"
         >
@@ -1942,6 +1977,7 @@ export function ApiMonitorPage(): ReactElement {
         </section>
 
         <section
+          hidden={view !== "live"}
           className={cn("flex min-h-0 flex-col overflow-hidden", SURFACE)}
         >
           <div

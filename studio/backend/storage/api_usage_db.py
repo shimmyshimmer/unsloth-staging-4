@@ -24,6 +24,8 @@ MAX_SUBJECT_CHARS = 256
 MAX_ENDPOINT_CHARS = 512
 MAX_MODEL_CHARS = 1024
 MAX_STATUS_CHARS = 64
+# Keyless caller; NULL predates the column.
+NO_API_KEY = 0
 
 _WRITE_BUSY_TIMEOUT_SECONDS = 0.05
 _WRITE_RETRIES = 20
@@ -48,6 +50,8 @@ class ApiUsageReceipt:
     created_at: int
     kind: str = "request"
     via_api_key: bool = True
+    cached_tokens: Optional[int] = None
+    api_key_id: Optional[int] = None
 
 
 def _valid_token_count(value: object) -> bool:
@@ -111,8 +115,9 @@ def _insert_api_usage(receipt: ApiUsageReceipt) -> bool:
             """
             INSERT OR IGNORE INTO api_usage_events
                 (id, subject, endpoint, model, status,
-                 prompt_tokens, completion_tokens, total_tokens, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 prompt_tokens, completion_tokens, total_tokens, created_at,
+                 cached_tokens, api_key_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 receipt_id,
@@ -124,6 +129,10 @@ def _insert_api_usage(receipt: ApiUsageReceipt) -> bool:
                 receipt.completion_tokens,
                 receipt.total_tokens,
                 receipt.created_at,
+                min(receipt.cached_tokens, receipt.prompt_tokens)
+                if _valid_token_count(receipt.cached_tokens)
+                else None,
+                receipt.api_key_id,
             ),
         )
         conn.commit()
