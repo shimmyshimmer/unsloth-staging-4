@@ -1,5 +1,5 @@
 name: "r1277: saved chats in RAM, published package"
-on: { push: { branches: [ci-r1277-g] } }
+on: { push: { branches: [ci-r1277-h] } }
 permissions: { contents: read }
 jobs:
   save:
@@ -15,7 +15,7 @@ jobs:
         run: |
           set -o pipefail; mkdir pk; T=b13729-mix-2232914
           curl -sSfL --retry 5 https://github.com/unslothai/llama.cpp/releases/download/$T/app-$T-linux-x64-cpu.tar.gz | tar xz -C pk
-          B=$(dirname "$(find "$PWD/pk" -name 'libllama-common.so*' | head -1)"); timeout 3000 bash kit/run2.sh "$B" 3 2>&1 | tee kit/run.log
+          B=$(dirname "$(find "$PWD/pk" -name 'libllama-common.so*' | head -1)"); SWAPPINESS=200 FILE_MB=7000 TWICE=1 SIZES="8 9" ARMS="P D S4 L" timeout 2400 bash kit/run2.sh "$B" 3 2>&1 | tee kit/run.log
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: r1277, path: kit/run.log, retention-days: 3 }
