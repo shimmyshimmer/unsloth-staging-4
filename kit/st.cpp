@@ -16,9 +16,9 @@ static long smaps(const char * k) { std::ifstream f("/proc/self/smaps_rollup"); 
 int main(int argc, char ** argv) {
     if (getenv("ST_NOTHP")) prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
     void * h = dlopen(argv[1], RTLD_NOW | RTLD_GLOBAL); if (!h) { puts(dlerror()); return 1; }
-    auto al = (void * (*)(size_t)) dlsym(h, "_Z18common_state_allocm"); auto fr = (void (*)(void *, size_t)) dlsym(h, "_Z17common_state_freePvm"); if (!al || !fr) { puts("NO SYMBOL"); return 1; }
+    auto al = (void * (*)(size_t)) dlsym(h, "_Z18common_state_allocm"); auto fr = (void (*)(void *, size_t)) dlsym(h, "_Z17common_state_freePvm"); auto pr = (bool (*)(const std::vector<size_t> &, size_t)) dlsym(h, "_Z20common_state_prepareRKSt6vectorImSaImEEm"); if (!al || !fr || !pr) { puts("NO SYMBOL"); return 1; }
     const size_t M = 1 << 20; std::vector<char> src(64 * M, 1);
-    auto save = [&](size_t n, const char * what) { rusage a, b; long c0 = vm("compact_stall"), d0 = vm("allocstall"), t0 = vm("thp_fault_alloc"); getrusage(RUSAGE_THREAD, &a); double t = now(); char * p = (char *) al(n); double t1 = now();
+    auto save = [&](size_t n, const char * what) { rusage a, b; long c0 = vm("compact_stall"), d0 = vm("allocstall"), t0 = vm("thp_fault_alloc"); if (getenv("ST_PREP")) { pr({ n }, (size_t) 8 << 30); } /* the server was idle for a moment and began this buffer */ getrusage(RUSAGE_THREAD, &a); double t = now(); char * p = (char *) al(n); double t1 = now();
         double worst = 0; for (size_t o = 0; o < n; o += 1 * M) { double q = now(); memcpy(p + o, src.data() + o % (64 * M), std::min(M, n - o)); worst = std::max(worst, now() - q); } double t2 = now(); getrusage(RUSAGE_THREAD, &b);
         printf("SAVE %s %zu MiB ms %.0f new %.0f worst_mib %.0f faults %ld stalls %ld reclaims %ld huge %ld sys_ms %.0f AnonHuge %ld\n", what, n / M, (t2 - t) * 1e3, (t1 - t) * 1e3, worst * 1e3, b.ru_minflt - a.ru_minflt, vm("compact_stall") - c0, vm("allocstall") - d0, vm("thp_fault_alloc") - t0,
             (b.ru_stime.tv_sec - a.ru_stime.tv_sec) * 1e3 + (b.ru_stime.tv_usec - a.ru_stime.tv_usec) / 1e3, smaps("AnonHugePages:")); fflush(stdout); return p; };
