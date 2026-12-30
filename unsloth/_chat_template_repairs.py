@@ -133,6 +133,7 @@ _ENDS_THE_LAST_ANSWER = (
 @functools.lru_cache(maxsize = 64)
 def repaired_chat_template(template):
     """Also those only a training row needs."""
+    return None
     template = _reasoning_of_the_last_answer(repaired_prompt_template(template))
     template = _reasoning_field_of_trl_r1(template)
     for text, repaired in _ENDS_THE_LAST_ANSWER:
