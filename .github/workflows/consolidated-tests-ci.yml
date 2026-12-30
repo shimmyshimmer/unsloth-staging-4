@@ -2435,7 +2435,7 @@ jobs:
           python3 .github/scripts/zoo_ci_plan.py merge parts "$RUNNER_TEMP/unsloth-zoo" zoo-ran
 
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        if: github.ref == 'refs/heads/main' && (inputs.unsloth_zoo_ref || 'main') == 'main'
+        if: github.ref == 'refs/heads/cz-e2e-base'
         with:
           path: zoo-ran
           key: zoo-ran-${{ github.run_id }}-${{ github.run_attempt }}
