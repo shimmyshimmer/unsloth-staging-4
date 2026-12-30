@@ -7376,6 +7376,7 @@ export const ptBR = {
     selectItem: "Selecionar {name}",
     selection: {
       startChat: "Iniciar chat",
+      joinClips: "Juntar clipes",
       move: "Mover",
       selectAll: "Selecionar tudo",
       countOfTotal: "{count} de {total} selecionadas",
@@ -7387,6 +7388,7 @@ export const ptBR = {
       chatWithModel: "Conversar com este modelo",
       editImage: "Editar imagem",
       makeVideo: "Criar um vídeo",
+      joinBefore: "Juntar com o clipe anterior",
       addToFavorites: "Adicionar aos Favoritos",
       regenerateTitle: "Regenerar título",
       removeFromFavorites: "Remover dos Favoritos",

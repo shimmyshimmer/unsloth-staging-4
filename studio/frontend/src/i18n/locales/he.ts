@@ -7417,6 +7417,7 @@ export const he = {
     selectItem: "בחר את {name}",
     selection: {
       startChat: "התחל צ'אט",
+      joinClips: "חיבור קליפים",
       move: "העברה",
       selectAll: "בחר הכל",
       countOfTotal: "{count} מתוך {total} נבחרו",
@@ -7428,6 +7429,7 @@ export const he = {
       chatWithModel: "שוחח עם מודל זה",
       editImage: "עריכת תמונה",
       makeVideo: "יצירת סרטון",
+      joinBefore: "חיבור עם הקליפ שלפניו",
       addToFavorites: "הוסף למועדפים",
       regenerateTitle: "יצירת כותרת מחדש",
       removeFromFavorites: "הסר מהמועדפים",

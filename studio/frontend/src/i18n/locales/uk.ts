@@ -7751,6 +7751,7 @@ export const uk = {
     selectItem: "Вибрати: {name}",
     selection: {
       startChat: "Почати чат",
+      joinClips: "Об’єднати кліпи",
       move: "Перемістити",
       selectAll: "Вибрати все",
       countOfTotal: "Вибрано: {count} із {total}",
@@ -7762,6 +7763,7 @@ export const uk = {
       chatWithModel: "Почати чат із цією моделлю",
       editImage: "Редагувати зображення",
       makeVideo: "Створити відео",
+      joinBefore: "Об’єднати з попереднім кліпом",
       addToFavorites: "Додати до вибраного",
       regenerateTitle: "Згенерувати назву повторно",
       removeFromFavorites: "Вилучити з вибраного",

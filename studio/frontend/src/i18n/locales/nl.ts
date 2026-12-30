@@ -7760,6 +7760,7 @@ export const nl = {
     selectItem: "{name} selecteren",
     selection: {
       startChat: "Chat starten",
+      joinClips: "Clips samenvoegen",
       move: "Verplaatsen",
       selectAll: "Alles selecteren",
       countOfTotal: "{count} van {total} geselecteerd",
@@ -7771,6 +7772,7 @@ export const nl = {
       chatWithModel: "Chatten met dit model",
       editImage: "Afbeelding bewerken",
       makeVideo: "Video maken",
+      joinBefore: "Samenvoegen met de vorige clip",
       addToFavorites: "Toevoegen aan favorieten",
       regenerateTitle: "Titel opnieuw genereren",
       removeFromFavorites: "Verwijderen uit favorieten",

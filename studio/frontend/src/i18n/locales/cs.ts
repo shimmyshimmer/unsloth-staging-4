@@ -7731,6 +7731,7 @@ export const cs = {
     selectItem: "Vybrat: {name}",
     selection: {
       startChat: "Zahájit chat",
+      joinClips: "Spojit klipy",
       move: "Přesunout",
       selectAll: "Vybrat vše",
       countOfTotal: "Vybráno {count} z {total}",
@@ -7742,6 +7743,7 @@ export const cs = {
       chatWithModel: "Chatovat s tímto modelem",
       editImage: "Upravit obrázek",
       makeVideo: "Vytvořit video",
+      joinBefore: "Spojit s předchozím klipem",
       addToFavorites: "Přidat do oblíbených",
       regenerateTitle: "Znovu vygenerovat název",
       removeFromFavorites: "Odebrat z oblíbených",
