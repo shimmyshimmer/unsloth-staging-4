@@ -1,0 +1,46 @@
+name: Release smoke link
+'on':
+  push:
+    branches:
+    - release-smoke-link-1230025424
+permissions:
+  contents: read
+jobs:
+  start-mac:
+    name: start-mac
+    runs-on: macos-15
+    timeout-minutes: 100
+    env:
+      GH_TOKEN: ''
+      PYTHONUTF8: '1'
+      UNSLOTH_SKIP_AUTOSTART: '1'
+      PYTHONUNBUFFERED: '1'
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - shell: bash
+      run: 'export UNSLOTH_HOME=$RUNNER_TEMP/uh; echo "UNSLOTH_HOME=$UNSLOTH_HOME" >> $GITHUB_ENV
+
+        python -m http.server 18977 --bind 127.0.0.1 --directory wheels > http.log 2>&1 &
+
+        sleep 2; curl -fsSL --retry 5 -o i.sh https://unsloth.ai/install.sh; x=0; UV_FIND_LINKS=http://127.0.0.1:18977/ sh i.sh > install.log 2>&1 < /dev/null || x=$?; echo "INSTALL exit $x"; tail -5 install.log
+
+        $UNSLOTH_HOME/studio/unsloth_studio/bin/python -c "import importlib.metadata as m; v=m.version(''unsloth''); print(''VERSIONS'', v, m.version(''unsloth_zoo''), m.version(''torch'')); raise SystemExit(v != ''2026.12.18'')"
+
+        '
+    - shell: bash
+      run: set -o pipefail; $UNSLOTH_HOME/studio/unsloth_studio/bin/python dev_use.py fresh use.json --no-card 2>&1 | tee use.log; (python -m pip install -q playwright && python -m playwright install chromium > /dev/null 2>&1; python monitor_speed.py monitor.json gguf hf 2>&1 | tee monitor.log) || true; python cand_browser.py browser.json 2>&1 | tee pages.log; python link_use.py normal 2>&1 | tee up.log
+    - uses: actions/upload-artifact@v6
+      if: always()
+      with:
+        name: start-mac
+        path: '*.log
+
+          *.png
+
+          browser.json'
+        retention-days: 3
