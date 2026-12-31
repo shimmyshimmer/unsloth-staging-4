@@ -8,7 +8,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable, Optional, TypeVar
+from typing import Callable, Iterable, Iterator, Optional, TypeVar
 
 from loggers import get_logger
 
@@ -19,7 +19,7 @@ _LOCATION_TTL_SECONDS = 2.0
 _location_lock = threading.Lock()
 # kind "cache" is a Hub cache root, "folder" a custom folder.
 _Row = tuple[str, Path, bool, str]
-_location_rows_memo: dict[str, tuple[float, tuple[_Row, ...]]] = {}
+_location_rows_memo: dict[tuple[str, str], tuple[float, tuple[_Row, ...]]] = {}
 # Keyed by kind too: a known cache that is also a custom folder is listed both ways.
 _location_listings_memo: dict[tuple[str, str, str], tuple[float, "LocationListing"]] = {}
 _LOCATION_MEMO_MAX = 256
@@ -178,9 +178,8 @@ def _norm_key(path: Path | str) -> str:
     return os.path.normcase(os.path.normpath(str(path)))
 
 
-def _known_cache_rows() -> list[_Row]:
+def _known_cache_rows(active: Path) -> list[_Row]:
     """Paths are not resolved here: a dead mount would hang before the budget."""
-    from core.inference.stt_sidecar import _active_hf_hub_cache
     from hub.utils.paths import hf_default_cache_dir, legacy_hf_cache_dir
     from utils.hf_cache_settings import known_hf_hub_cache_candidates
 
@@ -189,7 +188,7 @@ def _known_cache_rows() -> list[_Row]:
     except Exception as exc:  # noqa: BLE001 - the legacy and default caches still count
         logger.debug("Could not list known Hub caches: %s", exc)
         known = []
-    seen = {_norm_key(_active_hf_hub_cache())}
+    seen = {_norm_key(active)}
     rows: list[_Row] = []
     for root in (*known, legacy_hf_cache_dir(), hf_default_cache_dir()):
         key = _norm_key(root)
@@ -215,14 +214,20 @@ def _custom_folder_rows() -> list[_Row]:
 
 
 def search_other_locations(
-    candidates: Callable[[LocationListing], Iterable[_C]], probe: Callable[[_C], Optional[_T]]
+    candidates: Callable[[LocationListing], Iterable[_C]],
+    probe: Callable[[_C], Optional[_T]],
+    active: Optional[Path] = None,
 ) -> Optional[_T]:
-    """A location whose memoised listing names no candidate is skipped without touching the disk."""
+    if active is None:
+        from core.inference.stt_sidecar import _active_hf_hub_cache
+        active = Path(_active_hf_hub_cache())
+
     scope = account_scope()
-    rows = _memo_get(_location_rows_memo, scope)
+    rows_key = (scope, str(active))
+    rows = _memo_get(_location_rows_memo, rows_key)
     if rows is None:
-        rows = (*_known_cache_rows(), *_custom_folder_rows())
-        _memo_put(_location_rows_memo, scope, rows)
+        rows = (*_known_cache_rows(active), *_custom_folder_rows())
+        _memo_put(_location_rows_memo, rows_key, rows)
     for raw, path, recursive, kind in rows:
         listing = _memo_get(_location_listings_memo, (scope, kind, raw))
         if listing is not None and not any(True for _ in candidates(listing)):
@@ -262,3 +267,42 @@ def find_in_hub_caches(repo: str, lookup: Callable[[Path], Optional[_T]]) -> Opt
     if found is not None:
         return found
     return search_other_locations(lambda listing: listing.caches_holding(repo), lookup)
+
+
+def _main_snapshots(hub_cache: Path, repo: str) -> Iterator[Path]:
+    exact = f"models--{repo.replace('/', '--')}"
+    # Security: the pickle scan knows a cached repo by this prefix, in this case only.
+    names = {
+        e.name
+        for e in _list_entries(hub_cache, None)
+        if e.name.startswith("models--") and e.name.lower() == exact.lower()
+    }
+    for name in sorted(names, key = lambda name: (name != exact, name)):
+        repo_dir = hub_cache / name
+        try:
+            rev = (repo_dir / "refs" / "main").read_text(encoding = "utf-8").strip()
+            # Security: a separator or drive in the ref would join out of the cache.
+            if not rev or rev in (".", "..") or any(c in rev for c in "/\\:"):
+                continue
+            snapshot = repo_dir / "snapshots" / rev
+            if snapshot.is_dir():
+                yield snapshot
+        except (OSError, ValueError):
+            continue
+
+
+def find_in_snapshots(repo: str, lookup: Callable[[Path], Optional[_T]]) -> Optional[_T]:
+    from utils.hf_cache_settings import active_hf_hub_cache
+
+    def in_cache(hub_cache: Path) -> Optional[_T]:
+        for snapshot in _main_snapshots(hub_cache, repo):
+            found = lookup(snapshot)
+            if found is not None:
+                return found
+        return None
+
+    active = Path(active_hf_hub_cache())
+    found = in_cache(active)
+    if found is not None:
+        return found
+    return search_other_locations(lambda listing: listing.caches_holding(repo), in_cache, active)
