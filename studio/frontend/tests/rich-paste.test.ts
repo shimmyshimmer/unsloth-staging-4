@@ -270,6 +270,62 @@ test("a copy holding only a code block or styled spans still converts", () => {
   );
 });
 
+test("a styled strike reaches Markdown once, including a paste with no other formatting", () => {
+  const struck = (child: Child, style = "") => ({
+    ...el("span", { style }, child),
+    style: { textDecorationLine: "underline line-through" },
+  });
+  for (const property of ["text-decoration", "text-decoration-line"]) {
+    const css = property + ": underline line-through";
+    const data = clipboard('<span style="' + css + '">deposit</span>', "deposit");
+    assert.equal(richPasteMarkdown(data, () => struck("deposit", css)), "~~deposit~~");
+  }
+  assert.equal(htmlNodeToMarkdown(struck("9 AM", "font-weight:bold")), "~~**9 AM**~~");
+  assert.equal(htmlNodeToMarkdown(el("s", struck("9 AM"))), "~~9 AM~~");
+  assert.equal(htmlNodeToMarkdown(struck(el("del", "9 AM"))), "~~9 AM~~");
+  assert.equal(htmlNodeToMarkdown(el("ul", el("li", struck("done")), el("li", "next"))), "- ~~done~~\n- next");
+});
+
+test("a strike on a list item, cell, paragraph, link or <strike> tag is kept", () => {
+  const struck = (tag: string, ...rest: (Child | Record<string, string>)[]) => ({
+    ...(el as (tag: string, ...rest: unknown[]) => PasteNode)(tag, ...rest),
+    style: { textDecorationLine: "line-through" },
+  });
+  assert.equal(htmlNodeToMarkdown(el("ul", struck("li", "done"), el("li", "next"))), "- ~~done~~\n- next");
+  assert.equal(
+    htmlNodeToMarkdown(el("table", el("tr", struck("td", "done"), el("td", "9 AM")))),
+    "| ~~done~~ | 9 AM |\n| --- | --- |",
+  );
+  assert.equal(htmlNodeToMarkdown(el("div", struck("p", "done"), el("p", "next"))), "~~done~~\n\nnext");
+  assert.equal(htmlNodeToMarkdown(struck("a", { href: "https://a.b" }, "old")), "[~~old~~](https://a.b)");
+  assert.equal(htmlNodeToMarkdown(struck("p", el("s", "done"))), "~~done~~");
+  assert.equal(htmlNodeToMarkdown(struck("div", el("ul", el("li", "kept")))), "- kept");
+  const data = clipboard("<div><strike>done</strike></div><div>next</div>", "done\nnext");
+  assert.equal(richPasteMarkdown(data, () => el("body", el("div", el("strike", "done")), el("div", "next"))), "~~done~~\n\nnext");
+});
+
+test("touching struck runs share one pair of marks", () => {
+  const struck = (child: Child, style = "") => ({
+    ...el("span", { style }, child),
+    style: { textDecorationLine: "line-through" },
+  });
+  const pre = "white-space:pre-wrap;";
+  assert.equal(htmlNodeToMarkdown(el("p", struck("old", pre), struck("price", pre + "font-weight:700"))), "~~old**price**~~");
+  assert.equal(htmlNodeToMarkdown(el("p", el("s", "a"), el("del", "b"), struck("c"))), "~~abc~~");
+  const bold = "font-weight:700";
+  assert.equal(htmlNodeToMarkdown(el("p", struck("old", bold), struck("price", bold))), "~~**oldprice**~~");
+  assert.equal(htmlNodeToMarkdown(el("p", el("s", el("b", el("i", "a"))), el("s", el("b", "b")))), "~~***a*b**~~");
+  assert.equal(htmlNodeToMarkdown(el("p", struck("old "), struck("price"), " now")), "~~old~~ ~~price~~ now");
+  assert.equal(htmlNodeToMarkdown(el("p", "~~~~", el("code", "~~~~"), struck("a"))), "~~~~`~~~~`~~a~~");
+});
+
+test("use the browser's resolved decoration when a later declaration cancels a strike", () => {
+  for (const line of ["underline", "none"]) {
+    const span = el("span", { style: "text-decoration:line-through;text-decoration:" + line }, "deposit");
+    assert.equal(htmlNodeToMarkdown({ ...span, style: { textDecorationLine: line } }), "deposit");
+  }
+});
+
 test("a table caption and line breaks inside code survive", () => {
   assert.equal(
     htmlNodeToMarkdown(el("table", el("caption", "Use these limits"), el("tr", el("th", "A")), el("tr", el("td", "1")))),
