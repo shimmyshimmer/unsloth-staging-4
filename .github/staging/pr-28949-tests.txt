@@ -1,0 +1,2 @@
+studio/backend/tests/test_train_precision_scheme_contract.py
+studio/backend/tests/test_video_resolution_preset_contract.py
