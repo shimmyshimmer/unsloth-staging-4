@@ -1,0 +1,433 @@
+diff --git a/studio/frontend/src/features/browser/history-store.ts b/studio/frontend/src/features/browser/history-store.ts
+index 7d502ee86e..a1c3a63673 100644
+--- a/studio/frontend/src/features/browser/history-store.ts
++++ b/studio/frontend/src/features/browser/history-store.ts
+@@ -2,7 +2,7 @@
+ // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
+ import { create } from "zustand";
+-import { type StateStorage, createJSONStorage, persist } from "zustand/middleware";
++import { type PersistStorage, type StorageValue, persist } from "zustand/middleware";
+ import { useChatRuntimeStore } from "@/features/chat/stores/chat-runtime-store";
+ import { accountDatabaseName } from "@/lib/account-transition";
+ import { syncAcrossWindows } from "@/lib/sync-across-windows";
+@@ -52,15 +52,16 @@ function retentionCutoff(): number {
+   return days > 0 ? Date.now() - days * DAY_MS : 0;
+ }
+ 
+-function deferredLocalStorage(): StateStorage & { flush: () => void } {
+-  const pending = new Map<string, string>();
++/** Writes JSON at most once per delay: a page that keeps changing its title sets the whole history each time. */
++function deferredLocalStorage<S>(): PersistStorage<S> & { flush: () => void } {
++  const pending = new Map<string, StorageValue<S>>();
+   let timer: ReturnType<typeof setTimeout> | null = null;
+   const flush = () => {
+     if (timer !== null) clearTimeout(timer);
+     timer = null;
+     for (const [name, value] of pending) {
+       try {
+-        localStorage.setItem(name, value);
++        localStorage.setItem(name, JSON.stringify(value));
+       } catch {
+         // Quota or private mode: stays in memory.
+       }
+@@ -75,7 +76,7 @@ function deferredLocalStorage(): StateStorage & { flush: () => void } {
+   }
+   return {
+     flush,
+-    getItem: (name) => pending.get(name) ?? localStorage.getItem(name),
++    getItem: (name) => pending.get(name) ?? JSON.parse(localStorage.getItem(name) ?? "null"),
+     setItem: (name, value) => {
+       pending.set(name, value);
+       timer ??= setTimeout(flush, PERSIST_DELAY_MS);
+@@ -88,7 +89,7 @@ function deferredLocalStorage(): StateStorage & { flush: () => void } {
+ }
+ 
+ // Flush removals now, or another window's older deferred write may undo them.
+-const historyStorage = deferredLocalStorage();
++const historyStorage = deferredLocalStorage<BrowserHistoryState>();
+ 
+ let nextId = 0;
+ const newId = () => `${Date.now().toString(36)}-${(nextId++).toString(36)}`;
+@@ -238,7 +239,7 @@ export const useBrowserHistoryStore = create<BrowserHistoryState>()(
+       // Per account: deferred writes land under the writing account.
+       name: accountDatabaseName("unsloth_browser_history"),
+       version: 1,
+-      storage: createJSONStorage(() => historyStorage),
++      storage: historyStorage,
+     },
+   ),
+ );
+diff --git a/studio/frontend/src/features/browser/internal-pages.tsx b/studio/frontend/src/features/browser/internal-pages.tsx
+index 5a1b094132..8657063e86 100644
+--- a/studio/frontend/src/features/browser/internal-pages.tsx
++++ b/studio/frontend/src/features/browser/internal-pages.tsx
+@@ -948,14 +948,14 @@ function BookmarksPage({ tabId }: { tabId: string }) {
+   );
+ }
+ 
+-function EditorPage({ tabId }: { tabId: string }) {
++function EditorPage({ tabId, active }: { tabId: string; active: boolean }) {
+   const chat = useBrowserStore((state) => state.tabs.find((tab) => tab.id === tabId)?.chat ?? "");
+-  return <EditorPreviewPanel threadId={threadOfChatKey(chat)} />;
++  return <EditorPreviewPanel threadId={threadOfChatKey(chat)} shown={active} />;
+ }
+ 
+-export function InternalPageView({ page, tabId }: { page: InternalPage; tabId: string }) {
++export function InternalPageView({ page, tabId, active }: { page: InternalPage; tabId: string; active: boolean }) {
+   if (page === "history") return <HistoryPage tabId={tabId} />;
+   if (page === "bookmarks") return <BookmarksPage tabId={tabId} />;
+-  if (page === "editor") return <EditorPage tabId={tabId} />;
++  if (page === "editor") return <EditorPage tabId={tabId} active={active} />;
+   return <DownloadsPage />;
+ }
+diff --git a/studio/frontend/src/features/browser/tab-view.tsx b/studio/frontend/src/features/browser/tab-view.tsx
+index 7ad104ba9e..3e8398004e 100644
+--- a/studio/frontend/src/features/browser/tab-view.tsx
++++ b/studio/frontend/src/features/browser/tab-view.tsx
+@@ -541,7 +541,7 @@ export const TabView = memo(function TabView({ tab, active }: { tab: BrowserTab;
+           <WebPage key={`${entryKey(entry)}:${tab.reloadKey}`} tab={tab} entry={entry} />
+         )
+       ) : entry.kind === "internal" ? (
+-        <InternalPageView page={entry.page} tabId={tab.id} />
++        <InternalPageView page={entry.page} tabId={tab.id} active={active} />
+       ) : entry.kind === "surface" ? (
+         <SurfaceTabIdContext.Provider value={tab.id}>
+           <SurfaceTabView entry={entry} active={active} />
+diff --git a/studio/frontend/src/features/chat/artifacts/canvas-console.ts b/studio/frontend/src/features/chat/artifacts/canvas-console.ts
+index a38f300dd9..27d294dcdb 100644
+--- a/studio/frontend/src/features/chat/artifacts/canvas-console.ts
++++ b/studio/frontend/src/features/chat/artifacts/canvas-console.ts
+@@ -10,6 +10,7 @@ export type CanvasConsoleEntry = {
+   line: number;
+   column: number;
+   stack: string;
++  id?: number;
+ };
+ 
+ export type CanvasConsoleState = {
+diff --git a/studio/frontend/src/features/chat/artifacts/html-frame.tsx b/studio/frontend/src/features/chat/artifacts/html-frame.tsx
+index 791bebbe10..399b8ca632 100644
+--- a/studio/frontend/src/features/chat/artifacts/html-frame.tsx
++++ b/studio/frontend/src/features/chat/artifacts/html-frame.tsx
+@@ -30,6 +30,7 @@ import {
+ import { HugeiconsIcon } from "@hugeicons/react";
+ import {
+   type RefObject,
++  memo,
+   useCallback,
+   useEffect,
+   useMemo,
+@@ -113,6 +114,47 @@ export function buildArtifactSrcDoc(code: string): string {
+   return `${code}\n${resizeScript}`;
+ }
+ 
++let lastEntryId = 0;
++
++/** Scroll anchoring made room for this note above a reader's place; the list has it off for the rows that leave. */
++function keepPlaceBelow(note: HTMLLIElement | null) {
++  const list = note?.parentElement;
++  if (note && list?.scrollTop && CSS.supports("overflow-anchor", "auto")) {
++    list.scrollTop += note.offsetHeight;
++  }
++}
++
++const ConsoleRow = memo(function ConsoleRow({
++  entry,
++  location,
++}: { entry: CanvasConsoleEntry; location: string }) {
++  const stack = canvasStack(entry);
++  return (
++    <li
++      className={cn(
++        "border-b border-border/40 px-2.5 py-2 leading-relaxed",
++        entry.level === "error" && "text-destructive",
++        entry.level === "warn" && "text-amber-600 dark:text-amber-400",
++      )}
++    >
++      <p className="whitespace-pre-wrap break-words">
++        {entry.kind === "console" && entry.level !== "log" ? (
++          <span className="mr-1.5 uppercase text-muted-foreground">
++            {entry.level}
++          </span>
++        ) : null}
++        {entry.text}
++        {location ? ` (${location})` : ""}
++      </p>
++      {stack ? (
++        <pre className="mt-2 overflow-x-auto border-l border-border pl-2.5 leading-relaxed text-muted-foreground">
++          {stack}
++        </pre>
++      ) : null}
++    </li>
++  );
++});
++
+ // No allow-downloads: downloads go through Unsloth's controls outside the sandbox.
+ export function ArtifactHtmlFrame({
+   code,
+@@ -311,7 +353,7 @@ export function ArtifactHtmlFrame({
+         if (event.data.v !== loadVersion) return;
+         const entry = parseCanvasReport(event.data);
+         if (!entry) return;
+-        queueEntry(entry);
++        queueEntry({ ...entry, id: ++lastEntryId });
+         return;
+       }
+       if (typeof event.data?.chatArtifactHeight !== "number") return;
+@@ -569,9 +611,12 @@ export function ArtifactHtmlFrame({
+               </TooltipContent>
+             </Tooltip>
+           </div>
+-          <ol className="min-h-0 flex-1 overflow-auto pb-2 font-mono">
++          <ol className="min-h-0 flex-1 overflow-auto pb-2 font-mono [overflow-anchor:none]">
+             {outputForCanvas.capped ? (
+-              <li className="border-b border-border/40 px-2.5 py-2 text-muted-foreground">
++              <li
++                ref={keepPlaceBelow}
++                className="border-b border-border/40 px-2.5 py-2 text-muted-foreground"
++              >
+                 {t("settings.chat.artifacts.consoleCapped", {
+                   count: CANVAS_CONSOLE_ENTRIES_TRACKED,
+                 })}
+@@ -582,31 +627,12 @@ export function ArtifactHtmlFrame({
+                 {t("settings.chat.artifacts.consoleEmpty")}
+               </li>
+             ) : (
+-              outputForCanvas.entries.map((entry, index) => (
+-                <li
+-                  key={index}
+-                  className={cn(
+-                    "border-b border-border/40 px-2.5 py-2 leading-relaxed",
+-                    entry.level === "error" && "text-destructive",
+-                    entry.level === "warn" &&
+-                      "text-amber-600 dark:text-amber-400",
+-                  )}
+-                >
+-                  <p className="whitespace-pre-wrap break-words">
+-                    {entry.kind === "console" && entry.level !== "log" ? (
+-                      <span className="mr-1.5 uppercase text-muted-foreground">
+-                        {entry.level}
+-                      </span>
+-                    ) : null}
+-                    {entry.text}
+-                    {locationLabel(entry) ? ` (${locationLabel(entry)})` : ""}
+-                  </p>
+-                  {canvasStack(entry) ? (
+-                    <pre className="mt-2 overflow-x-auto border-l border-border pl-2.5 leading-relaxed text-muted-foreground">
+-                      {canvasStack(entry)}
+-                    </pre>
+-                  ) : null}
+-                </li>
++              outputForCanvas.entries.map((entry) => (
++                <ConsoleRow
++                  key={entry.id}
++                  entry={entry}
++                  location={locationLabel(entry)}
++                />
+               ))
+             )}
+           </ol>
+diff --git a/studio/frontend/src/features/chat/components/chat-files-menu.tsx b/studio/frontend/src/features/chat/components/chat-files-menu.tsx
+index 0795c93fd9..8d0e0b3691 100644
+--- a/studio/frontend/src/features/chat/components/chat-files-menu.tsx
++++ b/studio/frontend/src/features/chat/components/chat-files-menu.tsx
+@@ -132,6 +132,7 @@ import {
+ } from "../stores/activity-sidebar-store";
+ import { useChatRuntimeStore } from "../stores/chat-runtime-store";
+ import { rereadProject, useFilesProject } from "../stores/files-project-store";
++import { useHeldWhileHidden } from "../hooks/use-held-while-hidden";
+ import { useSideChatFileSessions } from "../stores/side-chat-files";
+ import { userPromptPreview } from "../utils/rewind";
+ import {
+@@ -1155,7 +1156,7 @@ export function openProjectFolderFiles(): void {
+   openSurface({ surface: "files" }, activeTabId ?? undefined);
+ }
+ 
+-export function ChatFilesPanel() {
++export function ChatFilesPanel({ active = true }: { active?: boolean }) {
+   const t = useT();
+   const projectId = useFilesProject((state) => state.projectId);
+   const hasFiles = useChatFiles((state) => state.files.length > 0);
+@@ -1164,6 +1165,10 @@ export function ChatFilesPanel() {
+   const setSource = (value: "chat" | "project") => useFilesSource.setState({ source: value });
+   const edits = useChatEdits().filter(({ madeIn }) => madeIn === undefined);
+   const turns = useFilesProject((state) => state.turns);
++  const refreshKey = useHeldWhileHidden(
++    `${turns}:${edits.reduce((sum, file) => sum + file.edits.length, 0)}`,
++    active,
++  );
+   if (!projectId && !hasFiles) {
+     return <ChooseFolder title={t("browser.surfaces.filesEmpty")} onChosen={openProjectFolderFiles} />;
+   }
+@@ -1195,7 +1200,7 @@ export function ChatFilesPanel() {
+                 projectId={projectId}
+                 className="mt-0 rounded-none bg-transparent p-0 dark:bg-transparent"
+                 changedByChat={changedByChat(edits)}
+-                refreshKey={`${turns}:${edits.reduce((sum, file) => sum + file.edits.length, 0)}`}
++                refreshKey={refreshKey}
+                 onOpenChange={(path, status) => {
+                   openProjectChange(projectId, path, status).catch(() =>
+                     toast.error(t("browser.surfaces.editsOpenFailed", { name: path })),
+diff --git a/studio/frontend/src/features/chat/components/edits-panel.tsx b/studio/frontend/src/features/chat/components/edits-panel.tsx
+index 8f7161db02..33e0134ce6 100644
+--- a/studio/frontend/src/features/chat/components/edits-panel.tsx
++++ b/studio/frontend/src/features/chat/components/edits-panel.tsx
+@@ -88,6 +88,7 @@ import {
+ import { useChatEdits, useEditsStore } from "../stores/chat-edits-store";
+ import { useDiffPrefsStore } from "../stores/diff-prefs-store";
+ import { rereadProject } from "../stores/files-project-store";
++import { useHeldWhileHidden } from "../hooks/use-held-while-hidden";
+ import { reportMovedFiles } from "../utils/moved-files-toast";
+ import { splitProjectPath } from "../utils/project-files";
+ import { ChatFileIcon } from "./chat-file-icon";
+@@ -793,7 +794,7 @@ function ScopeMenu({
+   );
+ }
+ 
+-export function EditsPanel() {
++export function EditsPanel({ active = true }: { active?: boolean }) {
+   const t = useT();
+   const projectId = useFilesProjectId();
+   const { projects } = useChatProjects();
+@@ -821,7 +822,13 @@ export function EditsPanel() {
+     useAskedChanges.setState({ scope: null });
+   }, [asked]);
+ 
+-  const refresh = `${turns}:${edits.reduce((sum, file) => sum + file.edits.length, 0)}`;
++  const place = untickedPlace(projectId, workingFolder);
++  const unticked = useUnticked((all) => all[place]);
++  // Files left out of the commit are checked while hidden too: the pull request form reads them.
++  const refresh = useHeldWhileHidden(
++    `${turns}:${edits.reduce((sum, file) => sum + file.edits.length, 0)}`,
++    active || Boolean(unticked?.paths.length),
++  );
+   const wanted = (picked && folderScope(picked)) || "uncommitted";
+   const folder = useFolderChanges(projectId, wanted, refresh);
+   const changes = folder?.data;
+@@ -836,8 +843,6 @@ export function EditsPanel() {
+     setTickedIn(checkout);
+     setTicked({});
+   }
+-  const place = untickedPlace(projectId, workingFolder);
+-  const unticked = useUnticked((all) => all[place]);
+   const listed =
+     folder?.scope === "uncommitted" &&
+     folder.refresh === refresh &&
+diff --git a/studio/frontend/src/features/chat/editor-preview/editor-preview-panel.tsx b/studio/frontend/src/features/chat/editor-preview/editor-preview-panel.tsx
+index 3df8625f44..e69ec666c1 100644
+--- a/studio/frontend/src/features/chat/editor-preview/editor-preview-panel.tsx
++++ b/studio/frontend/src/features/chat/editor-preview/editor-preview-panel.tsx
+@@ -13,7 +13,7 @@ import {
+ } from "@hugeicons/core-free-icons";
+ import { HugeiconsIcon } from "@hugeicons/react";
+ import { PlayIcon } from "@/lib/play-icon";
+-import { useCallback, useEffect, useId, useRef, useState } from "react";
++import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+ import { Alert } from "@/components/ui/alert";
+ import { Button } from "@/components/ui/button";
+ import { Input } from "@/components/ui/input";
+@@ -88,7 +88,7 @@ function sessionPath(session: Session, action: string, params?: Record<string, s
+   return "/host/sessions/" + session.id + action + "?" + query;
+ }
+ 
+-export function EditorPreviewPanel({ onClose, threadId }: { onClose?: () => void; threadId?: string | null }) {
++export function EditorPreviewPanel({ onClose, threadId, shown = true }: { onClose?: () => void; threadId?: string | null; shown?: boolean }) {
+   const titleId = useId();
+   const controlsId = useId();
+   const cloudflare = window.location.hostname.endsWith(".trycloudflare.com");
+@@ -110,6 +110,12 @@ export function EditorPreviewPanel({ onClose, threadId }: { onClose?: () => void
+   const timer = useRef(0);
+   const sending = useRef(false);
+   const hostedSocket = useRef<WebSocket | null>(null);
++  const hidden = useRef(!shown);
++  const drawLatest = useRef(() => {});
++  useLayoutEffect(() => {
++    hidden.current = !shown;
++    if (shown) drawLatest.current();
++  }, [shown]);
+ 
+   const disconnect = useCallback(() => {
+     if (active.current && !active.current.hosted) close(active.current.id);
+@@ -195,11 +201,20 @@ export function EditorPreviewPanel({ onClose, threadId }: { onClose?: () => void
+     if (!session) return;
+     const controller = new AbortController();
+     let seen = 0;
++    let drawn = 0;
+     let drawing = false;
+     let latest: Uint8Array<ArrayBuffer> | undefined;
+     let output: ImageBitmapRenderingContext | CanvasRenderingContext2D | null = null;
+     let animation = 0;
+     const bitmaps: ImageBitmap[] = [];
++    function noteFrame() {
++      const now = performance.now();
++      if (!seen || now - seen > 2000) {
++        setShowFrame(true);
++        setStatus("live");
++      }
++      seen = now;
++    }
+     function present() {
+       animation = 0;
+       const bitmap = bitmaps.shift();
+@@ -213,12 +228,8 @@ export function EditorPreviewPanel({ onClose, threadId }: { onClose?: () => void
+         }
+         if (output && "transferFromImageBitmap" in output) output.transferFromImageBitmap(bitmap);
+         else output?.drawImage(bitmap, 0, 0);
+-        const now = performance.now();
+-        if (!seen || now - seen > 2000) {
+-          setShowFrame(true);
+-          setStatus("live");
+-        }
+-        seen = now;
++        noteFrame();
++        drawn = seen;
+       }
+       bitmap.close();
+       if (bitmaps.length) animation = window.requestAnimationFrame(present);
+@@ -253,8 +264,11 @@ export function EditorPreviewPanel({ onClose, threadId }: { onClose?: () => void
+     }, 500);
+     const onFrame = (frame: Uint8Array<ArrayBuffer>) => {
+       latest = frame;
+-      void paint();
++      // A hidden tab draws one frame a second, and the newest one as soon as it is shown.
++      if (hidden.current && drawn && performance.now() - drawn < 1000) noteFrame();
++      else void paint();
+     };
++    drawLatest.current = () => void paint();
+     const receive = async () => {
+       if (session.hosted) {
+         let retryDelay = 1000;
+@@ -322,8 +336,14 @@ export function EditorPreviewPanel({ onClose, threadId }: { onClose?: () => void
+       } else {
+         setError(cause instanceof Error ? cause.message : "Viewport disconnected.");
+       }
+-    }).finally(() => {
++    }).finally(async () => {
+       if (controller.signal.aborted) return;
++      // Nothing newer will come: leave the last frame for when the tab is shown.
++      if (hidden.current && latest) {
++        await paint();
++        present();
++        if (controller.signal.aborted) return;
++      }
+       stopFrames();
+       setStatus("ended");
+     });
+diff --git a/studio/frontend/src/features/chat/hooks/use-held-while-hidden.ts b/studio/frontend/src/features/chat/hooks/use-held-while-hidden.ts
+new file mode 100644
+index 0000000000..4b78c16bb7
+--- /dev/null
++++ b/studio/frontend/src/features/chat/hooks/use-held-while-hidden.ts
+@@ -0,0 +1,11 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import { useState } from "react";
++
++/** A refresh key that stands still in a hidden tab, so the tab reads once when it is shown again. */
++export function useHeldWhileHidden(value: string, shown: boolean): string {
++  const [held, setHeld] = useState(value);
++  if (shown && held !== value) setHeld(value);
++  return shown ? value : held;
++}
