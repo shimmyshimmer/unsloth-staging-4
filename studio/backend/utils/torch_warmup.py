@@ -1101,6 +1101,10 @@ def _early_media_imports_fit() -> bool:
     return True
 
 
+def _import_torch() -> None:
+    importlib.import_module("torch")
+
+
 def _warm_media_page(model_comes: bool = False, then: Optional[Callable[[], None]] = None) -> None:
     global _media_idle_warmed
     try:
@@ -1111,6 +1115,10 @@ def _warm_media_page(model_comes: bool = False, then: Optional[Callable[[], None
         from utils.lean_media_imports import install_lean_media_imports  # noqa: PLC0415
 
         if not model_comes and not _a_local_model_would_load_through_diffusers():
+            # The first load of a GGUF model asks torch about the card.
+            if a_local_media_model_exists():
+                join_background_warm()
+                _import_torch()
             return
         join_background_warm()
         install_lean_media_imports()

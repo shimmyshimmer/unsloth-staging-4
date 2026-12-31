@@ -2715,7 +2715,11 @@ async def health_check(
             raise HTTPException(status_code = 401, detail = "Authentication required")
         _hardware_detection_requested = True
         if confirm_torch:
-            _hw_module.confirm_torch_in_background(load_torch)
+            from utils.torch_warmup import a_local_media_model_exists
+
+            # A download that starts on the page imports the stack beside it.
+            load = load_torch and await asyncio.to_thread(a_local_media_model_exists)
+            _hw_module.confirm_torch_in_background(load)
     await _await_hardware_detection(_HEALTH_DETECT_BUDGET_S)
     snapshot = _hardware_snapshot()
     mlx_repairing = _superseded_by_mlx_repair(snapshot)

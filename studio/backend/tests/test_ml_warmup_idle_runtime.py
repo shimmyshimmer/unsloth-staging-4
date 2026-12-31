@@ -331,3 +331,78 @@ def test_idle_chat_model_status_inventory_and_monitor_requests_leave_ml_cold(tmp
     # 65 sequential requests; TestClient adds seconds per request on some hosts.
     output = _run_startup(_IDLE_CHAT, tmp_path, timeout = 600)
     assert "IDLE_CHAT_REQUESTS_STAY_COLD" in output
+
+
+_IDLE_MEDIA_PAGES = r"""
+import sys
+import main
+from fastapi.testclient import TestClient
+from auth.authentication import get_current_subject, authenticated_via_api_key
+from utils import torch_warmup
+from utils.hardware.torch_facts import unloaded_torch
+
+if unloaded_torch() is None:
+    print('ONLY_TORCH_KNOWS_THIS_PC')
+    raise SystemExit
+async def owner(request):
+    return 'owner'
+main._health_subject = owner
+main.app.state.suppress_bootstrap_injection = True
+main.app.dependency_overrides[get_current_subject] = lambda: 'owner'
+main.app.dependency_overrides[authenticated_via_api_key] = lambda: False
+heavy = ('torch', 'transformers', 'datasets', 'diffusers', 'torchao', 'pandas', 'pyarrow')
+# What the Images and Video pages ask for when they open, captured in a browser.
+paths = (
+    '/api/inference/images/status',
+    '/api/inference/images/gallery?offset=0&limit=20&archived=false',
+    '/api/inference/images/queue',
+    '/api/inference/images/load-progress',
+    '/api/inference/images/generate-progress?preview=1',
+    '/api/inference/media-catalog',
+    '/api/settings/media-model-settings',
+    '/api/settings/image-examples',
+    '/api/system?probe_lora_precision=false',
+    '/api/system/hardware?include_details=true',
+    '/api/library',
+    '/api/health?detect_hardware=true&confirm_torch=true&load_torch=true',
+    '/api/inference/video/status',
+    '/api/inference/video/gallery?offset=0&limit=20&archived=false',
+    '/api/inference/video/queue',
+    '/api/inference/video/load-progress',
+    '/api/inference/video/generate-progress?preview=1',
+    '/api/system?probe_media=true',
+)
+picks = (
+    ('unsloth/flux-3-image-klein-GGUF', 'flux-3-image-klein-Q6_K.gguf'),
+    ('unsloth/Qwen-Image-2.1-GGUF', 'qwen-image-2.1-Q6_K.gguf'),
+    ('unsloth/MiniMax-H3-Image-GGUF', 'minimax_h3_image_pruned-Q6_K.gguf'),
+)
+def settle(path):
+    for thread in (main._hw_module._confirm_thread, torch_warmup._media_page_warm_thread):
+        if thread is not None:
+            thread.join(120)
+    loaded = [name for name in heavy if name in sys.modules]
+    assert not loaded, (path, loaded)
+with TestClient(main.app) as client:
+    for path in paths:
+        response = client.get(path)
+        assert response.status_code == 200, (path, response.text)
+        settle(path)
+    answer = response.json()
+    assert answer['media_offers'] is not None and not answer['media_capabilities_pending'], answer
+    for repo, name in picks:
+        # Offline the plan itself may fail; which engine runs the file is asked before that.
+        client.post('/api/inference/images/download-plan', json = {
+            'model_path': repo, 'gguf_filename': name, 'model_kind': 'gguf'})
+        settle(name)
+print('MEDIA_PAGES_STAY_COLD')
+"""
+
+
+def test_looking_at_images_and_video_without_a_model_leaves_torch_out_of_the_server(tmp_path):
+    if importlib.util.find_spec("torch") is None:
+        pytest.skip("torch is not installed")
+    output = _run_startup(_IDLE_MEDIA_PAGES, tmp_path, timeout = 600)
+    if "ONLY_TORCH_KNOWS_THIS_PC" in output:
+        pytest.skip("this build of torch is not read from its files")
+    assert "MEDIA_PAGES_STAY_COLD" in output

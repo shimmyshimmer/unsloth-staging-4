@@ -1249,6 +1249,18 @@ def resolve_diffusion_device_target(*, ordinal: Optional[int] = None) -> Diffusi
     return _mps_or_cpu_target(torch)
 
 
+def backend_without_torch() -> Optional[str]:
+    """The target's device and backend for a CUDA or CPU build, without loading torch into the server; else None."""
+    try:
+        from utils.hardware.torch_facts import unloaded_torch
+        facts = unloaded_torch()
+    except Exception:  # noqa: BLE001 -- torch itself answers
+        return None
+    if facts is None:
+        return None
+    return "cuda" if facts.cuda.is_available() else "cpu"
+
+
 def diffusion_target_is_cpu() -> bool:
     """Avoids dtype probes: they initialise CUDA / MPS in the server."""
     try:

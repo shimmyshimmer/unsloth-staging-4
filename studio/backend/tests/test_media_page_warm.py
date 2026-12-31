@@ -28,6 +28,7 @@ def warm(monkeypatch):
     monkeypatch.setattr(torch_warmup, "_media_page_opened", False, raising = False)
     monkeypatch.setattr(torch_warmup, "_media_stack_installed", lambda: True)
     monkeypatch.setattr(torch_warmup, "_a_local_model_would_load_through_diffusers", lambda: True)
+    monkeypatch.setattr(torch_warmup, "a_local_media_model_exists", lambda: False)
     monkeypatch.setattr(torch_warmup, "join_background_warm", lambda timeout = None: True)
     monkeypatch.setattr(host_memory, "usable_host_ram_mib", lambda: 32768)
     calls = []
@@ -168,6 +169,16 @@ def test_low_memory_and_no_local_model_skip(warm, monkeypatch):
     assert torch_warmup.warm_media_imports_on_page_open() is True
     _join()
     assert warm == []
+
+
+def test_a_gguf_model_gets_torch_alone_and_a_visitor_without_a_model_nothing(warm, monkeypatch):
+    monkeypatch.setattr(torch_warmup, "_a_local_model_would_load_through_diffusers", lambda: False)
+    monkeypatch.setattr(torch_warmup, "_import_torch", lambda: warm.append("torch"))
+    for local, imported in ((False, []), (True, ["torch"])):
+        monkeypatch.setattr(torch_warmup, "a_local_media_model_exists", lambda: local)
+        assert torch_warmup.warm_media_imports_on_page_open() is True
+        _join()
+        assert warm == imported
 
 
 def test_the_local_models_of_the_account_that_opened_the_page_decide(warm, monkeypatch):

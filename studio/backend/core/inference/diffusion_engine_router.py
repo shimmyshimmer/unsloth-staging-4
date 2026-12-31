@@ -19,7 +19,11 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
-from core.inference.diffusion_device import diffusion_target_is_cpu, resolve_diffusion_device_target
+from core.inference.diffusion_device import (
+    backend_without_torch,
+    diffusion_target_is_cpu,
+    resolve_diffusion_device_target,
+)
 from core.inference.diffusion_families import (
     DiffusionFamily,
     family_mlx_supported,
@@ -130,7 +134,7 @@ def off_torch_sd_cpp_device(backend: Optional[str] = None) -> Optional[OffTorchD
         )
         return None
     if backend is None:
-        backend = resolve_diffusion_device_target().backend
+        backend = backend_without_torch() or resolve_diffusion_device_target().backend
     if _INSTALL_ACCELERATOR.get(backend) == accelerator:
         return None
     inventory = _physical_inventory()
@@ -645,7 +649,7 @@ def mlx_selection(
     if host:
         return False, host
     if backend is None:
-        backend = resolve_diffusion_device_target().backend
+        backend = backend_without_torch() or resolve_diffusion_device_target().backend
     if backend not in ("mps", "cpu"):
         return False, f"device backend '{backend}' is not Apple MPS"
     runtime = _mlx_runtime_refusal()
@@ -1160,10 +1164,12 @@ def native_package_refusal(
 ) -> Optional[str]:
     if fam is None or model_kind != "gguf" or not family_sd_cpp_supported(fam):
         return None
-    target = resolve_diffusion_device_target()
-    if off_torch_sd_cpp_device(target.backend) is not None:
+    known = backend_without_torch()
+    target = None if known else resolve_diffusion_device_target()
+    backend = known or target.backend
+    if off_torch_sd_cpp_device(backend) is not None:
         gpu_ordinal = None
-    accelerator = image_build_accelerator(target.backend, _selected_card(gpu_ordinal), fam)
+    accelerator = image_build_accelerator(backend, _selected_card(gpu_ordinal), fam)
     if not native_package_missing(accelerator) or native_binary_installed(
         gpu_ordinal = gpu_ordinal, fam = fam
     ):
@@ -1178,7 +1184,7 @@ def native_package_refusal(
     if torch_absent():
         return f"{head} Every other version needs PyTorch, which this install does not have: upgrade to the full install."
     runs_in_torch = family_pipeline_available(fam) and not pipeline_device_refused(
-        fam, getattr(target, "device", None)
+        fam, known or getattr(target, "device", None)
     )
     if not runs_in_torch:
         return f"{head} {label} has no other way to run here."
@@ -1233,7 +1239,8 @@ def _refuse_cpu_gguf_diffusers(
 ) -> None:
     if model_kind != "gguf" or fam is None or not cpu_gguf_rule_enabled():
         return
-    if cpu_gguf_native_only(fam, model_kind, resolve_diffusion_device_target().backend):
+    backend = backend_without_torch() or resolve_diffusion_device_target().backend
+    if cpu_gguf_native_only(fam, model_kind, backend):
         raise ValueError(cpu_gguf_refusal(why))
 
 
@@ -1243,7 +1250,7 @@ def refuse_cpu_dense_image_pick(fam: Optional[DiffusionFamily], model_kind: Opti
         return
     if not family_sd_cpp_supported(fam):
         return
-    if resolve_diffusion_device_target().backend != "cpu":
+    if (backend_without_torch() or resolve_diffusion_device_target().backend) != "cpu":
         return
     label = getattr(fam, "label", None) or fam.name
     head = f"This device has no GPU PyTorch can use, so {label} runs only as a GGUF on the native engine (sd.cpp)."
@@ -1360,7 +1367,7 @@ def native_binary_installed(
     build_for: Optional[DiffusionFamily] = None,
 ) -> bool:
     """Never installs a binary. ``build_for`` (default ``fam``) picks the build."""
-    backend = resolve_diffusion_device_target().backend
+    backend = backend_without_torch() or resolve_diffusion_device_target().backend
     off_torch = off_torch_sd_cpp_device(backend)
     if off_torch is not None:
         gpu_ordinal = None
@@ -1390,7 +1397,7 @@ def native_binary_installed(
 def _resident_build_upgrades_on_load(
     gpu_ordinal: Optional[int], fam: Optional[DiffusionFamily] = None
 ) -> bool:
-    backend = resolve_diffusion_device_target().backend
+    backend = backend_without_torch() or resolve_diffusion_device_target().backend
     if off_torch_sd_cpp_device(backend) is not None:
         gpu_ordinal = None
     card = _selected_card(gpu_ordinal)
@@ -1454,7 +1461,7 @@ def predict_engine(
     if native_gguf_only(fam, model_kind):
         prefer_native = True
 
-    backend = resolve_diffusion_device_target().backend
+    backend = backend_without_torch() or resolve_diffusion_device_target().backend
     if off_torch_sd_cpp_device(backend) is not None:
         prefer_native = True
         gpu_ordinal = None

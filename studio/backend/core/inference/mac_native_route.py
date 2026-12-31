@@ -10,7 +10,10 @@ import sys
 from pathlib import Path
 from typing import Any, Optional
 
-from core.inference.diffusion_device import resolve_diffusion_device_target
+from core.inference.diffusion_device import (
+    backend_without_torch,
+    resolve_diffusion_device_target,
+)
 from core.inference.diffusion_families import (
     _MIRROR_UPSTREAM,
     DiffusionFamily,
@@ -235,12 +238,12 @@ def gguf_outgrows_torch(
     if allow_oversized or _unified_oversize_env():
         return False
     try:
-        target = resolve_diffusion_device_target()
         switch = {"mps": MAC_NATIVE_WHEN_SHORT_ENV, "rocm": APU_NATIVE_WHEN_SHORT_ENV}.get(
-            target.backend
+            backend_without_torch() or resolve_diffusion_device_target().backend
         )
         if switch is None or not family_sd_cpp_supported(fam):
             return False
+        target = resolve_diffusion_device_target()
         if os.environ.get(switch, "").strip().lower() in ("0", "false", "no", "off"):
             return False
         if getattr(fam, "single_file_is_pipeline", False):
