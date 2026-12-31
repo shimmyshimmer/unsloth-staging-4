@@ -1,0 +1,418 @@
+diff --git a/studio/frontend/src/components/ui/chart.tsx b/studio/frontend/src/components/ui/chart.tsx
+index c632531893..684cff58fb 100644
+--- a/studio/frontend/src/components/ui/chart.tsx
++++ b/studio/frontend/src/components/ui/chart.tsx
+@@ -2,12 +2,11 @@
+ // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
+ import * as React from "react";
+-import { flushSync } from "react-dom";
+ import * as RechartsPrimitive from "recharts";
+ 
++import { useCanBeSeen } from "@/hooks/use-can-be-seen";
+ import { roundIfSingleLine } from "@/lib/tooltip-pill";
+ import { cn } from "@/lib/utils";
+-import { watchCanBeSeen } from "@/lib/watch-can-be-seen";
+ 
+ const THEMES = { light: "", dark: ".dark" } as const;
+ 
+@@ -37,21 +36,6 @@ function useChart() {
+   return context;
+ }
+ 
+-function useCanBeSeen(ref: React.RefObject<HTMLElement | null>): boolean {
+-  const [canBeSeen, setCanBeSeen] = React.useState(true);
+-
+-  React.useEffect(() => {
+-    if (!ref.current) return;
+-    return watchCanBeSeen(ref.current, (next) => {
+-      // Show synchronously: a later frame would still have the old drawing.
+-      if (next) flushSync(() => setCanBeSeen(true));
+-      else setCanBeSeen(false);
+-    });
+-  }, [ref]);
+-
+-  return canBeSeen;
+-}
+-
+ const DrawWhileSeen = React.memo(
+   function DrawWhileSeen({
+     children,
+diff --git a/studio/frontend/src/features/hub/download-manager/download-manager-panel.tsx b/studio/frontend/src/features/hub/download-manager/download-manager-panel.tsx
+index 1e22fd994d..1422fa7c00 100644
+--- a/studio/frontend/src/features/hub/download-manager/download-manager-panel.tsx
++++ b/studio/frontend/src/features/hub/download-manager/download-manager-panel.tsx
+@@ -27,7 +27,7 @@ import {
+ } from "@hugeicons/core-free-icons";
+ import { HugeiconsIcon } from "@hugeicons/react";
+ import { useRouterState } from "@tanstack/react-router";
+-import { useEffect, useMemo, useState } from "react";
++import { memo, useEffect, useMemo, useState } from "react";
+ import {
+   type ManagedDownload,
+   downloadManager,
+@@ -182,7 +182,7 @@ function StatusLine({ job }: { job: ManagedDownload }) {
+   return null;
+ }
+ 
+-function DownloadRow({
++const DownloadRow = memo(function DownloadRow({
+   jobKey,
+   pendingStart,
+ }: {
+@@ -300,7 +300,7 @@ function DownloadRow({
+       ) : null}
+     </li>
+   );
+-}
++});
+ 
+ export function DownloadManagerPanel({
+   positioned = true,
+diff --git a/studio/frontend/src/features/hub/download-manager/download-manager-state.ts b/studio/frontend/src/features/hub/download-manager/download-manager-state.ts
+index 15b98ce5de..6043e9a655 100644
+--- a/studio/frontend/src/features/hub/download-manager/download-manager-state.ts
++++ b/studio/frontend/src/features/hub/download-manager/download-manager-state.ts
+@@ -513,6 +513,13 @@ export function patchJob(key: string, patch: Partial<ManagedDownload>): void {
+   setState((state) => {
+     const job = state.jobs[key];
+     if (!job) return state;
++    if (
++      (Object.keys(patch) as (keyof ManagedDownload)[]).every((field) =>
++        Object.is(job[field], patch[field]),
++      )
++    ) {
++      return state;
++    }
+     const nextJob = {
+       ...job,
+       ...patch,
+diff --git a/studio/frontend/src/features/monitor/monitor-page.tsx b/studio/frontend/src/features/monitor/monitor-page.tsx
+index 3e7195768b..a5e42933c8 100644
+--- a/studio/frontend/src/features/monitor/monitor-page.tsx
++++ b/studio/frontend/src/features/monitor/monitor-page.tsx
+@@ -1759,14 +1759,14 @@ function CopySummaryButton({ build }: { build: () => string }): ReactElement {
+ 
+ /** Another open monitor keeps the store moving while this view is paused. */
+ function useLiveReadings(paused: boolean) {
+-  const live = useLiveMonitorStore();
+-  const [wasPaused, setWasPaused] = useState(false);
+-  const [held, setHeld] = useState<typeof live | null>(null);
+-  if (paused !== wasPaused) {
+-    setWasPaused(paused);
+-    setHeld(paused ? live : null);
++  const [held, setHeld] = useState<ReturnType<
++    typeof useLiveMonitorStore.getState
++  > | null>(null);
++  const readings = useLiveMonitorStore((state) => held ?? state);
++  if (paused !== (held !== null)) {
++    setHeld(paused ? readings : null);
+   }
+-  return held ?? live;
++  return readings;
+ }
+ 
+ export function useMonitorCards(
+@@ -1808,19 +1808,13 @@ export function useMonitorCards(
+     energyWh: energyTotals,
+   } = useLiveReadings(paused);
+   const now = latest(allSamples)?.t ?? Date.now();
++  const gpus = monitorGpus(system);
++  const gpuKeys = JSON.stringify(
++    gpus.map((gpu) => [recordedGpuKey(system, gpu), gpu.key]),
++  );
+   const history = useMemo(
+-    () =>
+-      recorded &&
+-      recordedSamples(
+-        recorded,
+-        new Map(
+-          monitorGpus(system).map((gpu) => [
+-            recordedGpuKey(system, gpu),
+-            gpu.key,
+-          ]),
+-        ),
+-      ),
+-    [recorded, system],
++    () => recorded && recordedSamples(recorded, new Map(JSON.parse(gpuKeys))),
++    [recorded, gpuKeys],
+   );
+   const samples = useMemo(() => {
+     if (hasHistory && windowMs >= DAY_MS) {
+@@ -1851,7 +1845,6 @@ export function useMonitorCards(
+   const showModels = names.length > 1 && selected === null;
+   const phase = modelPhase(api);
+   const status = headerStatus(phase, failures, paused);
+-  const gpus = monitorGpus(system);
+   const unified =
+     gpus.length > 0 && gpus.every((gpu) => gpu.vramTotalGb === null);
+   const [npuStatus] = useNpuStatus();
+diff --git a/studio/frontend/src/features/monitor/time-series.tsx b/studio/frontend/src/features/monitor/time-series.tsx
+index a0887c9b04..e4c13da17e 100644
+--- a/studio/frontend/src/features/monitor/time-series.tsx
++++ b/studio/frontend/src/features/monitor/time-series.tsx
+@@ -1,9 +1,17 @@
+ // SPDX-License-Identifier: AGPL-3.0-only
+ // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
++import { useCanBeSeen } from "@/hooks/use-can-be-seen";
+ import { withTimeFormat } from "@/lib/time-format";
+ import { cn } from "@/lib/utils";
+-import { type PointerEvent, type ReactElement, useId, useState } from "react";
++import {
++  type PointerEvent,
++  type ReactElement,
++  memo,
++  useId,
++  useRef,
++  useState,
++} from "react";
+ import { axisTimes, chartSpanMs } from "./time-axis";
+ 
+ export interface ChartSeries {
+@@ -80,6 +88,113 @@ function seriesPaths(
+   return { line, area };
+ }
+ 
++interface DrawingProps {
++  canBeSeen: boolean;
++  times: readonly number[];
++  gaps?: readonly (boolean | undefined)[];
++  series: readonly ChartSeries[];
++  end: number;
++  windowMs: number;
++  max: number;
++  gridLines: number;
++}
++
++/** Keeps its last drawing while out of sight, and while only the pointer moves. */
++const Drawing = memo(
++  function Drawing({
++    times,
++    gaps,
++    series,
++    end,
++    windowMs,
++    max,
++    gridLines,
++  }: DrawingProps): ReactElement {
++    const gradientId = useId();
++    return (
++      <svg
++        viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
++        preserveAspectRatio="none"
++        className="absolute inset-0 size-full overflow-visible"
++        aria-hidden={true}
++      >
++        <defs>
++          {series.map((entry, index) => (
++            <linearGradient
++              key={entry.label}
++              id={`${gradientId}-${index}`}
++              x1="0"
++              x2="0"
++              y1="0"
++              y2="1"
++            >
++              <stop
++                offset="0%"
++                stopColor={entry.color}
++                stopOpacity={0.28}
++              />
++              <stop offset="100%" stopColor={entry.color} stopOpacity={0} />
++            </linearGradient>
++          ))}
++        </defs>
++        {Array.from({ length: gridLines }, (_, index) => {
++          const y = (VIEW_H / (gridLines + 1)) * (index + 1);
++          return (
++            <line
++              // biome-ignore lint/suspicious/noArrayIndexKey: fixed, ordered grid.
++              key={index}
++              x1={0}
++              x2={VIEW_W}
++              y1={y}
++              y2={y}
++              className="stroke-border"
++              strokeDasharray="3 5"
++              vectorEffect="non-scaling-stroke"
++            />
++          );
++        })}
++        {series.map((entry, index) => {
++          const { line, area } = seriesPaths(
++            times,
++            entry.values,
++            end,
++            windowMs,
++            max,
++            gaps,
++          );
++          return (
++            <g key={entry.label}>
++              {entry.fill !== false && area && (
++                <path d={area} fill={`url(#${gradientId}-${index})`} />
++              )}
++              {line && (
++                <path
++                  d={line}
++                  fill="none"
++                  stroke={entry.color}
++                  strokeWidth={1.75}
++                  strokeLinejoin="round"
++                  strokeLinecap="round"
++                  vectorEffect="non-scaling-stroke"
++                />
++              )}
++            </g>
++          );
++        })}
++      </svg>
++    );
++  },
++  (before, next) =>
++    !next.canBeSeen ||
++    (before.times === next.times &&
++      before.gaps === next.gaps &&
++      before.series === next.series &&
++      before.end === next.end &&
++      before.windowMs === next.windowMs &&
++      before.max === next.max &&
++      before.gridLines === next.gridLines),
++);
++
+ export function TimeSeriesChart({
+   times,
+   gaps,
+@@ -103,7 +218,8 @@ export function TimeSeriesChart({
+   formatTime?: (t: number) => string;
+   ariaLabel: string;
+ }): ReactElement {
+-  const gradientId = useId();
++  const root = useRef<HTMLDivElement>(null);
++  const canBeSeen = useCanBeSeen(root);
+   const [hover, setHover] = useState<number | null>(null);
+   const end = times.length > 0 ? times[times.length - 1] : Date.now();
+   const windowMs = chartSpanMs(times, maxWindowMs);
+@@ -133,6 +249,7 @@ export function TimeSeriesChart({
+ 
+   return (
+     <div
++      ref={root}
+       role="img"
+       aria-label={ariaLabel}
+       className={cn(
+@@ -156,76 +273,16 @@ export function TimeSeriesChart({
+             axis.length > 0 && "[@container(min-height:3rem)]:bottom-6",
+           )}
+         >
+-          <svg
+-            viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
+-            preserveAspectRatio="none"
+-            className="absolute inset-0 size-full overflow-visible"
+-            aria-hidden={true}
+-          >
+-            <defs>
+-              {series.map((entry, index) => (
+-                <linearGradient
+-                  key={entry.label}
+-                  id={`${gradientId}-${index}`}
+-                  x1="0"
+-                  x2="0"
+-                  y1="0"
+-                  y2="1"
+-                >
+-                  <stop
+-                    offset="0%"
+-                    stopColor={entry.color}
+-                    stopOpacity={0.28}
+-                  />
+-                  <stop offset="100%" stopColor={entry.color} stopOpacity={0} />
+-                </linearGradient>
+-              ))}
+-            </defs>
+-            {Array.from({ length: gridLines }, (_, index) => {
+-              const y = (VIEW_H / (gridLines + 1)) * (index + 1);
+-              return (
+-                <line
+-                  // biome-ignore lint/suspicious/noArrayIndexKey: fixed, ordered grid.
+-                  key={index}
+-                  x1={0}
+-                  x2={VIEW_W}
+-                  y1={y}
+-                  y2={y}
+-                  className="stroke-border"
+-                  strokeDasharray="3 5"
+-                  vectorEffect="non-scaling-stroke"
+-                />
+-              );
+-            })}
+-            {series.map((entry, index) => {
+-              const { line, area } = seriesPaths(
+-                times,
+-                entry.values,
+-                end,
+-                windowMs,
+-                max,
+-                gaps,
+-              );
+-              return (
+-                <g key={entry.label}>
+-                  {entry.fill !== false && area && (
+-                    <path d={area} fill={`url(#${gradientId}-${index})`} />
+-                  )}
+-                  {line && (
+-                    <path
+-                      d={line}
+-                      fill="none"
+-                      stroke={entry.color}
+-                      strokeWidth={1.75}
+-                      strokeLinejoin="round"
+-                      strokeLinecap="round"
+-                      vectorEffect="non-scaling-stroke"
+-                    />
+-                  )}
+-                </g>
+-              );
+-            })}
+-          </svg>
++          <Drawing
++            canBeSeen={canBeSeen}
++            times={times}
++            gaps={gaps}
++            series={series}
++            end={end}
++            windowMs={windowMs}
++            max={max}
++            gridLines={gridLines}
++          />
+           {hoverX !== null && hover !== null && formatValue && (
+             <>
+               <div
+diff --git a/studio/frontend/src/hooks/use-can-be-seen.ts b/studio/frontend/src/hooks/use-can-be-seen.ts
+new file mode 100644
+index 0000000000..65b7cd3e5d
+--- /dev/null
++++ b/studio/frontend/src/hooks/use-can-be-seen.ts
+@@ -0,0 +1,21 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import { watchCanBeSeen } from "@/lib/watch-can-be-seen";
++import { type RefObject, useEffect, useState } from "react";
++import { flushSync } from "react-dom";
++
++export function useCanBeSeen(ref: RefObject<HTMLElement | null>): boolean {
++  const [canBeSeen, setCanBeSeen] = useState(true);
++
++  useEffect(() => {
++    if (!ref.current) return;
++    return watchCanBeSeen(ref.current, (next) => {
++      // Show synchronously: a later frame would still have the old drawing.
++      if (next) flushSync(() => setCanBeSeen(true));
++      else setCanBeSeen(false);
++    });
++  }, [ref]);
++
++  return canBeSeen;
++}
