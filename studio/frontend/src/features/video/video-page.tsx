@@ -1565,6 +1565,7 @@ function VideoGenerator({
   const [restyleRecipe, setRestyleRecipe] = useState<RestyleRecipe | null>(null);
   const [trainFamilies, setTrainFamilies] = useState<TrainFamilyOption[]>([]);
   const [trainFamilyName, setTrainFamilyName] = useState(FIRST_FAMILY.video);
+  const [trainModelPicked, setTrainModelPicked] = useState(false);
   const [trainBaseChoice, setTrainBaseChoice] = useState("");
   const navigateToImages = useNavigate();
   const canTrain = !nativeOnly && localRefusal === null;
@@ -5203,6 +5204,7 @@ function VideoGenerator({
               base={trainBaseChoice}
               onSelect={(family, repo) => {
                 setTrainFamilyName(family);
+                setTrainModelPicked(true);
                 setTrainBaseChoice(repo);
               }}
             />
@@ -5236,6 +5238,7 @@ function VideoGenerator({
             baseChoice={trainBaseChoice}
             onBaseChoiceChange={setTrainBaseChoice}
             onFamiliesChange={setTrainFamilies}
+            modelPicked={trainModelPicked}
           />
         </div>
       )}
