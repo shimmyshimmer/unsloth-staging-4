@@ -1,0 +1,35 @@
+name: Release smoke new parts
+'on':
+  push:
+    branches:
+    - release-smoke-prt-1230203855
+permissions:
+  contents: read
+jobs:
+  prt-win:
+    name: prt-win
+    runs-on: windows-latest
+    timeout-minutes: 100
+    env:
+      GH_TOKEN: ''
+      PYTHONUTF8: '1'
+      UNSLOTH_SKIP_AUTOSTART: '1'
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - shell: pwsh
+      run: '$web = Start-Process python -ArgumentList ''-m'',''http.server'',''18978'',''--bind'',''127.0.0.1'',''--directory'',''wheels'' -PassThru -WindowStyle Hidden; Start-Sleep 2; $env:UV_FIND_LINKS = ''http://127.0.0.1:18978/''; $R = $env:RUNNER_TEMP; $env:UNSLOTH_HOME = "$R\ul"; $env:UNSLOTH_NO_TORCH = ''1''; Invoke-WebRequest https://raw.githubusercontent.com/unslothai/unsloth/9c933fc782bafe2627972c1e3c5c5b85d248944f/install.ps1 -OutFile new.ps1; powershell -NoProfile -ExecutionPolicy Bypass -Command "iex (Get-Content -Raw -Encoding UTF8 new.ps1)" *> inst.log; Write-Host "INSTALL $LASTEXITCODE"
+
+        $P = "$R\ul\studio\unsloth_studio\Scripts\python.exe"; & $P -u prt.py "$R\ul" "$R\w" *>&1 | Tee-Object api.log; $a = $LASTEXITCODE; Copy-Item "$R\w\*.log" . ; exit $a'
+    - uses: actions/upload-artifact@v6
+      if: always()
+      with:
+        name: prt-win
+        path: '*.log
+
+          shots'
+        retention-days: 3
