@@ -70,15 +70,20 @@ print("TORCH " + json.dumps([torch.__version__, cuda, torch.cuda.device_count() 
 """
 
 
-def torch_agrees_in_a_helper(facts: Any) -> bool:
-    """Import torch in a process of its own, so that the server does not keep its 150 to 500 MB."""
+def run_python_helper(
+    script: str,
+    prefix: str,
+    cwd: Any = None,
+) -> Any:
+    """What `script` prints as JSON behind `prefix`, from a process that takes its imports with it; None on failure."""
     from utils.child_stdio import utf8_child_env
     from utils.native_path_leases import child_env_without_native_path_secret
     from utils.subprocess_compat import windows_hidden_subprocess_kwargs
 
     try:
         child = subprocess.run(
-            [sys.executable, "-c", _ASK_TORCH_SCRIPT],
+            [sys.executable, "-c", script],
+            cwd = cwd,
             capture_output = True,
             text = True,
             encoding = "utf-8",
@@ -87,12 +92,21 @@ def torch_agrees_in_a_helper(facts: Any) -> bool:
             env = utf8_child_env(child_env_without_native_path_secret()),
             **windows_hidden_subprocess_kwargs(),
         )
-        answer = next(line for line in child.stdout.splitlines() if line.startswith("TORCH "))
-        said = json.loads(answer.removeprefix("TORCH "))
+        answer = next(line for line in child.stdout.splitlines() if line.startswith(prefix))
+        return json.loads(answer.removeprefix(prefix)) if child.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired, StopIteration, ValueError):
-        return False
+        return None
+
+
+def torch_agrees_in_a_helper(facts: Any) -> bool:
+    """Import torch in a process of its own, so that the server does not keep its 500 to 700 MB."""
     count = facts.cuda.device_count()
-    return child.returncode == 0 and said == [facts.__version__, count > 0, count, False]
+    return run_python_helper(_ASK_TORCH_SCRIPT, "TORCH ") == [
+        facts.__version__,
+        count > 0,
+        count,
+        False,
+    ]
 
 
 def torch_facts() -> Any:

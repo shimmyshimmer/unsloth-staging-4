@@ -3511,6 +3511,50 @@ def _quantised_streaming() -> bool:
 _media_probe_failed = False
 
 
+_MEDIA_ANSWERS = (
+    "_dense_quant_capability",
+    "_dense_quant_scheme_ladder",
+    "_quantised_streaming_capability",
+    "_image_gguf_vulkan",
+    "_slow_media_rows",
+    "_media_cards",
+    "_media_gguf_limits",
+    "_media_offers",
+)
+_MEDIA_HELPER_SCRIPT = """
+import json, threading, main
+from utils.lean_media_imports import install_lean_media_imports
+install_lean_media_imports()
+main.gate_torch_stack_import("media capability probe", main.logger)
+main._refresh_dense_quant_capability()
+main._refresh_quantised_streaming_capability()
+main._refresh_media_offers()
+for thread in threading.enumerate():
+    if thread.name == "image-gguf-vulkan-probe":
+        thread.join(30)
+print("MEDIA " + json.dumps({name: getattr(main, name) for name in main._MEDIA_ANSWERS}))
+"""
+_media_helper_lock = threading.Lock()
+
+
+def _measure_media_in_a_helper() -> bool:
+    """Which models fit is asked by every visit of Images and Video. Without a local model, that must not keep
+    PyTorch (500 MB on Windows, 700 MB on Linux) in the server. False: ask in this process."""
+    from utils.hardware.torch_facts import run_python_helper
+    from utils.torch_warmup import a_local_media_model_exists
+
+    with _media_helper_lock:
+        if "torch" in sys.modules or media_load_started() or a_local_media_model_exists():
+            return False
+        if _media_offers is not None:
+            return True
+        answers = run_python_helper(_MEDIA_HELPER_SCRIPT, "MEDIA ", cwd = Path(__file__).parent)
+        if not isinstance(answers, dict) or answers.keys() != set(_MEDIA_ANSWERS):
+            return False
+        globals().update(answers)
+        return True
+
+
 def _media_capabilities_pending() -> bool:
     return not _media_probe_failed and (
         _dense_quant_capability is None or _quantised_streaming_capability is None
@@ -3742,7 +3786,7 @@ def get_system_info(
 
     logger = logging.getLogger(__name__)
 
-    if probe_media:
+    if probe_media and not _measure_media_in_a_helper():
         # Probe imports must not race Dynamo.
         from utils.lean_media_imports import install_lean_media_imports
 

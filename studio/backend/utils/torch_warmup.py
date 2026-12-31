@@ -607,6 +607,11 @@ _diffusers_prewarmed = False
 _diffusers_import_failed = False
 
 
+def a_local_media_model_exists() -> bool:
+    from core.inference.media_model_index import available_media_model_ids  # noqa: PLC0415
+    return any(available_media_model_ids(task) for task in _MEDIA_PREWARM_TASKS)
+
+
 def _a_local_model_would_load_through_diffusers() -> bool:
     from core.inference.diffusion_engine_router import (  # noqa: PLC0415
         ENGINE_DIFFUSERS,
