@@ -1,0 +1,734 @@
+diff --git a/studio/frontend/src/features/audio/hooks/use-audio-gallery.tsx b/studio/frontend/src/features/audio/hooks/use-audio-gallery.tsx
+index ea0118a76b..90fbee93e5 100644
+--- a/studio/frontend/src/features/audio/hooks/use-audio-gallery.tsx
++++ b/studio/frontend/src/features/audio/hooks/use-audio-gallery.tsx
+@@ -19,6 +19,7 @@ import { clipWorkflow } from "../workflows";
+ import type { AudioHostState } from "./audio-host-state";
+ 
+ const OLDER_PAGE = 200;
++const ONE_RETURN_MS = 500;
+ 
+ export async function olderClips(
+   before: AudioGalleryCursor | null,
+@@ -87,8 +88,12 @@ export function useAudioGallery({ active }: Pick<AudioHostState, "active">) {
+ 
+   useEffect(() => {
+     if (!active) return;
++    let last = Number.NEGATIVE_INFINITY;
++    // Coming back to the tab sends both events.
+     const refreshWhenVisible = () => {
+-      if (!document.hidden) void refreshGallery();
++      if (document.hidden || performance.now() - last < ONE_RETURN_MS) return;
++      last = performance.now();
++      void refreshGallery();
+     };
+     window.addEventListener("focus", refreshWhenVisible);
+     document.addEventListener("visibilitychange", refreshWhenVisible);
+diff --git a/studio/frontend/src/features/audio/records/clock.ts b/studio/frontend/src/features/audio/records/clock.ts
+index d86ea33c3d..9b600e6a48 100644
+--- a/studio/frontend/src/features/audio/records/clock.ts
++++ b/studio/frontend/src/features/audio/records/clock.ts
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: AGPL-3.0-only
+ // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
+-import { useEffect, useState } from "react";
++import { useEffect, useLayoutEffect, useState } from "react";
+ 
+ import {
+   dismissEnded,
+@@ -9,17 +9,20 @@ import {
+   usePlayback,
+ } from "@/features/library/audio-playback";
+ 
+-export function useClock(playing: boolean): number {
+-  const [now, setNow] = useState(playbackSeconds);
++/** As `formatSeconds` rounds: a card that shows only these is drawn once a second. */
++export const wholeSeconds = () => Math.round(playbackSeconds());
++
++export function useClock(playing: boolean, seconds: () => number = playbackSeconds): number {
++  const [now, setNow] = useState(seconds);
+   const playback = usePlayback();
+   // biome-ignore lint/correctness/useExhaustiveDependencies: read again on every change
+-  useEffect(() => {
+-    const read = () => setNow(playbackSeconds());
++  useLayoutEffect(() => {
++    const read = () => setNow(seconds());
+     read();
+     if (!playing) return;
+     const timer = setInterval(read, 200);
+     return () => clearInterval(timer);
+-  }, [playing, playback]);
++  }, [playing, playback, seconds]);
+   return now;
+ }
+ 
+diff --git a/studio/frontend/src/features/audio/records/follow-words.ts b/studio/frontend/src/features/audio/records/follow-words.ts
+index b25b2bf904..3e8243f727 100644
+--- a/studio/frontend/src/features/audio/records/follow-words.ts
++++ b/studio/frontend/src/features/audio/records/follow-words.ts
+@@ -1,10 +1,11 @@
+ // SPDX-License-Identifier: AGPL-3.0-only
+ // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
+-import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
++import { type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+ 
+ import { playbackSeconds } from "@/features/library/audio-playback";
+ import { prefersReducedMotion } from "@/features/settings";
++import { useAudioPageShown } from "../simple/source-context";
+ 
+ /** The number of the word being said, null when nothing is loaded. */
+ export function useWordNow<T>(
+@@ -14,16 +15,18 @@ export function useWordNow<T>(
+   loaded: boolean,
+ ): number | null {
+   const [now, setNow] = useState<number | null>(null);
+-  useEffect(() => {
++  const shown = useAudioPageShown();
++  // Before the page is drawn, so it comes back at the right word.
++  useLayoutEffect(() => {
+     const read = () => setNow(loaded && find ? find(words, playbackSeconds()) : null);
+     read();
+-    if (!playing) return;
++    if (!(playing && shown)) return;
+     let frame = requestAnimationFrame(function tick() {
+       read();
+       frame = requestAnimationFrame(tick);
+     });
+     return () => cancelAnimationFrame(frame);
+-  }, [words, find, playing, loaded]);
++  }, [words, find, playing, loaded, shown]);
+   return now;
+ }
+ 
+diff --git a/studio/frontend/src/features/audio/records/now-playing.tsx b/studio/frontend/src/features/audio/records/now-playing.tsx
+index 2a137ff08c..2d3bb9c232 100644
+--- a/studio/frontend/src/features/audio/records/now-playing.tsx
++++ b/studio/frontend/src/features/audio/records/now-playing.tsx
+@@ -7,7 +7,7 @@ import {
+   GoForward10SecIcon,
+ } from "@hugeicons/core-free-icons";
+ import { useNavigate, useRouterState } from "@tanstack/react-router";
+-import { type CSSProperties, useLayoutEffect, useState } from "react";
++import { type CSSProperties, useLayoutEffect, useRef, useState } from "react";
+ import { flushSync } from "react-dom";
+ 
+ import { ClearCornerCards } from "@/components/clear-corner-cards";
+@@ -56,6 +56,7 @@ function useSpot(path: string) {
+     up: false,
+     lift: LIFT,
+   });
++  const placed = useRef(spot);
+   useLayoutEffect(() => {
+     const size = SIZE * scale;
+     const seen = new Set<Element>();
+@@ -114,20 +115,24 @@ function useSpot(path: string) {
+         menu.bottom > window.innerHeight - next.bottom - size
+       )
+         next = from(menu.right + 12);
+-      setSpot((was) => {
+-        const to = arriving
+-          ? { ...was, edge, left: was.left + edge - was.edge }
+-          : next;
+-        return was.edge === to.edge &&
+-          was.left === to.left &&
+-          was.bottom === to.bottom &&
+-          was.up === to.up &&
+-          was.lift === to.lift
+-          ? was
+-          : to;
+-      });
++      const was = placed.current;
++      const to = arriving
++        ? { ...was, edge, left: was.left + edge - was.edge }
++        : next;
++      if (
++        was.edge === to.edge &&
++        was.left === to.left &&
++        was.bottom === to.bottom &&
++        was.up === to.up &&
++        was.lift === to.lift
++      )
++        return false;
++      placed.current = to;
++      return true;
++    };
++    const now = () => {
++      if (measure()) flushSync(() => setSpot(placed.current));
+     };
+-    const now = () => flushSync(measure);
+     const observer = new ResizeObserver(now);
+     observer.observe(document.documentElement);
+     const main = document.querySelector("[data-slot=sidebar-inset]");
+@@ -151,7 +156,7 @@ function useSpot(path: string) {
+       arriving = false;
+       now();
+     }, ARRIVE_MS);
+-    measure();
++    if (measure()) setSpot(placed.current);
+     return () => {
+       observer.disconnect();
+       changes.disconnect();
+diff --git a/studio/frontend/src/features/audio/records/record-sound.ts b/studio/frontend/src/features/audio/records/record-sound.ts
+index c8fe3fd469..be5fad65e6 100644
+--- a/studio/frontend/src/features/audio/records/record-sound.ts
++++ b/studio/frontend/src/features/audio/records/record-sound.ts
+@@ -2,6 +2,7 @@
+ // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
+ import { useEffect, useState } from "react";
++import { pause } from "@/components/file-viewer/file-text";
+ import type { LibraryItem } from "@/features/library/api";
+ import { fetchLibraryBlob, fetchLibraryPeaks } from "@/features/library/api";
+ import { itemVersion, streamsPreview } from "@/features/library/file-name";
+@@ -24,7 +25,14 @@ const AT_ONCE = 3;
+ const KEPT = 400;
+ 
+ const known = new Map<string, RecordSound>();
+-const loading = new Map<string, Promise<RecordSound | null>>();
++
++interface Load {
++  sound: Promise<RecordSound | null>;
++  /** The last one to leave stops the work. */
++  leave: () => void;
++}
++const loading = new Map<string, { sound: Load["sound"]; users: number; stop: AbortController }>();
++const STAYS = () => undefined;
+ 
+ let running = 0;
+ const waiting: (() => void)[] = [];
+@@ -44,18 +52,27 @@ function remember(key: string, sound: RecordSound) {
+   if (known.size > KEPT) known.delete(known.keys().next().value as string);
+ }
+ 
+-export async function soundOfBlob(blob: Blob): Promise<RecordSound> {
++export async function soundOfBlob(blob: Blob, signal?: AbortSignal): Promise<RecordSound> {
+   const context = new OfflineAudioContext(1, 1, 22050);
+-  const buffer = await context.decodeAudioData(await blob.arrayBuffer());
+-  return soundFromSamples(
++  const data = await blob.arrayBuffer();
++  signal?.throwIfAborted();
++  const buffer = await context.decodeAudioData(data);
++  signal?.throwIfAborted();
++  const sound = await soundFromSamples(
+     Array.from({ length: buffer.numberOfChannels }, (_, i) =>
+       buffer.getChannelData(i),
+     ),
+     buffer.sampleRate,
++    () => pause(signal),
+   );
++  if (!sound) throw new DOMException("Closed", "AbortError");
++  return sound;
+ }
+ 
+-export async function readItemSound(item: LibraryItem): Promise<RecordSound> {
++export async function readItemSound(
++  item: LibraryItem,
++  signal?: AbortSignal,
++): Promise<RecordSound> {
+   let seconds = item.audio?.durationS ?? item.media?.durationS ?? null;
+   const most =
+     seconds === null && streamsPreview(item.id, "audio")
+@@ -63,11 +80,13 @@ export async function readItemSound(item: LibraryItem): Promise<RecordSound> {
+       : MAX_BYTES;
+   if ((seconds ?? 0) <= MAX_SECONDS && (item.sizeBytes ?? 0) <= most) {
+     try {
+-      const blob = await fetchLibraryBlob(item, item.contentType, most);
++      const blob = await fetchLibraryBlob(item, item.contentType, most, signal);
+       seconds ??= await secondsOf(blob);
+       if ((seconds ?? blob.size / UNKNOWN_BYTES_PER_SECOND) <= MAX_SECONDS)
+-        return await soundOfBlob(blob);
+-    } catch {}
++        return await soundOfBlob(blob, signal);
++    } catch {
++      signal?.throwIfAborted();
++    }
+   }
+   const outline = await fetchLibraryPeaks(item);
+   return soundFromPeaks(outline.peaks, seconds ?? outline.seconds);
+@@ -75,29 +94,49 @@ export async function readItemSound(item: LibraryItem): Promise<RecordSound> {
+ 
+ function loadOnce(
+   key: string,
+-  read: () => Promise<RecordSound>,
+-): Promise<RecordSound | null> {
++  read: (signal: AbortSignal) => Promise<RecordSound>,
++): Load {
+   const had = known.get(key);
+-  if (had) return Promise.resolve(had);
+-  const busy = loading.get(key);
+-  if (busy) return busy;
+-  const next = oneOfFew<RecordSound | null>(read)
+-    .catch(() => null)
+-    .then((sound) => {
+-      if (sound) remember(key, sound);
+-      loading.delete(key);
+-      return sound;
+-    });
+-  loading.set(key, next);
+-  return next;
++  if (had) return { sound: Promise.resolve(had), leave: STAYS };
++  let busy = loading.get(key);
++  if (!busy) {
++    const stop = new AbortController();
++    const sound = oneOfFew<RecordSound | null>(async () => {
++      stop.signal.throwIfAborted();
++      return read(stop.signal);
++    })
++      .catch(() => null)
++      .then((made) => {
++        if (made) remember(key, made);
++        if (loading.get(key) === own) loading.delete(key);
++        return made;
++      });
++    const own = { sound, users: 0, stop };
++    busy = own;
++    loading.set(key, own);
++  }
++  const mine = busy;
++  mine.users += 1;
++  return {
++    sound: mine.sound,
++    leave: () => {
++      mine.users -= 1;
++      // Another card may take the same clip over in the same redraw.
++      queueMicrotask(() => {
++        if (mine.users > 0 || loading.get(key) !== mine) return;
++        loading.delete(key);
++        mine.stop.abort();
++      });
++    },
++  };
+ }
+ 
+-export const loadItemSound = (item: LibraryItem) =>
+-  loadOnce(itemVersion(item), () => readItemSound(item));
++const loadItemSound = (item: LibraryItem) =>
++  loadOnce(itemVersion(item), (signal) => readItemSound(item, signal));
+ 
+ const outlineKey = (item: LibraryItem) => `outline:${itemVersion(item)}`;
+-const loadItemOutline = (item: LibraryItem) =>
+-  loadOnce(outlineKey(item), async () => {
++const loadItemOutline = (item: LibraryItem): Load => ({
++  ...loadOnce(outlineKey(item), async () => {
+     try {
+       const { peaks, seconds } = await fetchLibraryPeaks(item);
+       return soundFromPeaks(
+@@ -107,22 +146,26 @@ const loadItemOutline = (item: LibraryItem) =>
+     } catch {
+       return readItemSound(item);
+     }
+-  });
++  }),
++  leave: STAYS,
++});
+ 
+ function useSounds(
+   items: readonly LibraryItem[],
+   read: (item: LibraryItem) => RecordSound | undefined,
+-  load: (item: LibraryItem) => Promise<RecordSound | null>,
++  load: (item: LibraryItem) => Load,
+ ): readonly (RecordSound | null)[] {
+   const key = items.map(itemVersion).join("|");
+   const [, redraw] = useState(0);
+   // biome-ignore lint/correctness/useExhaustiveDependencies: the items change on every refresh
+   useEffect(() => {
+     let live = true;
+-    for (const item of items)
+-      if (!read(item)) void load(item).then(() => live && redraw((n) => n + 1));
++    const loads = items.filter((item) => !read(item)).map(load);
++    for (const { sound } of loads)
++      void sound.then(() => live && redraw((n) => n + 1));
+     return () => {
+       live = false;
++      for (const { leave } of loads) leave();
+     };
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+   }, [key]);
+@@ -154,19 +197,19 @@ export function useBlobSound(
+     if (!url) return;
+     const had = known.get(url);
+     if (had) return setSound({ url, sound: had });
+-    let live = true;
+-    void oneOfFew(async () =>
+-      soundOfBlob(await (read ? read() : blobAt(url))),
+-    ).then(
++    const closed = new AbortController();
++    const { signal } = closed;
++    void oneOfFew(async () => {
++      signal.throwIfAborted();
++      return soundOfBlob(await (read ? read() : blobAt(url)), signal);
++    }).then(
+       (made) => {
+         remember(url, made);
+-        if (live) setSound({ url, sound: made });
++        if (!signal.aborted) setSound({ url, sound: made });
+       },
+       () => undefined,
+     );
+-    return () => {
+-      live = false;
+-    };
++    return () => closed.abort();
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+   }, [url]);
+   return url && sound?.url === url ? sound.sound : null;
+diff --git a/studio/frontend/src/features/audio/records/sound-shape.ts b/studio/frontend/src/features/audio/records/sound-shape.ts
+index e9689e4522..549bcf3f74 100644
+--- a/studio/frontend/src/features/audio/records/sound-shape.ts
++++ b/studio/frontend/src/features/audio/records/sound-shape.ts
+@@ -12,27 +12,42 @@ const FINE = 3000;
+ const FRAME_S = 0.02;
+ const PAUSE_S = 0.18;
+ const SILENT = 0.001;
++const BLOCK_MS = 8;
+ 
+-export function soundFromSamples(
++/** Millions of samples: `rest` lets the page draw between two blocks and says whether to go on. */
++export async function soundFromSamples(
+   channels: readonly Float32Array[],
+   sampleRate: number,
+-): RecordSound {
++  rest: () => Promise<boolean>,
++): Promise<RecordSound | null> {
+   const length = channels.reduce((most, one) => Math.max(most, one.length), 0);
+   const seconds = length / sampleRate;
+   const step = Math.max(1, Math.round(sampleRate * FRAME_S));
+   const frames = Math.max(1, Math.ceil(length / step));
+   const power = new Float32Array(frames);
+   const fine = new Float32Array(Math.min(FINE, Math.max(60, length)));
++  const starts = barStarts(length, fine.length);
++  let until = performance.now() + BLOCK_MS;
+   for (const channel of channels) {
+-    for (let i = 0; i < channel.length; i += 1) {
+-      const value = channel[i];
+-      power[Math.floor(i / step)] += value * value;
+-      const at = Math.min(
+-        fine.length - 1,
+-        Math.floor((i / length) * fine.length),
+-      );
+-      const size = value < 0 ? -value : value;
+-      if (size > fine[at]) fine[at] = size;
++    let i = 0;
++    let bar = 0;
++    for (let frame = 0; i < channel.length; ) {
++      const end = Math.min(channel.length, (frame + 1) * step, starts[bar + 1]);
++      let sum = power[frame];
++      let top = fine[bar];
++      for (; i < end; i += 1) {
++        const value = channel[i];
++        sum = Math.fround(sum + value * value);
++        const size = value < 0 ? -value : value;
++        if (size > top) top = size;
++      }
++      power[frame] = sum;
++      fine[bar] = top;
++      if (i === (frame + 1) * step) frame += 1;
++      while (i === starts[bar + 1] && bar < fine.length - 1) bar += 1;
++      if (performance.now() < until) continue;
++      if (!(await rest())) return null;
++      until = performance.now() + BLOCK_MS;
+     }
+   }
+   const level = power.map((sum) =>
+@@ -45,6 +60,18 @@ export function soundFromSamples(
+   };
+ }
+ 
++/** The first sample of each bar, where `i / length * bars` reaches it, and the end. */
++function barStarts(length: number, bars: number): Uint32Array {
++  const starts = new Uint32Array(bars + 1);
++  for (let bar = 1; bar < bars; bar += 1) {
++    let i = Math.max(0, Math.floor((bar * length) / bars) - 1);
++    while ((i / length) * bars < bar) i += 1;
++    starts[bar] = i;
++  }
++  starts[bars] = length;
++  return starts;
++}
++
+ export function soundFromPeaks(
+   peaks: readonly number[],
+   seconds: number | null,
+diff --git a/studio/frontend/src/features/audio/simple/player.tsx b/studio/frontend/src/features/audio/simple/player.tsx
+index 8d327da43f..790b11a16d 100644
+--- a/studio/frontend/src/features/audio/simple/player.tsx
++++ b/studio/frontend/src/features/audio/simple/player.tsx
+@@ -28,10 +28,11 @@ import { useLibraryStore } from "@/features/library/store";
+ import { cn } from "@/lib/utils";
+ import { formatSeconds } from "../components/waveform-peaks";
+ import { useBlobSound, useItemOutline } from "../records/record-sound";
+-import { useClock, useGoneAfterEnd } from "../records/clock";
++import { useClock, useGoneAfterEnd, wholeSeconds } from "../records/clock";
+ import { recordTitle } from "../records/use-record";
+ import { ClipArt } from "./clip-list";
+ import { ANY_WAY, ICON, PlayDot, SmallButton, Voice } from "./look";
++import { useAudioPageShown } from "./source-context";
+ import { Wave } from "./wave";
+ 
+ export function Player({ onOpen }: { onOpen: (item: LibraryItem) => void }) {
+@@ -89,7 +90,8 @@ function PlayerCard({
+   const item =
+     items.find(({ id }) => id === track.item?.id) ?? track.item ?? null;
+   const sound = useTrackSound(track, item);
+-  const now = useClock(playing);
++  const shown = useAudioPageShown();
++  const now = useClock(playing && shown, wholeSeconds);
+   const length = sound?.seconds ?? track.seconds ?? duration;
+   const title = item ? recordTitle(item) : track.name;
+   const jump = (seconds: number) => {
+diff --git a/studio/frontend/src/features/audio/simple/wave.tsx b/studio/frontend/src/features/audio/simple/wave.tsx
+index ccb3f95677..94eb6677bc 100644
+--- a/studio/frontend/src/features/audio/simple/wave.tsx
++++ b/studio/frontend/src/features/audio/simple/wave.tsx
+@@ -49,6 +49,8 @@ export function Wave({
+   className?: string;
+ }) {
+   const [box, { width }] = useBoxSize<HTMLDivElement>();
++  // A page kept behind another one has no width.
++  const seen = width > 0;
+   const count = Math.max(1, Math.floor((width + STEP - BAR) / STEP));
+   const path = useMemo(() => {
+     if (width === 0) return "";
+@@ -71,7 +73,7 @@ export function Wave({
+         played.current.style.width = `${share * 100}%`;
+         drawn = at;
+       }
+-      if (playing && loaded) frame = requestAnimationFrame(draw);
++      if (playing && loaded && seen) frame = requestAnimationFrame(draw);
+     };
+     draw();
+     // A paused clip can still be sought from another player.
+@@ -85,10 +87,10 @@ export function Wave({
+   useEffect(() => {
+     const read = () => setNow(loaded ? Math.floor(playbackSeconds()) : 0);
+     read();
+-    if (!(playing && loaded)) return;
++    if (!(playing && loaded && seen)) return;
+     const timer = setInterval(read, 1000);
+     return () => clearInterval(timer);
+-  }, [playing, loaded]);
++  }, [playing, loaded, seen]);
+   const dragging = useRef<0 | 1 | null>(null);
+   const shareAt = (event: React.PointerEvent<HTMLElement>) => {
+     const { left, width: wide } = event.currentTarget.getBoundingClientRect();
+diff --git a/studio/frontend/src/features/audio/transcript/use-source-sound.ts b/studio/frontend/src/features/audio/transcript/use-source-sound.ts
+index 1a2b3019a4..122b864273 100644
+--- a/studio/frontend/src/features/audio/transcript/use-source-sound.ts
++++ b/studio/frontend/src/features/audio/transcript/use-source-sound.ts
+@@ -49,7 +49,7 @@ async function readSound(
+ ): Promise<RecordSound> {
+   if (seconds !== null && seconds <= DECODE_MAX_SECONDS) {
+     const blob = await fetchAudioBlobWithin(fileUrl, DECODE_MAX_BYTES, signal);
+-    const sound = blob && (await soundOfBlob(blob).catch(() => null));
++    const sound = blob && (await soundOfBlob(blob, signal).catch(() => null));
+     if (sound) return sound;
+   }
+   return soundFromPeaks(await fetchAudioPeaks(fileUrl, signal), seconds);
+diff --git a/studio/frontend/src/features/library/api.ts b/studio/frontend/src/features/library/api.ts
+index 53641d201e..ed5405f73a 100644
+--- a/studio/frontend/src/features/library/api.ts
++++ b/studio/frontend/src/features/library/api.ts
+@@ -372,8 +372,9 @@ export async function fetchLibraryBlob(
+   item: LibraryItem,
+   type: string,
+   maxBytes = Infinity,
++  signal?: AbortSignal,
+ ): Promise<Blob> {
+-  const response = await ensureOk(await authFetch(item.fileUrl));
++  const response = await ensureOk(await authFetch(item.fileUrl, { signal }));
+   const blob = await readLimitedBlob(response, maxBytes);
+   if (!blob) {
+     throw new LibraryFileTooLarge(item.name);
+diff --git a/studio/frontend/src/features/video/more-clips.ts b/studio/frontend/src/features/video/more-clips.ts
+index 67d74563d3..c44bed0e40 100644
+--- a/studio/frontend/src/features/video/more-clips.ts
++++ b/studio/frontend/src/features/video/more-clips.ts
+@@ -99,6 +99,11 @@ export function progressReading(clip: MoreClip, progress: VideoGenerateProgress)
+   return missed >= MISSED_POLLS ? { kind: "gone" } : { kind: "keep", clip: { ...clip, missed } };
+ }
+ 
++export function sameClip(a: MoreClip, b: MoreClip): boolean {
++  const names = Object.keys({ ...a, ...b }) as (keyof MoreClip)[];
++  return names.every((name) => a[name] === b[name]);
++}
++
+ export function sortClips(clips: readonly MoreClip[]): MoreClip[] {
+   const rank = (clip: MoreClip) => (clip.status === "rendering" ? 0 : (clip.position ?? Number.MAX_SAFE_INTEGER));
+   return [...clips].sort((a, b) => rank(a) - rank(b));
+diff --git a/studio/frontend/src/features/video/use-more-clips.ts b/studio/frontend/src/features/video/use-more-clips.ts
+index 51689d35bf..a1a427fb21 100644
+--- a/studio/frontend/src/features/video/use-more-clips.ts
++++ b/studio/frontend/src/features/video/use-more-clips.ts
+@@ -12,7 +12,7 @@ import {
+   getVideoQueueState,
+   type VideoGenerateProgress,
+ } from "./api";
+-import { type MoreClip, newClip, progressReading, queueReading, sortClips } from "./more-clips";
++import { type MoreClip, newClip, progressReading, queueReading, sameClip, sortClips } from "./more-clips";
+ import { VIDEO_QUEUE_POLL_MS } from "./video-queue";
+ 
+ export function useMoreClips({
+@@ -106,6 +106,9 @@ export function useMoreClips({
+           }
+           if (stopped || !held.current.some((c) => c.videoId === clip.videoId)) continue;
+           if (reading.kind === "keep") {
++            const now = held.current.find((c) => c.videoId === clip.videoId);
++            // Most rounds say what is known: a new list would draw the whole page.
++            if (now && sameClip(now, reading.clip)) continue;
+             put(held.current.map((c) => (c.videoId === clip.videoId ? reading.clip : c)));
+             if (reading.clip.late && !clip.late) handlers.current.onLate(held.current.filter((c) => c.late).length);
+             continue;
+diff --git a/studio/frontend/src/features/video/video-page.tsx b/studio/frontend/src/features/video/video-page.tsx
+index 58c833a95c..9ad079e268 100644
+--- a/studio/frontend/src/features/video/video-page.tsx
++++ b/studio/frontend/src/features/video/video-page.tsx
+@@ -14,6 +14,7 @@ import {
+   type ComponentProps,
+   type DragEvent,
+   type ReactNode,
++  memo,
+   useCallback,
+   useEffect,
+   useLayoutEffect,
+@@ -122,6 +123,7 @@ import { ViewerPill } from "@/components/media-viewer";
+ import { useExampleElsewhere } from "@/features/create/library-examples";
+ import { IMAGE_EXAMPLES } from "@/features/images/examples";
+ import { useOnReturn } from "@/hooks/use-on-return";
++import { useSteadyActions } from "@/hooks/use-steady-actions";
+ import { MEDIA_RAIL_ROOT_ATTR, useMediaRailWidth } from "@/hooks/use-media-rail-width";
+ import { ImageDropzone } from "@/components/image-dropzone";
+ import {
+@@ -648,7 +650,7 @@ const timeLeft = (p: VideoGenerateProgress | null) => (p?.eta_seconds ? formatEt
+ const drawn = (p: VideoGenerateProgress | null) =>
+   p && (p.phase === "denoise" || p.provider) && p.total > 0 ? p.step / p.total : null;
+ 
+-function RunWall({
++const RunWall = memo(function RunWall({
+   progress,
+   running,
+   queued,
+@@ -690,7 +692,7 @@ function RunWall({
+     [running, queued, ratio, step, hasAudio, preview],
+   );
+   return <MediaWall {...wall} pending={pending} />;
+-}
++});
+ 
+ function RunStopRing({ progress, queued }: { progress: RunProgress<VideoGenerateProgress>; queued: boolean }) {
+   const part = useRunProgress(progress, drawn);
+@@ -4588,26 +4590,34 @@ function VideoGenerator({
+       resolutionChosen.current = true;
+     }
+   };
+-  const emptyNote = (
+-    <div className="flex flex-col items-center gap-3 text-muted-foreground">
+-      <HugeiconsIcon icon={FlimSlateIcon} className="size-12" strokeWidth={1.5} />
+-      <p className="text-sm">
+-        {modelKnown
+-          ? "Enter a prompt and hit Generate."
+-          : localRefusal !== null
+-            ? connectedModels.length > 0
+-              ? "Select a cloud model to start"
+-              : "Add a cloud provider, such as Google Gemini or OpenRouter, to make videos."
+-            : "Select a video model to load"}
+-      </p>
+-    </div>
+-  );
+-  const emptyStage =
+-    status !== null && !status.loaded && !hosted && localRefusal === null && busy === null && !generating ? (
+-      <StarterGallery scope="video" host={hostClass} onStart={handleStarter} fallback={emptyNote} />
+-    ) : (
+-      emptyNote
++  const starters = useSteadyActions({ start: handleStarter });
++  const emptyHint = modelKnown
++    ? "Enter a prompt and hit Generate."
++    : localRefusal !== null
++      ? connectedModels.length > 0
++        ? "Select a cloud model to start"
++        : "Add a cloud provider, such as Google Gemini or OpenRouter, to make videos."
++      : "Select a video model to load";
++  const showStarters =
++    status !== null && !status.loaded && !hosted && localRefusal === null && busy === null && !generating;
++  const emptyWall = useMemo(() => {
++    const emptyNote = (
++      <div className="flex flex-col items-center gap-3 text-muted-foreground">
++        <HugeiconsIcon icon={FlimSlateIcon} className="size-12" strokeWidth={1.5} />
++        <p className="text-sm">{emptyHint}</p>
++      </div>
+     );
++    return (
++      <div className="flex flex-col items-center gap-8 pt-[max(2rem,10vh)] text-center">
++        <h1 className="text-balance font-heading text-3xl font-medium">What do you want to make?</h1>
++        {generating ? null : showStarters ? (
++          <StarterGallery scope="video" host={hostClass} onStart={starters.start} fallback={emptyNote} />
++        ) : (
++          emptyNote
++        )}
++      </div>
++    );
++  }, [emptyHint, generating, showStarters, hostClass, starters]);
+   const readyToGenerate =
+     hosted !== null || (status?.loaded === true && statusKnown && pendingPresetFps == null);
+   // A pick changes steps and guidance before its load, and any load would stop a clip of the old model.
+@@ -4956,6 +4966,27 @@ function VideoGenerator({
+       },
+     );
+   };
++  const onWall = useSteadyActions({ continueClip });
++  const wallAction = useCallback(
++    (item: LibraryItem) =>
++      wallMedia(item.id) === "video"
++        ? { label: "Continue", icon: ArrowRight02Icon, run: () => onWall.continueClip(item) }
++        : null,
++    [onWall],
++  );
++  const wallMenuItems = useCallback(
++    (item: LibraryItem) =>
++      wallMedia(item.id) === "video" ? (
++        <>
++          <DropdownMenuItem onClick={() => onWall.continueClip(item)}>
++            <HugeiconsIcon icon={ArrowRight02Icon} strokeWidth={1.75} className="size-icon" />
++            Continue this clip
++          </DropdownMenuItem>
++          <JoinBeforeMenuItem item={item} label="Join with the clip before it" />
++        </>
++      ) : null,
++    [onWall],
++  );
+   const startOn = (source: PictureSource | (() => Promise<string>)) =>
+     void arriving.pick("start", source, (dataUrl) => {
+       if (!supportsFirstFrame) return holdStart({ dataUrl });
+@@ -5422,28 +5453,9 @@ function VideoGenerator({
+               preview={livePreview}
+               examples={favoritesOpen ? IMAGE_EXAMPLES : undefined}
+               onExample={takeExample}
+-              action={(item) =>
+-                wallMedia(item.id) === "video"
+-                  ? { label: "Continue", icon: ArrowRight02Icon, run: () => continueClip(item) }
+-                  : null
+-              }
+-              menuItems={(item) =>
+-                wallMedia(item.id) === "video" ? (
+-                  <>
+-                    <DropdownMenuItem onClick={() => continueClip(item)}>
+-                      <HugeiconsIcon icon={ArrowRight02Icon} strokeWidth={1.75} className="size-icon" />
+-                      Continue this clip
+-                    </DropdownMenuItem>
+-                    <JoinBeforeMenuItem item={item} label="Join with the clip before it" />
+-                  </>
+-                ) : null
+-              }
+-              empty={
+-                <div className="flex flex-col items-center gap-8 pt-[max(2rem,10vh)] text-center">
+-                  <h1 className="text-balance font-heading text-3xl font-medium">What do you want to make?</h1>
+-                  {generating ? null : emptyStage}
+-                </div>
+-              }
++              action={wallAction}
++              menuItems={wallMenuItems}
++              empty={emptyWall}
+             />
+             <CreateDock>
+               {!hosted && notice}
