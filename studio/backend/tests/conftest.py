@@ -943,6 +943,16 @@ def _no_sandbox_mover_outlives_its_test(monkeypatch):
 
 
 @pytest.fixture(autouse = True)
+def _no_token_count_outlives_its_test(monkeypatch):
+    yield
+    usage_cap = sys.modules.get("core.inference.usage_cap")
+    if usage_cap is not None:
+        # Twice: a call cancelled while it opens books its refund from the ledger thread.
+        for _ in range(2):
+            usage_cap._ledger.submit(lambda: None).result(timeout = 30)
+
+
+@pytest.fixture(autouse = True)
 def _no_crash_watchdog_outlives_its_test(monkeypatch):
     llama = sys.modules.get("core.inference.llama_cpp")
     backend = getattr(llama, "LlamaCppBackend", None)
