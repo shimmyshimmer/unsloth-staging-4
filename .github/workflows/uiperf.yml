@@ -1,0 +1,30 @@
+name: uiperf idle memory
+on: {push: {branches: ['uiperf-ws5-ram-*']}}
+permissions: {contents: read}
+concurrency: {group: "uiperf-${{ github.ref }}", cancel-in-progress: true}
+defaults: {run: {shell: bash}}
+jobs:
+  ram:
+    strategy: {fail-fast: false, matrix: {os: [windows-latest, ubuntu-latest]}}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    env: {PYTHONUTF8: '1'}
+    steps:
+      - uses: actions/checkout@v5
+        with: {persist-credentials: false}
+      - uses: actions/setup-node@v5
+        with: {node-version: 24}
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.13'}
+      - run: |
+          set -x; mkdir -p out dist; export WORKSPACE="$PWD"; df -h . | tail -1
+          (npm ci --prefix studio --no-fund --no-audit > /dev/null 2>&1; cd studio/frontend && npm ci --no-fund --no-audit > /dev/null && npx vite build --outDir "$WORKSPACE/dist" > ../../out/build.txt 2>&1; tail -1 ../../out/build.txt)
+          pip install -q uv; R=studio/backend/requirements
+          uv pip install -q --system --torch-backend=cu130 torch torchvision torchaudio unsloth -r $R/studio.txt -r $R/extras.txt psutil 'playwright>=1.45,<2' 2>&1 | tail -5
+          uv pip install -q --system --no-deps -r $R/diffusers-pin.txt 2>&1 | tail -3; playwright install --with-deps chromium > /dev/null 2>&1; set +e
+          python -c "import torch, transformers, diffusers; print(torch.__version__, transformers.__version__, diffusers.__version__)" | tee out/versions.txt
+          set +e; [ -d .uiperf/fix ] && F=.uiperf/fix || F=""
+          python -u .uiperf/idle_ram.py --src "$PWD" --dist "$PWD/dist" --work "$PWD/ramwork" --name main --only 'images|video|train|export' 2>&1 | tee out/ram.txt; cp ramwork/*.png out/ 2>/dev/null; true
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: "ram-${{ matrix.os }}", path: out, retention-days: 5}
