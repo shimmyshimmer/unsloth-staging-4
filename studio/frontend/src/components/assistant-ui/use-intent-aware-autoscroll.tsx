@@ -168,7 +168,7 @@ export function useIntentAwareAutoScroll(): {
       let pointerHeld = false;
       let insertionRemainder = 0;
       let rowsToggledSinceScroll = false;
-      let mutatedSinceScroll = false;
+      let contentSwapped = false;
 
       const distanceFromBottom = (): number => {
         if (el.scrollHeight <= el.clientHeight) {
@@ -185,6 +185,7 @@ export function useIntentAwareAutoScroll(): {
         lastDistanceFromBottom = distanceFromBottom();
         lastScrollHeight = el.scrollHeight;
         lastStabilizerPx = stabilizerPx;
+        contentSwapped = false;
       };
 
       const atBottomStrict = (): boolean =>
@@ -506,7 +507,7 @@ export function useIntentAwareAutoScroll(): {
               stabilizerPx !== lastStabilizerPx ||
               rowsToggledSinceScroll ||
               // A card replaced by one of the same height; find in page jumps further.
-              (mutatedSinceScroll &&
+              (contentSwapped &&
                 -delta <= clientHeight / 4 &&
                 runSettling())) &&
             !keyed &&
@@ -526,7 +527,7 @@ export function useIntentAwareAutoScroll(): {
         }
 
         rowsToggledSinceScroll = false;
-        mutatedSinceScroll = false;
+        contentSwapped = false;
         lastScrollTop = scrollTop;
         lastClientWidth = clientWidth;
         lastClientHeight = clientHeight;
@@ -600,10 +601,13 @@ export function useIntentAwareAutoScroll(): {
       };
 
       const onMutation = (records: MutationRecord[]): void => {
-        mutatedSinceScroll = true;
         if (records.some((record) => record.attributeName === ROW_DISTANT_ATTRIBUTE)) {
           rowsToggledSinceScroll = true;
         }
+        // Plain streamed text only adds, so it never hides a reader's scroll.
+        contentSwapped ||= records.some(
+          (record) => record.attributeName !== null || record.removedNodes.length > 0,
+        );
         if (el.ownerDocument.hidden) {
           onLayoutChange();
           return;

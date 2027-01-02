@@ -33,7 +33,7 @@ test("leaving a pinned bottom as the page changes height, with no key or pointer
   const body = between("const onScroll = () => {", "\n      };");
   assert.match(
     body,
-    /const clamped =\s*lastDistanceFromBottom <= AT_BOTTOM_THRESHOLD_PX &&\s*\(scrollHeight !== lastScrollHeight \|\|\s*stabilizerPx !== lastStabilizerPx \|\|\s*rowsToggledSinceScroll \|\|[^&]*\(mutatedSinceScroll &&\s*-delta <= clientHeight \/ 4 &&\s*runSettling\(\)\)\) &&\s*!keyed &&\s*!pointerHeld;/,
+    /const clamped =\s*lastDistanceFromBottom <= AT_BOTTOM_THRESHOLD_PX &&\s*\(scrollHeight !== lastScrollHeight \|\|\s*stabilizerPx !== lastStabilizerPx \|\|\s*rowsToggledSinceScroll \|\|[^&]*\(contentSwapped &&\s*-delta <= clientHeight \/ 4 &&\s*runSettling\(\)\)\) &&\s*!keyed &&\s*!pointerHeld;/,
     "a row below shrinking as the next one lands pulls scrollTop up in the same event; detaching there stops the stream following",
   );
   assert.match(HOOK, /el\.addEventListener\("pointerdown", onPointerDown, \{ passive: true \}\);/, "a scrollbar drag starts with a pointerdown on the viewport");
@@ -53,7 +53,7 @@ test("a distant row skipped or released at a pinned bottom is a clamp, even when
     /if \(records\.some\(\(record\) => record\.attributeName === ROW_DISTANT_ATTRIBUTE\)\) \{\s*rowsToggledSinceScroll = true;\s*\}/,
   );
   const body = between("const onScroll = () => {", "\n      };");
-  assert.match(body, /rowsToggledSinceScroll = false;\s*mutatedSinceScroll = false;\s*lastScrollTop = scrollTop;/, "one scroll event consumes the toggle");
+  assert.match(body, /rowsToggledSinceScroll = false;\s*contentSwapped = false;\s*lastScrollTop = scrollTop;/, "one scroll event consumes the toggle");
 });
 
 test("the correction resyncs the height baseline with the others", () => {
@@ -111,7 +111,7 @@ function followedViewport() {
   let frames: (() => void)[] = [];
   const timers = new Map<number, { at: number; run: () => void }>();
   let timerId = 0;
-  let mutate: (records: { attributeName: string | null }[]) => void = () => undefined;
+  let mutate: (records: { attributeName: string | null; removedNodes: { length: number } }[]) => void = () => undefined;
   const noop = () => undefined;
   const globals = {
     useRef: <T>(current: T) => ({ current }),
@@ -211,7 +211,7 @@ function followedViewport() {
     page,
     frame,
     distance,
-    mutate: (attributeName: string | null) => mutate([{ attributeName }]),
+    mutate: (attributeName: string | null, removed = 0) => mutate([{ attributeName, removedNodes: { length: removed } }]),
     grow: (px: number) => { content += px; },
     layout,
     jump: (px: number) => el.scrollTo({ top: top - px }),
@@ -285,7 +285,7 @@ test("a card replaced by one of the same height keeps the stream followed", () =
   view.grow(-84);
   view.layout();
   view.grow(84);
-  view.mutate(null);
+  view.mutate(null, 1);
   for (let i = 0; i < 4; i++) {
     view.frame();
   }
@@ -300,10 +300,27 @@ test("a scroll up that no card explains still leaves the bottom mid-run", () => 
   }
   assert.equal(still.distance(), 84, "nothing in the page changed, so the reader scrolled");
   const found = followedViewport();
-  found.mutate(null);
+  found.mutate(null, 1);
   found.jump(400);
   for (let i = 0; i < 4; i++) {
     found.frame();
   }
   assert.equal(found.distance(), 400, "find in page moves further than a swapped card");
+  const streaming = followedViewport();
+  streaming.mutate(null);
+  streaming.jump(84);
+  for (let i = 0; i < 4; i++) {
+    streaming.frame();
+  }
+  assert.equal(streaming.distance(), 84, "streamed text on the same line cannot move the view up");
+  const later = followedViewport();
+  later.mutate("data-state");
+  for (let i = 0; i < 4; i++) {
+    later.frame();
+  }
+  later.jump(84);
+  for (let i = 0; i < 4; i++) {
+    later.frame();
+  }
+  assert.equal(later.distance(), 84, "a card that changed before the last pin explains nothing");
 });
