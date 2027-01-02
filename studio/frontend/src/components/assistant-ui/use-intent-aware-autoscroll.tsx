@@ -196,6 +196,9 @@ export function useIntentAwareAutoScroll(): {
         el.toggleAttribute("data-aui-following", on);
       };
 
+      const scrollKeyPressed = (): boolean =>
+        performance.now() - scrollKeyAt < SCROLL_KEY_WINDOW_MS;
+
       // Without room above, detaching kills auto-follow.
       const canScrollUp = (): boolean => el.scrollTop > 0;
 
@@ -350,6 +353,15 @@ export function useIntentAwareAutoScroll(): {
             extendFollow();
           }
         }
+        // Chromium smooth scrolls off-thread: a key's first step can land after the scroll event.
+        if (
+          !userDetachedRef.current &&
+          scrollKeyPressed() &&
+          el.scrollTop < lastScrollTop &&
+          el.scrollHeight >= lastScrollHeight
+        ) {
+          detach();
+        }
         const following =
           !userDetachedRef.current &&
           (settling || performance.now() < followUntilRef.current);
@@ -499,8 +511,7 @@ export function useIntentAwareAutoScroll(): {
         } else if (delta < 0 && !userDetachedRef.current) {
           // Anchoring moves scrollTop: use bottom distance.
           const distanceDelta = distanceNow - lastDistanceFromBottom;
-          const keyed =
-            performance.now() - scrollKeyAt < SCROLL_KEY_WINDOW_MS;
+          const keyed = scrollKeyPressed();
           const clamped =
             lastDistanceFromBottom <= AT_BOTTOM_THRESHOLD_PX &&
             (scrollHeight !== lastScrollHeight ||

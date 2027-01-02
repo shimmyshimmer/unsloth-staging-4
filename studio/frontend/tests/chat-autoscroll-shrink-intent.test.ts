@@ -132,6 +132,7 @@ function followedViewport() {
         return timerId;
       },
     },
+    HTMLElement: class {},
     ResizeObserver: class { observe = noop; disconnect = noop; },
     MutationObserver: class {
       constructor(callback: typeof mutate) { mutate = callback; }
@@ -142,12 +143,12 @@ function followedViewport() {
   const runHook = new Function(...Object.keys(globals), code)(...Object.values(globals));
 
   const clientHeight = 800;
-  const page = { hidden: false, addEventListener: noop, removeEventListener: noop };
+  const page = { hidden: false, addEventListener: (type: string, listener: (event?: unknown) => void) => listeners.set(type, listener), removeEventListener: noop };
   let content = 4000;
   let stabilizer = 0;
   let top = 0;
   let scrolled = false;
-  const listeners = new Map<string, () => void>();
+  const listeners = new Map<string, (event?: unknown) => void>();
   const max = () => Math.max(0, content + stabilizer - clientHeight);
   const layout = () => {
     if (top > max()) {
@@ -176,7 +177,7 @@ function followedViewport() {
     },
     toggleAttribute: noop,
     querySelector: (selector: string) => (selector.includes("aui-scroll-stabilizer") ? spacer : {}),
-    addEventListener: (type: string, listener: () => void) => listeners.set(type, listener),
+    addEventListener: (type: string, listener: (event?: unknown) => void) => listeners.set(type, listener),
     removeEventListener: noop,
     ownerDocument: page,
   };
@@ -215,6 +216,7 @@ function followedViewport() {
     grow: (px: number) => { content += px; },
     layout,
     jump: (px: number) => el.scrollTo({ top: top - px }),
+    key: (key: string) => listeners.get("keydown")?.({ key }),
     spacer: () => stabilizer,
   };
 }
@@ -321,4 +323,19 @@ test("a scroll up that no card explains still leaves the bottom mid-run", () => 
     later.frame();
   }
   assert.equal(later.distance(), 84, "a card that changed before the last pin explains nothing");
+});
+
+test("a scroll key leaves the bottom when its smooth scroll lands between the scroll event and the pin", () => {
+  for (const key of ["ArrowUp", "a"]) {
+    const view = followedViewport();
+    view.key(key);
+    view.mutate(null);
+    view.frame(() => view.jump(5));
+    view.grow(24);
+    view.mutate(null);
+    for (let i = 0; i < 4; i++) {
+      view.frame();
+    }
+    assert.equal(view.distance(), key === "a" ? 0 : 29);
+  }
 });
