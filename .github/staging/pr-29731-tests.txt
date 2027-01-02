@@ -1,0 +1,15 @@
+studio/backend/tests/test_diffusion_flux3_step_kernels.py
+studio/backend/tests/test_diffusion_int8_cutlass.py
+studio/backend/tests/test_diffusion_int8_sm100.py
+studio/backend/tests/test_kernel_install.py
+studio/backend/tests/test_llama_compat_routes.py
+studio/backend/tests/test_log_bounds.py
+studio/backend/tests/test_logging_middleware.py
+studio/backend/tests/test_msvc_env_7595.py
+studio/backend/tests/test_orphaned_children.py
+studio/backend/tests/test_pdf_ocr_regressions.py
+studio/backend/tests/test_research_chat_files.py
+studio/backend/tests/test_sandbox_files_and_storage_roots.py
+studio/backend/tests/test_studio_core_option_wiring.py
+studio/backend/tests/test_tool_error_nudge_replay.py
+studio/backend/tests/test_training_optimizer_options.py
