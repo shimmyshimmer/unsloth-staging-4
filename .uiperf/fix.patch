@@ -1,0 +1,92 @@
+diff --git a/studio/frontend/src/features/chat/components/chat-summary.tsx b/studio/frontend/src/features/chat/components/chat-summary.tsx
+index 1074b0ea0e..0e4521ab28 100644
+--- a/studio/frontend/src/features/chat/components/chat-summary.tsx
++++ b/studio/frontend/src/features/chat/components/chat-summary.tsx
+@@ -54,6 +54,7 @@ import { LoadedModelMark } from "@/components/assistant-ui/composer-model-picker
+ import { HugeiconsIcon, type IconSvgElement } from "@hugeicons/react";
+ import { BookIcon, GitBranchIcon } from "lucide-react";
+ import { Reorder, useDragControls } from "motion/react";
++import { useSectionGlide } from "../hooks/use-section-glide";
+ import { Tooltip as TooltipPrimitive } from "radix-ui";
+ import {
+   Fragment,
+@@ -299,9 +300,11 @@ function SummarySection({
+       dragConstraints={bounds ?? undefined}
+       dragElastic={0}
+       layout="position"
++      layoutRoot={true}
+       onDragStart={() => setLifted(true)}
+       onDragTransitionEnd={() => setLifted(false)}
+       data-summary-section={id}
++      data-lifted={lifted ? "" : undefined}
+       className={cn(
+         "relative rounded-2xl py-[calc(12px*var(--ui-space-scale,1))] [&+&]:before:absolute [&+&]:before:inset-x-3 [&+&]:before:top-0 [&+&]:before:border-t [&+&]:before:border-[rgb(0_0_0_/_calc(0.08*var(--contrast-wash-gain,1)))] dark:[&+&]:before:border-[rgb(255_255_255_/_calc(0.08*var(--contrast-wash-gain,1)))]",
+         lifted && "z-10! bg-popover shadow-lg before:hidden",
+@@ -988,6 +991,7 @@ export function ChatSummaryPage({
+   const git = useProjectGit();
+   const order = useSummaryOrder((state) => state.order);
+   const group = useRef<HTMLDivElement>(null);
++  useSectionGlide(group, order);
+   const create = () => afterClose(onClose, () => triggerShortcut("openComposerMenu"));
+   const sections: Record<SummarySectionId, ReactNode> = {
+     environment: <EnvironmentSection git={git} onClose={onClose} />,
+diff --git a/studio/frontend/src/features/chat/hooks/use-section-glide.ts b/studio/frontend/src/features/chat/hooks/use-section-glide.ts
+new file mode 100644
+index 0000000000..abef1c1052
+--- /dev/null
++++ b/studio/frontend/src/features/chat/hooks/use-section-glide.ts
+@@ -0,0 +1,54 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import { useReducedMotionConfig } from "motion/react";
++import { type RefObject, useEffect, useLayoutEffect, useRef } from "react";
++import { useSummaryOrder } from "../stores/summary-order-store";
++
++// Motion's own timing for layout changes.
++const GLIDE: KeyframeAnimationOptions = { duration: 450, easing: "cubic-bezier(0.4, 0, 0.1, 1)" };
++
++const sectionsOf = (group: HTMLElement | null) =>
++  group?.querySelectorAll<HTMLElement>("[data-summary-section]") ?? [];
++
++/** Sections glide only when their order changes. Motion's layout prop also moved them for every new row, by a
++ *  transform that stayed for good when its frame loop stopped: the rows then lay over each other (#29547). */
++export function useSectionGlide(group: RefObject<HTMLElement | null>, order: readonly string[]): void {
++  const still = useReducedMotionConfig();
++  const before = useRef(new Map<Element, number>());
++  const glides = useRef(new Map<Element, Animation>());
++
++  useEffect(
++    () =>
++      useSummaryOrder.subscribe((state, prev) => {
++        if (state.order === prev.order) return;
++        // Before React moves them; a second change in the same commit keeps the first tops.
++        if (before.current.size > 0) return;
++        for (const section of sectionsOf(group.current)) {
++          before.current.set(section, section.getBoundingClientRect().top);
++        }
++      }),
++    [group],
++  );
++
++  // biome-ignore lint/correctness/useExhaustiveDependencies: runs when the order changes.
++  useLayoutEffect(() => {
++    const tops = before.current;
++    before.current = new Map();
++    if (still || tops.size === 0) return;
++    // After Motion has measured the new places, before the next paint.
++    queueMicrotask(() => {
++      for (const section of sectionsOf(group.current)) {
++        const top = tops.get(section);
++        // The held card follows the pointer.
++        if (top === undefined || section.hasAttribute("data-lifted")) continue;
++        glides.current.get(section)?.cancel();
++        const offset = top - section.getBoundingClientRect().top;
++        if (Math.abs(offset) < 1) continue;
++        const glide = section.animate([{ transform: `translateY(${offset}px)` }, { transform: "none" }], GLIDE);
++        glides.current.set(section, glide);
++        glide.onfinish = () => glides.current.delete(section);
++      }
++    });
++  }, [order]);
++}
