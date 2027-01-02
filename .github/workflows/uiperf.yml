@@ -1,0 +1,45 @@
+name: uiperf sbench full
+on: {push: {branches: ['uiperf-ws5-sbench-full']}}
+permissions: {contents: read, actions: read}
+concurrency: {group: "uiperf-${{ github.ref }}", cancel-in-progress: true}
+defaults: {run: {shell: bash}}
+env: {PYTHONUTF8: '1', BEFORE: d4f87463593535ea580d42b7de880d5fb5a1b8dc}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with: {persist-credentials: false}
+      - uses: actions/setup-node@v5
+        with: {node-version: 24}
+      - run: |
+          set -x; git fetch -q --depth 1 https://github.com/unslothai/unsloth "$BEFORE"; git worktree add -q --detach src_before FETCH_HEAD; mkdir -p dists
+          one() { (cd "$1" && { npm ci --prefix studio --no-fund --no-audit || true; } && cd studio/frontend && npm ci --no-fund --no-audit && NODE_ENV=production npx vite build --outDir "$3" --emptyOutDir) > "dists/$2.txt" 2>&1; echo "$2 rc=$?"; tail -4 "dists/$2.txt"; test -f "$3/index.html"; }
+          one src_before before "$PWD/dists/before"; one . after "$PWD/dists/after"; du -sh dists/*
+      - uses: actions/upload-artifact@v4
+        with: {name: dists, path: dists, retention-days: 3}
+  bench:
+    needs: build
+    strategy: {fail-fast: false, matrix: {include: [{"id": "ubu-100K-0", "os": "ubuntu-latest", "args": "--tier standard --rungs 100K --blocks ab,null,null,ab --reps 2"}, {"id": "ubu-100K-1", "os": "ubuntu-latest", "args": "--tier standard --rungs 100K --blocks ab,null,null,ab --reps 2"}, {"id": "ubu-10K-0", "os": "ubuntu-latest", "args": "--tier standard --rungs 10K --blocks ab,null,null,ab --reps 2"}, {"id": "ubu-10K-1", "os": "ubuntu-latest", "args": "--tier standard --rungs 10K --blocks ab,null,null,ab --reps 2"}, {"id": "ubu-1K-0", "os": "ubuntu-latest", "args": "--tier standard --rungs 1K --blocks ab,null,null,ab --reps 2"}, {"id": "ubu-mem-0", "os": "ubuntu-latest", "args": "--tier standard --rungs 100K --blocks solo-before,solo-after,solo-after,solo-before,solo-before,solo-after --reps 1"}, {"id": "win-100K-0", "os": "windows-latest", "args": "--tier standard --rungs 100K --blocks ab,null,null,ab --reps 2"}, {"id": "win-100K-1", "os": "windows-latest", "args": "--tier standard --rungs 100K --blocks ab,null,null,ab --reps 2"}, {"id": "win-10K-0", "os": "windows-latest", "args": "--tier standard --rungs 10K --blocks ab,null,null,ab --reps 2"}, {"id": "win-10K-1", "os": "windows-latest", "args": "--tier standard --rungs 10K --blocks ab,null,null,ab --reps 2"}, {"id": "win-1K-0", "os": "windows-latest", "args": "--tier standard --rungs 1K --blocks ab,null,null,ab --reps 2"}, {"id": "win-mem-0", "os": "windows-latest", "args": "--tier standard --rungs 100K --blocks solo-before,solo-after,solo-after,solo-before,solo-before,solo-after --reps 1"}]}}
+    name: ${{ matrix.id }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@v5
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.13'}
+      - uses: actions/download-artifact@v4
+        with: {name: dists, path: dists}
+      - run: |
+          set -x; git fetch -q --depth 1 https://github.com/unslothai/unsloth "$BEFORE"; git worktree add -q --detach src_before FETCH_HEAD; pip install -q uv
+          for v in before after; do s=.; [ $v = before ] && s=src_before; uv venv -q --python 3.13 v_$v; P=v_$v/bin/python; [ -f $P ] || P=v_$v/Scripts/python.exe; uv pip install -q --python $P -r $s/studio/backend/requirements/studio.txt psutil; done
+          uv pip install -q --system 'playwright>=1.45,<2' psutil tiktoken; [ "$RUNNER_OS" = Windows ] || playwright install --with-deps webkit > /dev/null 2>&1
+          python -m tests.studio.studiobench --doctor || true
+      - run: |
+          P=v_after/bin/python; Q=v_before/bin/python; [ -f $P ] || { P=v_after/Scripts/python.exe; Q=v_before/Scripts/python.exe; }
+          python -u .uiperf/drive.py --before-src src_before --before-dist dists/before --before-py $Q --after-src . --after-dist dists/after --after-py $P --out out ${{ matrix.args }}
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: "sb-${{ matrix.id }}", path: out, retention-days: 5}
