@@ -265,11 +265,9 @@ test("a card that closes and regrows before the pin's own scroll event keeps the
   view.grow(40);
   view.mutate(null);
   view.frame();
-  // The event for that pin already reads the next text, 28px below the view; the tick then pins it.
   view.grow(28);
   view.mutate(null);
   view.frame();
-  // One card closes, which moves the view up, and the next opens before the event for the second pin.
   view.grow(-100);
   view.layout();
   view.grow(150);

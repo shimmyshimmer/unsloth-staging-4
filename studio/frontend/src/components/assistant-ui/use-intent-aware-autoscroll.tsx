@@ -604,7 +604,6 @@ export function useIntentAwareAutoScroll(): {
         if (records.some((record) => record.attributeName === ROW_DISTANT_ATTRIBUTE)) {
           rowsToggledSinceScroll = true;
         }
-        // Plain streamed text only adds, so it never hides a reader's scroll.
         contentSwapped ||= records.some(
           (record) => record.attributeName !== null || record.removedNodes.length > 0,
         );
