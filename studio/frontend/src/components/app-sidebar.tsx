@@ -96,7 +96,7 @@ import { useCreateView, useOnlyFavorites } from "@/features/create/create-store"
 import { cn } from "@/lib/utils";
 import { createNavigationNonce } from "@/lib/navigation-nonce";
 import { copyToClipboardFrom } from "@/lib/copy-to-clipboard";
-import { isTauri } from "@/lib/api-base";
+import { inDesktopApp, isChatWindow, isTauri } from "@/lib/api-base";
 import { useTauriRepairController } from "@/hooks/tauri-repair-context";
 import { useFullInstallBringsVideo, useFullInstallOffered, useFullInstallUpgrade } from "@/hooks/use-full-install-upgrade";
 import { closeFullInstall, openFullInstall, useFullInstallPrompt } from "@/lib/full-install-prompt";
@@ -125,6 +125,7 @@ import {
   HelpCircleIcon,
   ImageIcon,
   InformationCircleIcon,
+  LinkSquare02Icon,
   LibrariesIcon,
   Logout05Icon,
   Moon02Icon,
@@ -405,7 +406,6 @@ import { ShutdownDialog } from "@/components/shutdown-dialog";
 import { useActiveChatMenuStore } from "@/features/chat/stores/active-chat-menu-store";
 import {
   chatFolderSessionId,
-  OpenChatFolderItem,
   UploadToChatFolderItem,
 } from "@/features/chat/components/open-chat-folder-item";
 import { useChatFavoritesStore } from "@/features/library/chats/favorites-store";
@@ -419,6 +419,9 @@ import { Tick02Icon } from "@/lib/tick-icon";
 
 const TaskDialog = lazy(() =>
   import("@/features/scheduled-tasks/task-dialog").then((m) => ({ default: m.TaskDialog })),
+);
+const OpenInItems = lazy(() =>
+  import("@/features/chat/components/open-in-items").then((m) => ({ default: m.OpenInItems })),
 );
 const SleepUntilDialog = lazy(() =>
   import("@/features/chat/components/sleep-until-dialog").then((m) => ({ default: m.SleepUntilDialog })),
@@ -3993,7 +3996,7 @@ export function AppSidebar() {
         <span>{label}</span>
       </P.Item>
     );
-    const FolderItem = P.Item as ComponentProps<typeof OpenChatFolderItem>["Item"];
+    const FolderItem = P.Item as ComponentProps<typeof UploadToChatFolderItem>["Item"];
     return (
       <P.Sub>
         <P.SubTrigger>
@@ -4052,7 +4055,6 @@ export function AppSidebar() {
           {chatFolderSessionId(item) && (
             <>
               <P.Separator />
-              <OpenChatFolderItem item={item} Item={FolderItem} />
               <UploadToChatFolderItem item={item} Item={FolderItem} />
             </>
           )}
@@ -4754,7 +4756,8 @@ export function AppSidebar() {
     void navigate({ to: "/login" });
   }
 
-  useShortcut("logOut", () => void signOut());
+  // A chat window cannot leave the sign-out marker, so the next launch would sign back in.
+  useShortcut("logOut", () => void signOut(), { enabled: !isChatWindow });
 
   /** Filing a pinned chat takes its pin, else Pinned keeps drawing it. */
   function fileChatsInSection(chatIds: string[], sectionId: string | null) {
@@ -5648,16 +5651,8 @@ export function AppSidebar() {
                   : t("shell.selection.markUnread")}
               </span>
             </P.Item>
-            {/* Above: edits the row. Below: copies or moves the chat. */}
+            {/* Above: edits the row. Below: moves, opens or copies the chat. */}
             <P.Separator />
-            <P.Item
-              disabled={!canForkChatRow(item) || isGenerating || forkInFlight}
-              title="Copy this chat into a new one, from its last message"
-              onSelect={() => void forkChatFromRow(item)}
-            >
-              <HugeiconsIcon icon={ForkIcon} strokeWidth={1.75} className="size-icon" />
-              <span>{t("library.chats.menu.fork")}</span>
-            </P.Item>
             {/* Projects and sections in one place: both are where the chat is kept. */}
             <P.Sub>
               <P.SubTrigger>
@@ -5714,6 +5709,35 @@ export function AppSidebar() {
               </P.SubContent>
             </P.Sub>
             {renderSleepSubmenu(P, [item])}
+            <P.Sub>
+              <P.SubTrigger>
+                <HugeiconsIcon icon={LinkSquare02Icon} strokeWidth={1.75} className="size-icon" />
+                <span>{t("chatMenu.openIn")}</span>
+              </P.SubTrigger>
+              <P.SubContent
+                {...sidebarSubmenuOffsets}
+                className="unsloth-plus-menu sidebar-row-menu sidebar-menu w-48"
+              >
+                <LazyImportBoundary fallback={null}>
+                  <Suspense fallback={null}>
+                    <OpenInItems
+                      item={item}
+                      show={() => openChatItem(item)}
+                      separator={<P.Separator />}
+                      Item={P.Item as ComponentProps<typeof OpenInItems>["Item"]}
+                    />
+                  </Suspense>
+                </LazyImportBoundary>
+              </P.SubContent>
+            </P.Sub>
+            <P.Item
+              disabled={!canForkChatRow(item) || isGenerating || forkInFlight}
+              title="Copy this chat into a new one, from its last message"
+              onSelect={() => void forkChatFromRow(item)}
+            >
+              <HugeiconsIcon icon={ForkIcon} strokeWidth={1.75} className="size-icon" />
+              <span>{t("library.chats.menu.fork")}</span>
+            </P.Item>
             {renderChatMoreSubmenu(P, item)}
             <P.Separator />
             <P.Item onSelect={() => void handleArchiveThread(item)}>
@@ -6410,10 +6434,8 @@ export function AppSidebar() {
             <div
               data-tauri-drag-region={usesNativeMacTitlebar || undefined}
               className={cn(
-                "relative z-10 flex items-center gap-[calc(8.5px*var(--ui-space-scale,1))] group-data-[collapsible=icon]:hidden",
-                usesDesktopTitlebar
-                  ? "justify-between pl-4 pr-3"
-                  : "justify-between",
+                "relative z-10 flex items-center justify-between gap-[calc(8.5px*var(--ui-space-scale,1))] group-data-[collapsible=icon]:hidden",
+                usesCustomTitlebar ? "pl-4 pr-4" : usesNativeMacTitlebar && "pl-4 pr-3",
                 usesCustomTitlebar && "h-[var(--studio-chat-control-height,34px)]",
               )}
             >
@@ -6545,7 +6567,11 @@ export function AppSidebar() {
         className={cn(
           "group-data-[collapsible=icon]:px-0 shrink-0 transition-[padding]",
           rowPadding,
-          usesDesktopTitlebar ? "pt-[calc(11px*var(--ui-space-scale,1))]" : "pt-[calc(5px*var(--ui-space-scale,1))]",
+          usesCustomTitlebar
+            ? "pt-[calc(16px*var(--ui-space-scale,1))]"
+            : usesNativeMacTitlebar
+              ? "pt-[calc(11px*var(--ui-space-scale,1))]"
+              : "pt-[calc(5px*var(--ui-space-scale,1))]",
           scrolled ? "pb-[calc(5px*var(--ui-space-scale,1))]" : "pb-px",
         )}
       >
@@ -7372,11 +7398,13 @@ export function AppSidebar() {
                   </DropdownMenuItem>
                 </DropdownMenuSubContent>
               </DropdownMenuSub>
-              <DropdownMenuItem onSelect={() => void signOut()}>
-                <HugeiconsIcon icon={Logout05Icon} strokeWidth={1.75} className="size-icon" />
-                <span>{t("shell.navigation.logOut")}</span>
-              </DropdownMenuItem>
-              {!isTauri && (
+              {!isChatWindow && (
+                <DropdownMenuItem onSelect={() => void signOut()}>
+                  <HugeiconsIcon icon={Logout05Icon} strokeWidth={1.75} className="size-icon" />
+                  <span>{t("shell.navigation.logOut")}</span>
+                </DropdownMenuItem>
+              )}
+              {!inDesktopApp && (
                 <DropdownMenuItem onSelect={() => setShutdownOpen(true)}>
                   <HugeiconsIcon icon={PowerIcon} strokeWidth={1.75} className="size-icon" />
                   <span>{t("common.shutdown")}</span>
@@ -7421,7 +7449,7 @@ export function AppSidebar() {
         onConfirm={() => void askedInstall.upgradeToFull(openAfterFullInstall)}
       />
     )}
-    {!isTauri && (
+    {!inDesktopApp && (
       <ShutdownDialog
         open={shutdownOpen}
         onOpenChange={setShutdownOpen}
