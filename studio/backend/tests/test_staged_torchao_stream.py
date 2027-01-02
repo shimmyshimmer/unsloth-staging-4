@@ -170,9 +170,8 @@ def test_the_load_leaves_the_released_shards_out_of_the_download(host, hub, monk
     assert fetched == ([entry] if staged else [])
 
 
-@pytest.mark.parametrize("memory", ["balanced", "low_vram"])
-def test_int8_by_hand_leaves_the_released_shards_out_of_the_download(
-    host, hub, monkeypatch, memory
+def test_balanced_int8_by_hand_leaves_the_released_shards_out_of_the_download(
+    host, hub, monkeypatch
 ):
     host.update(platform = "linux", total = 64_000, available = 50_000)
     planner = DiffusionBackend._pipeline_planned_denoiser_scheme
@@ -191,7 +190,7 @@ def test_int8_by_hand_leaves_the_released_shards_out_of_the_download(
         repo_id = loads.Z_IMAGE_REPO,
         model_kind = "pipeline",
         transformer_quant = "int8",
-        memory_mode = memory,
+        memory_mode = "balanced",
         _load_token = 1,
     )
     assert seen["_pipeline_prequant_planned"] == "int8"
@@ -202,11 +201,9 @@ def test_int8_by_hand_leaves_the_released_shards_out_of_the_download(
 @pytest.mark.parametrize("repo", ["Tongyi-MAI/Z-Image-Turbo", KLEIN, QWEN, KREA])
 @pytest.mark.parametrize("total, available", [(15_900, 8_500), (64_000, 50_000)])
 @pytest.mark.parametrize("on_disk, expected", [("", "int8"), ("full", None), ("both", "int8")])
-@pytest.mark.parametrize(
-    "precision, memory", [(None, "balanced"), ("int8", "balanced"), ("int8", "low_vram")]
-)
-def test_offloading_memory_reads_the_hosted_int8_denoiser_with_little_and_with_much_ram(
-    host, monkeypatch, repo, total, available, on_disk, expected, precision, memory
+@pytest.mark.parametrize("precision", [None, "int8"])
+def test_balanced_reads_the_hosted_int8_denoiser_with_little_and_with_much_ram(
+    host, monkeypatch, repo, total, available, on_disk, expected, precision
 ):
     host.update(platform = "linux", total = total, available = available)
     fam = _fake_card(monkeypatch, repo, 16_376)
@@ -222,7 +219,7 @@ def test_offloading_memory_reads_the_hosted_int8_denoiser_with_little_and_with_m
             kind = "pipeline",
             transformer_quant = precision,
             speed_mode = None,
-            memory_mode = memory,
+            memory_mode = "balanced",
             repo_id = repo,
         )
     assert picked == expected

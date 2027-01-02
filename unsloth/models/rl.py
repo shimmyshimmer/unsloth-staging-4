@@ -510,8 +510,10 @@ def PatchRL(FastLanguageModel):
 
         from unsloth.models._gc_train_scope import drop_whole_weights
 
+        from unsloth.utils.packing import cut_batch_to_rows
+
         drop_whole_weights(self)
-        inputs = self._prepare_inputs(inputs)
+        inputs = cut_batch_to_rows(self._prepare_inputs(inputs), self)
         # With a cache, transformers drops its packed-sequence mask and packed rows attend across (#3470).
         if "packed_seq_lengths" in inputs and "use_cache" not in inputs:
             from unsloth.models._utils import _forward_takes_use_cache
@@ -5685,9 +5687,8 @@ def _patch_base_reference_resume(cls):
         folder = os.path.join(resume_from_checkpoint, "ref")
         saved = os.path.isfile(os.path.join(folder, "adapter_config.json"))
         # With the marker, "ref/" is left from an older run in the same output_dir.
-        base = os.path.isfile(os.path.join(resume_from_checkpoint, BASE_REFERENCE_MARKER)) or (
-            was_base and not saved
-        )
+        marked = os.path.isfile(os.path.join(resume_from_checkpoint, BASE_REFERENCE_MARKER))
+        base = marked or (was_base and not saved)
         had_ref = "ref" in configs
         trainer_ref = getattr(self.model, "_unsloth_trainer_ref", False)
         added = saved and not had_ref and not base
@@ -5697,8 +5698,8 @@ def _patch_base_reference_resume(cls):
         before = None
         if saved and not base and (added or getattr(self.args, "precompute_ref_log_probs", False)):
             before = _reference_digest(self.model)
-        # The old ref's token tables would overwrite the model's, and another LoRA rank would stop the load.
-        self._unsloth_skip_old_ref = saved and base
+        # Skip a marked old ref: its token tables would overwrite the model's. Unmarked, it may be the real reference.
+        self._unsloth_skip_old_ref = marked and os.path.isdir(folder)
         try:
             result = load(self, resume_from_checkpoint, model = model, **kwargs)
         finally:

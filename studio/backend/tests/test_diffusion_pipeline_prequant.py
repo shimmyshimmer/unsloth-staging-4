@@ -589,6 +589,12 @@ def test_a_whole_module_offload_request_seeds_the_hosted_checkpoint(monkeypatch,
     assert _settle(_forced_offload_backend(monkeypatch), **request_kwargs) == "fp8"
 
 
+def test_a_whole_module_offload_request_never_seeds_a_torchao_free_rung(monkeypatch):
+    """A pinned int8 under whole-module offload runs native kernels, in less RAM than the hosted file."""
+    backend = _forced_offload_backend(monkeypatch, scheme = "int8", native = "int8")
+    assert _settle(backend, memory_mode = "low_vram", transformer_quant = "int8") is None
+
+
 @pytest.mark.parametrize(
     "why, expected",
     [
@@ -600,7 +606,7 @@ def test_a_whole_module_offload_request_seeds_the_hosted_checkpoint(monkeypatch,
         ("does not survive", None),
     ],
 )
-def test_int8_by_hand_under_offload_seeds_the_hosted_file(monkeypatch, why, expected):
+def test_balanced_int8_by_hand_seeds_the_hosted_file(monkeypatch, why, expected):
     """None builds int8 from the full-size weights, which works everywhere but doubles the download."""
     backend = _forced_offload_backend(
         monkeypatch, scheme = "int8", native = "int8", survives = why != "does not survive"
@@ -614,13 +620,8 @@ def test_int8_by_hand_under_offload_seeds_the_hosted_file(monkeypatch, why, expe
     if why == "switch":
         monkeypatch.setenv("UNSLOTH_DIFFUSION_BALANCED_HOSTED_INT8", "0")
     speed = "off" if why == "speed off" else None
-    for request in (
-        {"memory_mode": "low_vram"},
-        {"memory_mode": "balanced"},
-        {"cpu_offload": True},
-    ):
-        picked = _settle(backend, transformer_quant = "int8", speed_mode = speed, **request)
-        assert picked == expected, request
+    picked = _settle(backend, transformer_quant = "int8", speed_mode = speed, memory_mode = "balanced")
+    assert picked == expected
 
 
 def test_auto_under_a_whole_module_offload_seeds_the_winner_it_quantises(monkeypatch):

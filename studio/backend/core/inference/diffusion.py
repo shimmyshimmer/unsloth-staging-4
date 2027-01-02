@@ -11941,17 +11941,11 @@ class DiffusionBackend:
             if lora and not hosted_int8_takes_loras(fam):
                 return None
             balanced = normalize_memory_mode(memory_mode) == MEMORY_MODE_BALANCED
-            forced_offload = _memory_request_forces_offload(memory_mode, cpu_offload)
-            # Speed "off" keeps the torchao-free build: the hosted file would be compiled.
-            pinned_int8 = (
-                forced_offload
-                and not auto
-                and mode == TQ_INT8
-                and balanced_hosted_int8_enabled()
-                and str(speed_mode or "").strip().lower() != SPEED_OFF
-            )
-            if balanced and not pinned_int8 and not (auto and balanced_hosted_int8_enabled()):
+            # INT8 by hand with Speed "off" keeps the torchao-free build: the hosted file would be compiled.
+            by_hand = mode == TQ_INT8 and str(speed_mode or "").strip().lower() != SPEED_OFF
+            if balanced and not ((auto or by_hand) and balanced_hosted_int8_enabled()):
                 return None
+            forced_offload = _memory_request_forces_offload(memory_mode, cpu_offload)
             # SCOPED, not pinned: the pooled asyncio.to_thread thread must not be handed back set to this card.
             with diffusion_device_scope(gpu_ordinal):
                 target = self._target_for_ordinal(fam, gpu_ordinal)
@@ -12154,8 +12148,7 @@ class DiffusionBackend:
                 for rung in rungs:
                     if (
                         forced_offload
-                        and not auto
-                        and not pinned_int8
+                        and not (auto or balanced)
                         and native_quant_scheme(
                             target, rung, family = getattr(fam, "name", None), offload = True
                         )
@@ -12197,7 +12190,7 @@ class DiffusionBackend:
                     )
                     # Full-size weights alone on the disk load as they are: no second download.
                     if (
-                        (balanced or pinned_int8)
+                        balanced
                         and self._released_transformer_on_disk(fetch_base, base, repo_id)
                         and not denoiser_prequant_cached(
                             fam,
@@ -12235,9 +12228,7 @@ class DiffusionBackend:
                     return rung
                 if offloaded_rung is not None:
                     return offloaded_rung
-                return (
-                    PIPELINE_SEED_DECLINED if declined and not (balanced or pinned_int8) else None
-                )
+                return PIPELINE_SEED_DECLINED if declined and not balanced else None
         except Exception as exc:  # noqa: BLE001 -- an unanswerable probe keeps the released shards
             logger.warning("diffusion.denoiser_prequant_plan_failed: %s", exc)
             return None

@@ -10192,36 +10192,53 @@ def _windows_prompt_floor(
 _MOE_PROMPT_FLOOR_ENV = "UNSLOTH_MOE_PROMPT_FLOOR"
 # The masks of two prompt pieces grow with the chat, 32 to 48 MiB per 4096 tokens. llama.cpp let them take all but 128 MiB.
 _MOE_PROMPT_FLOOR_MIB = 304
+# Measured piece sizes (--ubatch-size): prompts kept at least 0.97x of their speed.
+_MOE_PROMPT_FLOOR_UB = {"gemma": ("512", "896", "1024", "1120", "2048"), "qwen": ("2048",)}
 
 
 def _moe_prompt_floor(
     cmd: Sequence[str],
     env: Mapping[str, str],
     arch: Optional[str],
+    probe: Optional[tuple[int, int, float]],
     extra_args: Optional[Iterable[str]],
 ) -> Optional[int]:
-    """MiB that prompt groups leave free on an NVIDIA card under Linux: Gemma 4 26B and Qwen3.5 35B."""
+    """MiB that prompt groups leave free on an NVIDIA card: Gemma 4 26B, and Qwen3.5 35B under Linux."""
     model = _model_file_name(_last_flag_value(cmd, frozenset({"-m", "--model"})))
+    typed = _last_flag_value(cmd, frozenset(_UBATCH_FLAGS))
+    pieces = typed or env.get("LLAMA_ARG_UBATCH") or "512"
+    wddm = sys.platform == "win32" or _is_wsl()
     if (
-        sys.platform == "win32"
-        or _is_wsl()
-        or not (
+        not (
             arch in _GEMMA4_ARCHS
+            and pieces in _MOE_PROMPT_FLOOR_UB["gemma"]
             or arch == _QWEN35_MOE_ARCH
             and model.startswith("qwen3.5-35b-a3b-")
+            and not wddm
+            and pieces in _MOE_PROMPT_FLOOR_UB["qwen"]
         )
         or _moe_switch(_MOE_PROMPT_FLOOR_ENV) == "off"
         or not _moe_cache_on(cmd, env)
         or not fit_is_effectively_on(cmd, env)
         or _LM_POOL_ENV in env
         or any(name in os.environ for name in (_LM_GROW_FLOOR_ENV, _LM_LEND_RETRY_ENV))
-        or _LM_GROW_FLOOR_ENV in env
         or str(env.get("LLAMA_MOE_LAYER_MAJOR") or "") == "0"
         or fit_target_margin_in(extra_args or (), os.environ) is not None
         or not _lib_reads_env(_llama_lib_dir(cmd[0]), _LLAMA_LIB_GLOBS, _LM_GROW_FLOOR_ENV)
     ):
         return None
-    return _MOE_PROMPT_FLOOR_MIB
+    if not wddm:
+        return None if _LM_GROW_FLOOR_ENV in env else _MOE_PROMPT_FLOOR_MIB
+    # With it 8 GB cards read prompts at 0.87 to 0.93x, and a 10 GB card with pieces of 512 at 0.61 to 0.74x.
+    if (
+        probe is None
+        or not _GEMMA12_CARD_MIB[0] <= probe[0] <= _GEMMA12_CARD_MIB[1]
+        or pieces != "2048"
+    ):
+        return None
+    # CUDA under WDDM counts the memory of other programs as free.
+    floor = _LM_GROW_FLOOR_MIB + (_windows_uncounted_mib(probe) or 0)
+    return floor if floor > int(env.get(_LM_GROW_FLOOR_ENV) or 0) else None
 
 
 def _windows_cuda_others_mib(device_free_mib: int) -> Optional[int]:
@@ -79178,6 +79195,7 @@ class LlamaCppBackend:
                                     _spawn_argv,
                                     _attempt_env,
                                     getattr(self, "_architecture", None),
+                                    _windows_fit_probe,
                                     extra_args,
                                 )
                             )
