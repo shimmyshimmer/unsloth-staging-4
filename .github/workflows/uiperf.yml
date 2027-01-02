@@ -1,0 +1,42 @@
+name: uiperf scroll
+on: {push: {branches: ['uiperf-ws62-scroll*']}}
+permissions: {contents: read}
+concurrency: {group: "uiperf-${{ github.ref }}", cancel-in-progress: true}
+defaults: {run: {shell: bash}}
+env: {PYTHONUTF8: '1'}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with: {persist-credentials: false}
+      - uses: actions/setup-node@v5
+        with: {node-version: '22'}
+      - run: |
+          cd studio/frontend; npm ci --no-audit --no-fund > /tmp/ci.txt 2>&1 || { tail -30 /tmp/ci.txt; exit 1; }
+          for a in base pr new; do cp ../../.uiperf/hook.$a.tsx src/components/assistant-ui/use-intent-aware-autoscroll.tsx; npx vite build --outDir ../../d/dist_$a > /tmp/b.txt 2>&1 || { tail -30 /tmp/b.txt; exit 1; }; done
+          cd ../..; for a in base pr new; do grep -rl scroll-stabilizer d/dist_$a/assets/*.js | xargs md5sum; done; tar c d | zstd -q -6 --long=27 -T0 > dist.tzst; ls -la dist.tzst
+      - uses: actions/upload-artifact@v4
+        with: {name: dist, path: dist.tzst, retention-days: 1}
+  leave:
+    needs: build
+    strategy: {fail-fast: false, matrix: {include: [{os: macos-15, e: webkit}, {os: macos-15, e: chromium}]}}
+    runs-on: ${{ matrix.os }}
+    name: leave-${{ matrix.os }}-${{ matrix.e }}
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v5
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.12'}
+      - uses: actions/download-artifact@v4
+        with: {name: dist}
+      - run: |
+          mkdir -p out; python -m pip install -q playwright zstandard; python -m playwright install ${{ runner.os == 'Linux' && '--with-deps' || '' }} ${{ matrix.e }} > out/pw.txt 2>&1; tail -2 out/pw.txt
+          python -c "import zstandard,tarfile; f=open('dist.tzst','rb'); tarfile.open(fileobj=zstandard.ZstdDecompressor(max_window_size=2**27).stream_reader(f),mode='r|').extractall('.')"; ls d
+          X=; HD=0; [ "${{ runner.os }}" = Linux ] && X="xvfb-run -a -s '-screen 0 1440x900x24'"; [ "${{ runner.os }}" = macOS ] || HD=1
+          for a in base new; do eval $X python .uiperf/leave.py --repo . --dist d/dist_$a --engine ${{ matrix.e }} --arm $a --reps 5 --headed $HD --out out/leave_${{ matrix.os }}_${{ matrix.e }}_$a.json || echo "rc=$? $a"; done
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: "leave-${{ matrix.os }}-${{ matrix.e }}", path: out, retention-days: 3}
