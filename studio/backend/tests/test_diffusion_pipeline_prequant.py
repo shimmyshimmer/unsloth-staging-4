@@ -540,7 +540,7 @@ def test_auto_memory_seeds_whatever_the_ram(monkeypatch):
     assert _settle(backend, memory_mode = "auto") == "int8"
 
 
-@pytest.mark.parametrize("why", ["switch", "precision off", "explicit int8", "speed off", "rocm"])
+@pytest.mark.parametrize("why", ["switch", "precision off", "explicit fp8", "speed off", "rocm"])
 def test_balanced_keeps_the_released_weights(monkeypatch, why):
     backend = _balanced_backend(monkeypatch, ram_pins_it = False)
     kwargs = {"memory_mode": "balanced"}
@@ -548,8 +548,8 @@ def test_balanced_keeps_the_released_weights(monkeypatch, why):
         monkeypatch.setenv("UNSLOTH_DIFFUSION_BALANCED_HOSTED_INT8", "0")
     elif why == "precision off":
         kwargs["transformer_quant"] = "none"
-    elif why == "explicit int8":
-        kwargs["transformer_quant"] = "int8"
+    elif why == "explicit fp8":
+        kwargs["transformer_quant"] = "fp8"
     elif why == "speed off":
         kwargs["speed_mode"] = "off"
     else:
@@ -589,10 +589,38 @@ def test_a_whole_module_offload_request_seeds_the_hosted_checkpoint(monkeypatch,
     assert _settle(_forced_offload_backend(monkeypatch), **request_kwargs) == "fp8"
 
 
-def test_a_whole_module_offload_request_never_seeds_a_torchao_free_rung(monkeypatch):
-    """A pinned int8 under offload runs native kernels, which a torchao artifact cannot feed."""
-    backend = _forced_offload_backend(monkeypatch, scheme = "int8", native = "int8")
-    assert _settle(backend, memory_mode = "low_vram", transformer_quant = "int8") is None
+@pytest.mark.parametrize(
+    "why, expected",
+    [
+        ("", "int8"),
+        ("full size on disk", None),
+        ("both on disk", "int8"),
+        ("speed off", None),
+        ("switch", None),
+        ("does not survive", None),
+    ],
+)
+def test_int8_by_hand_under_offload_seeds_the_hosted_file(monkeypatch, why, expected):
+    """None builds int8 from the full-size weights, which works everywhere but doubles the download."""
+    backend = _forced_offload_backend(
+        monkeypatch, scheme = "int8", native = "int8", survives = why != "does not survive"
+    )
+    monkeypatch.setattr(
+        DiffusionBackend,
+        "_released_transformer_cached",
+        staticmethod(lambda _repo: why.endswith("on disk")),
+    )
+    monkeypatch.setattr(dmod, "denoiser_prequant_cached", lambda *_a, **_k: why == "both on disk")
+    if why == "switch":
+        monkeypatch.setenv("UNSLOTH_DIFFUSION_BALANCED_HOSTED_INT8", "0")
+    speed = "off" if why == "speed off" else None
+    for request in (
+        {"memory_mode": "low_vram"},
+        {"memory_mode": "balanced"},
+        {"cpu_offload": True},
+    ):
+        picked = _settle(backend, transformer_quant = "int8", speed_mode = speed, **request)
+        assert picked == expected, request
 
 
 def test_auto_under_a_whole_module_offload_seeds_the_winner_it_quantises(monkeypatch):
